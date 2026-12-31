@@ -298,6 +298,7 @@ pub fn try_shoot(
             let bpm_interval = burst_bpm_interval_ms(gun_data, rpm);
             state.burst_remaining = count - 1;
             state.burst_next_shot_ms = now_ms + bpm_interval;
+            state.burst_interval_ms = bpm_interval;
         } else {
             state.burst_remaining = 0;
             state.burst_next_shot_ms = -1;
@@ -318,7 +319,6 @@ pub fn try_shoot(
 pub fn tick_burst(
     now_ms: i64,
     gun_data: &GunData,
-    cache: &AttachmentCacheProperty,
     item: &mut GunItemState,
     state: &mut ShooterState,
 ) -> Option<ShootResult> {
@@ -357,8 +357,7 @@ pub fn tick_burst(
     apply_shot_heat(now_ms, gun_data, item, state);
     state.burst_remaining -= 1;
     if state.burst_remaining > 0 {
-        let bpm_interval = burst_bpm_interval_ms(gun_data, cache.rpm.max(1));
-        state.burst_next_shot_ms += bpm_interval;
+        state.burst_next_shot_ms += state.burst_interval_ms;
     } else {
         state.burst_next_shot_ms = -1;
     }
@@ -466,7 +465,7 @@ mod tests {
         let gun_data: GunData = from_jsonc_str(json).unwrap();
         let item = GunItemState::new_for_gun(ResourceId::parse("tacz:test_gun").unwrap(), &gun_data);
         let store = GunPackStore::default();
-        let cache = AttachmentCacheProperty::recompute(&gun_data, &item, &store, None).unwrap();
+        let cache = AttachmentCacheProperty::recompute(&gun_data, &item, &store);
         (gun_data, item, cache)
     }
 
@@ -610,10 +609,10 @@ mod tests {
         assert_eq!(state.burst_next_shot_ms, 1_050);
 
         // Too early for shot 2.
-        assert_eq!(tick_burst(1_049, &gun, &cache, &mut item, &mut state), None);
+        assert_eq!(tick_burst(1_049, &gun, &mut item, &mut state), None);
         // Shot 2 at 1_050ms.
         assert_eq!(
-            tick_burst(1_050, &gun, &cache, &mut item, &mut state),
+            tick_burst(1_050, &gun, &mut item, &mut state),
             Some(ShootResult::Success)
         );
         assert_eq!(item.ammo_count, 28);
@@ -622,7 +621,7 @@ mod tests {
 
         // Shot 3 at 1_100ms finishes the burst.
         assert_eq!(
-            tick_burst(1_100, &gun, &cache, &mut item, &mut state),
+            tick_burst(1_100, &gun, &mut item, &mut state),
             Some(ShootResult::Success)
         );
         assert_eq!(item.ammo_count, 27);

@@ -42,20 +42,14 @@ impl SoundConcurrencyKind {
     }
 }
 
-/// Computes effective audible distance in blocks after applying a silencer's `distance_addend`.
-pub fn effective_sound_distance(base_distance: i32, silence_addend: i32) -> i32 {
-    (base_distance + silence_addend).clamp(4, 256)
-}
-
-/// Computes TaCZ `SoundPlayManager.java:181,195` firing sound distance:
-/// `64 * fire_multiplier` (normal) or `16 * silence_multiplier` (silenced).
-pub fn gun_fire_sound_distance(silenced: bool, fire_mult: f32, silence_mult: f32, addend: i32) -> i32 {
-    let base = if silenced {
-        (16.0 * silence_mult.max(0.0)).round() as i32
+/// How far the shooter's own client plays a shot, which their attachments have no part in
+/// (`SoundPlayManager.playShootSound` and `playSilenceSound`).
+pub fn gun_fire_sound_distance(silenced: bool, fire_mult: f32, silence_mult: f32) -> i32 {
+    if silenced {
+        (crate::config::DEFAULT_GUN_SILENCE_SOUND_DISTANCE as f32 * silence_mult) as i32
     } else {
-        (64.0 * fire_mult.max(0.0)).round() as i32
-    };
-    effective_sound_distance(base, addend)
+        (crate::config::DEFAULT_GUN_FIRE_SOUND_DISTANCE as f32 * fire_mult) as i32
+    }
 }
 
 /// Computes effective volume multiplier (`0.8` normal, `0.6` silenced).
@@ -374,8 +368,6 @@ mod tests {
 
     #[test]
     fn computes_silencer_distance_and_volume_attenuation() {
-        assert_eq!(effective_sound_distance(64, -40), 24);
-        assert_eq!(effective_sound_distance(16, -20), 4);
         assert!((effective_volume(1.0, false) - 0.8).abs() < 1e-6);
         assert!((effective_volume(1.0, true) - 0.6).abs() < 1e-6);
     }
@@ -429,9 +421,9 @@ mod tests {
 
     #[test]
     fn batch_d_sound_distance_quadratic_attenuation_replace_and_concurrency() {
-        assert_eq!(gun_fire_sound_distance(false, 1.0, 1.0, 0), 64);
-        assert_eq!(gun_fire_sound_distance(true, 1.0, 1.0, 0), 16);
-        assert_eq!(gun_fire_sound_distance(true, 1.0, 1.5, 0), 24);
+        assert_eq!(gun_fire_sound_distance(false, 1.0, 1.0), 64);
+        assert_eq!(gun_fire_sound_distance(true, 1.0, 1.0), 16);
+        assert_eq!(gun_fire_sound_distance(true, 1.0, 1.5), 24);
         assert!((quadratic_attenuation_volume(1.0, 32.0, 64.0) - 0.25).abs() < 1e-6);
         assert_eq!(quadratic_attenuation_volume(1.0, 80.0, 64.0), 0.0);
         // Entry value replaces fallback instead of multiplying; random range adds symmetrically.

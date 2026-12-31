@@ -5,13 +5,13 @@ use std::collections::HashMap;
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 use super::ResourceId;
-use super::gun_data::{ExplosionData, IgniteData, MovementSpeedData};
+use super::gun_data::{IgniteData, MovementSpeedData};
 
 fn default_ammo_stack_size() -> u32 {
     60
 }
 
-fn default_one_f32() -> f32 {
+fn default_one_f64() -> f64 {
     1.0
 }
 
@@ -69,6 +69,9 @@ pub struct AttachmentIndex {
     pub sort: i32,
     #[serde(default)]
     pub hidden: bool,
+    /// Only comes with a gun: there is no item of it to find.
+    #[serde(default, rename = "builtin_attachment")]
+    pub builtin: bool,
 }
 
 /// Numeric attachment modifier (`addend`, `percent`, `multiplier`, optional inline Lua `function`).
@@ -76,9 +79,9 @@ pub struct AttachmentIndex {
 /// Accepts either a full JSON object or a bare numeric shorthand (interpreted as `addend`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ModifierValue {
-    pub addend: f32,
-    pub percent: f32,
-    pub multiplier: f32,
+    pub addend: f64,
+    pub percent: f64,
+    pub multiplier: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
 }
@@ -97,13 +100,20 @@ impl Default for ModifierValue {
 #[derive(Deserialize)]
 struct ModifierValueObject {
     #[serde(default)]
-    addend: f32,
+    addend: f64,
     #[serde(default)]
-    percent: f32,
-    #[serde(default = "default_one_f32")]
-    multiplier: f32,
+    percent: f64,
+    #[serde(default = "default_one_f64")]
+    multiplier: f64,
     #[serde(default)]
     function: Option<String>,
+}
+
+impl ModifierValue {
+    /// One that only adds.
+    pub fn plus(addend: f64) -> Self {
+        Self { addend, ..Self::default() }
+    }
 }
 
 impl<'de> Deserialize<'de> for ModifierValue {
@@ -113,12 +123,8 @@ impl<'de> Deserialize<'de> for ModifierValue {
             serde_json::Value::Number(n) => {
                 let addend = n
                     .as_f64()
-                    .ok_or_else(|| de::Error::custom("modifier number out of range"))?
-                    as f32;
-                Ok(Self {
-                    addend,
-                    ..Self::default()
-                })
+                    .ok_or_else(|| de::Error::custom("modifier number out of range"))?;
+                Ok(Self::plus(addend))
             }
             serde_json::Value::Object(_) => {
                 let obj: ModifierValueObject =
@@ -144,6 +150,32 @@ pub struct RecoilModifier {
     pub pitch: Option<ModifierValue>,
     #[serde(default)]
     pub yaw: Option<ModifierValue>,
+}
+
+/// The older form of an attachment's recoil: each number is a share of the gun's own, added to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OldRecoilModifier {
+    #[serde(default)]
+    pub pitch: f32,
+    #[serde(default)]
+    pub yaw: f32,
+}
+
+/// What an attachment makes of the gun's explosion (`ExplosionModifierValue`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExplosionModifier {
+    #[serde(default)]
+    pub explode: bool,
+    #[serde(default)]
+    pub radius: ModifierValue,
+    #[serde(default)]
+    pub damage: ModifierValue,
+    #[serde(default)]
+    pub knockback: bool,
+    #[serde(default)]
+    pub destroy_block: bool,
+    #[serde(default)]
+    pub delay: ModifierValue,
 }
 
 /// Flash hider attenuation (`bool` or `f32` scale factor in TaCZ attachments).
@@ -245,7 +277,7 @@ pub struct AttachmentData {
     #[serde(default)]
     pub recoil: Option<RecoilModifier>,
     #[serde(default)]
-    pub recoil_modifier: Option<RecoilModifier>,
+    pub recoil_modifier: Option<OldRecoilModifier>,
     #[serde(default)]
     pub recoil_push: Option<crate::gunpack::gun_data::GunRecoilPushData>,
     #[serde(default)]
@@ -265,11 +297,17 @@ pub struct AttachmentData {
     #[serde(default)]
     pub rpm: Option<ModifierValue>,
     #[serde(default)]
-    pub extended_mag_level: u8,
+    pub extended_mag_level: i32,
     #[serde(default)]
     pub silence: Option<SilenceData>,
     #[serde(default)]
     pub flash_hider: Option<FlashHiderValue>,
+    #[serde(default)]
+    pub smoke_hider: Option<FlashHiderValue>,
+    #[serde(default)]
+    pub smoke_speed_scale: Option<f32>,
+    #[serde(default)]
+    pub smoke_count_scale: Option<f32>,
     #[serde(default)]
     pub smoke_directions: Option<serde_json::Value>,
     #[serde(default)]
@@ -277,7 +315,7 @@ pub struct AttachmentData {
     #[serde(default)]
     pub ignite: Option<IgniteData>,
     #[serde(default)]
-    pub explosion: Option<ExplosionData>,
+    pub explosion: Option<ExplosionModifier>,
     #[serde(default)]
     pub melee: Option<AttachmentMeleeData>,
     #[serde(default)]

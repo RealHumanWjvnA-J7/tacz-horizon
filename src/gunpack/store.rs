@@ -7,6 +7,7 @@ use std::sync::Arc;
 use arc_swap::{ArcSwap, Guard};
 use serde::{Deserialize, Serialize};
 
+use super::adapters::{AttachmentVariantIndex, SlotAdapterIndex};
 use super::gun_data::{GunData, GunIndex};
 use super::item_data::{AmmoIndex, AttachmentData, AttachmentIndex, BlockData, BlockIndex};
 use super::loader::{GunPackLoader, LoadedGunPack};
@@ -24,6 +25,10 @@ pub struct GunPackStore {
     pub ammo_index: BTreeMap<ResourceId, AmmoIndex>,
     pub attachments_index: BTreeMap<ResourceId, AttachmentIndex>,
     pub attachments_data: BTreeMap<ResourceId, AttachmentData>,
+    #[serde(default)]
+    pub slot_adapters_index: BTreeMap<ResourceId, SlotAdapterIndex>,
+    #[serde(default)]
+    pub attachment_variants_index: BTreeMap<ResourceId, AttachmentVariantIndex>,
     pub blocks_index: BTreeMap<ResourceId, BlockIndex>,
     pub blocks_data: BTreeMap<ResourceId, BlockData>,
     pub recipes: BTreeMap<ResourceId, GunSmithTableRecipe>,
@@ -41,6 +46,8 @@ impl GunPackStore {
             ammo_index: loaded.ammo_index,
             attachments_index: loaded.attachments_index,
             attachments_data: loaded.attachments_data,
+            slot_adapters_index: loaded.slot_adapters_index,
+            attachment_variants_index: loaded.attachment_variants_index,
             blocks_index: loaded.blocks_index,
             blocks_data: loaded.blocks_data,
             recipes: loaded.recipes,
@@ -180,6 +187,20 @@ impl SharedGunPackStore {
         self.inner.store(Arc::clone(&next));
         Ok(next)
     }
+}
+
+/// The real packs, for whoever has them: `TACZ_PACK_DIR` names the folder they are in. They are not
+/// this mod's to ship. Read once for all tests.
+#[cfg(test)]
+pub(crate) fn real_packs() -> Option<&'static GunPackStore> {
+    static PACKS: std::sync::OnceLock<Option<GunPackStore>> = std::sync::OnceLock::new();
+    PACKS
+        .get_or_init(|| {
+            let dir = std::env::var_os("TACZ_PACK_DIR")?;
+            let version = Version::parse(crate::runtime::MC_VERSION).ok()?;
+            Some(GunPackStore::load_from_dir(Path::new(&dir), &version).expect("packs"))
+        })
+        .as_ref()
 }
 
 #[cfg(test)]

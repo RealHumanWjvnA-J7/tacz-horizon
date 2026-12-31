@@ -29,7 +29,7 @@ impl TaczMod {
         let (Some(item), Some(gun)) = (&item, gun) else {
             return f(None);
         };
-        let rpm = AttachmentCacheProperty::recompute(gun, item, &store, None).map_or(gun.rpm, |c| c.rpm);
+        let rpm = AttachmentCacheProperty::recompute(gun, item, &store).rpm;
         let reserve = if item.uses_dummy_ammo() {
             item.dummy_ammo
         } else {
@@ -263,13 +263,13 @@ impl TaczMod {
         self.runtime.show_shot(host, gun, now);
         let silent = self.with_held(host, |held| {
             let h = held?;
-            let c = AttachmentCacheProperty::recompute(h.gun, h.item, h.store, None).ok()?;
+            let c = AttachmentCacheProperty::recompute(h.gun, h.item, h.store);
             let (loud, quiet) = (h.gun.fire_sound.fire_multiplier, h.gun.fire_sound.silence_multiplier);
-            Some((c.use_silence_sound, loud, quiet, c.silence_distance_addend))
+            Some((c.use_silence_sound, loud, quiet))
         });
-        let (silent, loud, quiet, add) = silent.unwrap_or((false, 1.0, 1.0, 0));
+        let (silent, loud, quiet) = silent.unwrap_or((false, 1.0, 1.0));
         use crate::client_render::sound::{effective_volume, gun_fire_sound_distance};
-        let reach = gun_fire_sound_distance(silent, loud, quiet, add);
+        let reach = gun_fire_sound_distance(silent, loud, quiet);
         let of = (effective_volume(1.0, silent), self.shot_pitch(), reach);
         let name = if silent { "silence" } else { "shoot" };
         self.runtime.play_sound(host, 0, gun, name, of);

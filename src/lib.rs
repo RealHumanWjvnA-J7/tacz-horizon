@@ -214,8 +214,7 @@ pub(crate) fn held_zoom(
     item: &GunItemState,
 ) -> f32 {
     let scope_zoom = item
-        .attachments
-        .get(&crate::gunpack::item_data::AttachmentType::Scope)
+        .seen_scope(store.get_gun_data(&item.gun_id))
         .and_then(|att| {
             let idx = store.attachments_index.get(&att.attachment_id)?;
             let disp = cr.assets.attachment_displays.get(&idx.display)?;
@@ -398,6 +397,10 @@ impl Hooks for TaczMod {
                 runtime: self.runtime.clone(),
                 kind: crate::client_render::slot_icon::SlotKind::Attachment,
             },
+        );
+        r.item_part(
+            gun_key,
+            crate::client_render::attach_tip::GunTip { runtime: self.runtime.clone() },
         );
         r.item_part(
             gun_key,

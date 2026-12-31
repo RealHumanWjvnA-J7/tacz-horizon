@@ -37,6 +37,7 @@ pub const THERMAL_SPRITE: &str = "tacz:gui/atlases/world/tacz/fx/thermal_glass";
 pub mod shells_decals;
 pub mod slot_icon;
 pub mod sound;
+pub mod stats;
 pub mod state;
 pub mod sway;
 pub mod third_person;
@@ -78,6 +79,7 @@ pub type MountedCacheKey = (
     ResourceId,
     Vec<(crate::gunpack::item_data::AttachmentType, ResourceId, u8, Option<u32>)>,
     u64,
+    std::collections::BTreeMap<crate::gunpack::item_data::AttachmentType, ResourceId>,
 );
 
 /// Returns `true` when `key` matches `item` and the current `uploaded_textures_gen`
@@ -87,9 +89,10 @@ pub fn mounted_key_matches(
     item: &crate::gun_fsm::item_state::GunItemState,
     uploaded_gen: u64,
 ) -> bool {
-    let (gid, atts, ugen) = key;
+    let (gid, atts, ugen, adapters) = key;
     gid == &item.gun_id
         && *ugen == uploaded_gen
+        && *adapters == item.slot_adapters
         && atts.len() == item.attachments.len()
         && atts.iter().all(|(k, id, z, lc)| {
             item.attachments
@@ -108,7 +111,7 @@ pub fn make_mounted_key(
         .iter()
         .map(|(&k, s)| (k, s.attachment_id.clone(), s.zoom_number, s.laser_color))
         .collect();
-    (item.gun_id.clone(), atts, uploaded_gen)
+    (item.gun_id.clone(), atts, uploaded_gen, item.slot_adapters.clone())
 }
 
 /// Central client-side render, animation, HUD, and audio state.
@@ -476,17 +479,9 @@ impl ClientRenderState {
         has_reserve_ammo: bool,
     ) {
         use crate::gunpack::gun_data::FireMode;
-        use crate::gunpack::item_data::AttachmentType;
-        let mag_ext = item
-            .attachment(AttachmentType::ExtendedMag)
-            .and_then(|att| {
-                store
-                    .attachments_index
-                    .get(&att.attachment_id)
-                    .and_then(|idx| store.attachments_data.get(&idx.data))
-                    .or_else(|| store.attachments_data.get(&att.attachment_id))
-            })
-            .map_or(0, |d| d.extended_mag_level as i64);
+        let mag_ext = store
+            .get_gun_data(&item.gun_id)
+            .map_or(0, |gd| i64::from(crate::gun_fsm::reload_bolt::mag_extend_level(gd, item, Some(store))));
         self.anim_fsm.env.mag_ext = mag_ext;
         if let Some(gd) = store.get_gun_data(&item.gun_id) {
             // Match `ModernKineticGunScriptAPI.java:223` (`bolt != Bolt.OPEN_BOLT`) and `useDummyAmmo`.
@@ -512,14 +507,9 @@ impl ClientRenderState {
                 self.anim_fsm.env.charge_threshold = 0.0;
             }
             let cache = crate::gun_fsm::attachment_cache::AttachmentCacheProperty::recompute(
-                gd, item, store, None,
-            )
-            .ok();
-            self.active_aim_time_s = cache.as_ref().map_or(gd.aim_time, |c| c.ads_time).max(0.0);
-            let rpm = cache
-                .as_ref()
-                .map_or(gd.rpm, |c| c.rpm)
-                .max(1);
+                gd, item, store);
+            self.active_aim_time_s = cache.ads_time.max(0.0);
+            let rpm = cache.rpm;
             let interval_ms = match item.fire_mode {
                 FireMode::Burst => crate::gun_fsm::shoot::burst_min_interval_ms(gd, rpm),
                 _ => crate::gun_fsm::shoot::rpm_to_interval_ms_with_heat(rpm, gd, item),

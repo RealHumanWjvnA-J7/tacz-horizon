@@ -18,7 +18,7 @@ use crate::gun_fsm::shoot::{
 };
 use crate::gun_fsm::shooter_state::ShooterState;
 use crate::gunpack::ResourceId;
-use crate::gunpack::gun_data::{FireMode, GunData};
+use crate::gunpack::gun_data::{BulletData, FireMode, GunData};
 use crate::gunpack::store::GunPackStore;
 
 /// Ballistic launch specification emitted by [`GunFsmService`] when a shot succeeds.
@@ -44,6 +44,10 @@ pub struct BulletSpawnSpec {
     pub has_silencer: bool,
     /// A script's own factor for this shot.
     pub damage_multiplier: f32,
+    /// The bullet's own data, with what attachments make of its explosion and fire.
+    pub bullet: BulletData,
+    /// Where each bullet goes when the gun's script says so: right and up, 8 blocks away.
+    pub pattern: Vec<[f64; 2]>,
     /// The shot pushes its shooter back this hard, in blocks a tick.
     pub recoil_push: f64,
 }
@@ -56,7 +60,8 @@ pub enum FsmOutput {
         gun_id: ResourceId,
         sound_name: String,
         silenced: bool,
-        distance_addend: i32,
+        /// How far others hear it, in blocks.
+        distance: i32,
     },
     ConsumeAmmo {
         ammo_id: ResourceId,
@@ -150,7 +155,7 @@ impl GunFsmService {
                 gun_id: item.gun_id.clone(),
                 sound_name: "draw".into(),
                 silenced: false,
-                distance_addend: 0,
+                distance: crate::config::DEFAULT_GUN_OTHER_SOUND_DISTANCE,
             },
             FsmOutput::SyncState,
         ]
@@ -187,7 +192,7 @@ impl GunFsmService {
                     gun_id: item.gun_id.clone(),
                     sound_name: "fire_select".into(),
                     silenced: false,
-                    distance_addend: 0,
+                    distance: crate::config::DEFAULT_GUN_OTHER_SOUND_DISTANCE,
                 },
                 FsmOutput::SyncState,
             ];
@@ -234,7 +239,7 @@ impl GunFsmService {
                 gun_id: item.gun_id.clone(),
                 sound_name: sound_name.into(),
                 silenced: false,
-                distance_addend: 0,
+                distance: crate::config::DEFAULT_GUN_OTHER_SOUND_DISTANCE,
             },
             FsmOutput::SyncState,
         ];
@@ -266,7 +271,7 @@ impl GunFsmService {
                     gun_id: item.gun_id.clone(),
                     sound_name: "bolt".into(),
                     silenced: false,
-                    distance_addend: 0,
+                    distance: crate::config::DEFAULT_GUN_OTHER_SOUND_DISTANCE,
                 },
                 FsmOutput::SyncState,
             ];
@@ -310,7 +315,7 @@ impl GunFsmService {
                         .map_or("melee_push", |b| b.kind.sound())
                         .into(),
                     silenced: false,
-                    distance_addend: 0,
+                    distance: crate::config::DEFAULT_GUN_OTHER_SOUND_DISTANCE,
                 },
                 FsmOutput::SyncState,
             ];
@@ -334,7 +339,7 @@ impl GunFsmService {
 
         // 1. Burst follow-up shot(s) (allows >20 Hz hyperbursts to keep exact BPM cadence).
         while let Some(ShootResult::Success) =
-            tick_burst(input.now_ms, gun_data, cache, item, state)
+            tick_burst(input.now_ms, gun_data, item, state)
         {
             outputs.extend(build_shot_outputs(gun_data, cache, item, state));
         }
@@ -413,18 +418,25 @@ impl GunFsmService {
 /// TaCZ `InaccuracyType.getInaccuracyType`: aim (only when fully aimed), lie, sneak, move, stand.
 /// `UseHipFireInaccuracyWhileAirborne` defaults to `false`.
 fn stance_inaccuracy(cache: &AttachmentCacheProperty, state: &ShooterState) -> f32 {
-    let (key, default) = if state.aiming_progress >= 1.0 {
-        ("aim", 0.15)
+    cache.spread(if state.aiming_progress >= 1.0 {
+        "aim"
     } else if state.is_crawling {
-        ("lie", 2.5)
+        "lie"
     } else if state.is_sneaking {
-        ("sneak", 3.5)
+        "sneak"
     } else if state.is_moving {
-        ("move", 5.75)
+        "move"
     } else {
-        ("stand", 5.0)
-    };
-    cache.inaccuracy.get(key).copied().unwrap_or(default).max(0.0)
+        "stand"
+    })
+}
+
+/// How hard a shot of `bullets` pushes its shooter back, in blocks a tick.
+pub(crate) fn push_of(cache: &AttachmentCacheProperty, state: &ShooterState, bullets: u32) -> f64 {
+    let ground = state.is_on_ground || state.is_crawling;
+    cache
+        .recoil_push
+        .map_or(0.0, |p| p.strength(ground, state.is_sneaking, state.is_crawling, bullets))
 }
 
 pub(crate) fn build_shot_outputs(
@@ -433,18 +445,18 @@ pub(crate) fn build_shot_outputs(
     item: &GunItemState,
     state: &ShooterState,
 ) -> Vec<FsmOutput> {
-    let spread = stance_inaccuracy(cache, state) * heat_lerp_inaccuracy(gun_data, item);
+    let spread = (stance_inaccuracy(cache, state) * heat_lerp_inaccuracy(gun_data, item)).max(0.0);
 
     let spec = BulletSpawnSpec {
         gun_id: item.gun_id.clone(),
         ammo_id: gun_data.ammo.clone(),
-        bullet_amount: gun_data.bullet.bullet_amount.max(1),
+        bullet_amount: cache.bullet_amount,
         speed: cache.ammo_speed,
         damage: cache.damage,
         knockback: cache.knockback,
         armor_ignore: cache.armor_ignore,
         head_shot_multiplier: cache.head_shot_multiplier,
-        pierce: cache.pierce,
+        pierce: cache.pierce.max(1) as u32,
         spread,
         aimed: state.aiming_progress >= 1.0,
         damage_adjust: cache.damage_adjust.clone(),
@@ -452,11 +464,13 @@ pub(crate) fn build_shot_outputs(
         is_silenced: cache.use_silence_sound,
         has_silencer: cache.has_silencer,
         damage_multiplier: 1.0,
-        recoil_push: cache.recoil_push.map_or(0.0, |p| {
-            let bullets = gun_data.bullet.bullet_amount;
-            let ground = state.is_on_ground || state.is_crawling;
-            p.strength(ground, state.is_sneaking, state.is_crawling, bullets)
-        }),
+        bullet: BulletData {
+            explosion: Some(cache.explosion),
+            ignite: Some(cache.ignite),
+            ..gun_data.bullet.clone()
+        },
+        pattern: Vec::new(),
+        recoil_push: push_of(cache, state, cache.bullet_amount),
     };
 
     vec![
@@ -469,7 +483,7 @@ pub(crate) fn build_shot_outputs(
                 "shoot".into()
             },
             silenced: cache.use_silence_sound,
-            distance_addend: cache.silence_distance_addend,
+            distance: cache.sound_distance,
         },
         FsmOutput::SyncState,
     ]
@@ -501,8 +515,7 @@ mod tests {
         .unwrap();
         let mut item = GunItemState::new_for_gun(ResourceId::parse("tacz:ak47").unwrap(), &gun);
         let cache =
-            AttachmentCacheProperty::recompute(&gun, &item, &GunPackStore::default(), None)
-                .unwrap();
+            AttachmentCacheProperty::recompute(&gun, &item, &GunPackStore::default());
         let mut state = ShooterState::default();
         let svc = GunFsmService::new();
 

@@ -49,6 +49,19 @@ impl<'a> Turn<'a> {
         }
     }
 
+    fn touch_up(
+        &mut self,
+        item: &mut GunItemState,
+        state: &mut ShooterState,
+        out: &mut [FsmOutput],
+        first: bool,
+    ) {
+        let input = self.input(item);
+        if let (Some(s), Some(_)) = (&mut self.scripts, &self.gun.script) {
+            s.touch_up(&input, item, state, out, first);
+        }
+    }
+
     pub fn shoot(
         &mut self,
         timestamp: i64,
@@ -75,6 +88,9 @@ impl<'a> Turn<'a> {
         let (res, mut out) = shot.unwrap_or_else(|| {
             self.fsm.try_shoot(self.now_ms, timestamp, self.gun, self.cache, item, state)
         });
+        if res == ShootResult::Success {
+            self.touch_up(item, state, &mut out, true);
+        }
         if fed {
             let used = lent.saturating_sub(item.ammo_count);
             item.ammo_count = 0;
@@ -109,6 +125,14 @@ impl<'a> Turn<'a> {
         match (&mut self.scripts, &self.gun.script) {
             (Some(s), Some(_)) => s.interrupt_reload(&input, item, state),
             _ => Vec::new(),
+        }
+    }
+    /// The script's own way to empty the gun.
+    pub fn unload(&mut self, item: &mut GunItemState, state: &mut ShooterState) -> Vec<FsmOutput> {
+        let input = self.input(item);
+        match &mut self.scripts {
+            Some(s) => s.unload(&input, item, state),
+            None => Vec::new(),
         }
     }
     pub fn bolt(&mut self, item: &mut GunItemState, state: &mut ShooterState) -> Vec<FsmOutput> {
@@ -155,6 +179,7 @@ impl<'a> Turn<'a> {
         }
         let store = Some(self.store);
         out.extend(self.fsm.tick_shooter(tick, self.gun, self.cache, store, item, state));
+        self.touch_up(item, state, &mut out, false);
         self.top_up(item);
         out
     }

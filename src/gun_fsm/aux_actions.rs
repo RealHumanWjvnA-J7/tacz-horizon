@@ -359,8 +359,7 @@ mod tests {
         .unwrap();
         let mut item = GunItemState::new_for_gun(ResourceId::parse("tacz:minigun").unwrap(), &gun);
         let cache =
-            AttachmentCacheProperty::recompute(&gun, &item, &GunPackStore::default(), None)
-                .unwrap();
+            AttachmentCacheProperty::recompute(&gun, &item, &GunPackStore::default());
         let mut state = ShooterState::default();
 
         // Shot 1 -> heat 10, not overheated.
@@ -426,8 +425,7 @@ mod tests {
         .unwrap();
         let mut item = GunItemState::new_for_gun(ResourceId::parse("tacz:minigun").unwrap(), &gun);
         let cache =
-            AttachmentCacheProperty::recompute(&gun, &item, &GunPackStore::default(), None)
-                .unwrap();
+            AttachmentCacheProperty::recompute(&gun, &item, &GunPackStore::default());
         let mut state = ShooterState::default();
 
         // Fire at 1200 rpm (1 shot every 50 ms) ticking heat every 50 ms (stops once overheated).

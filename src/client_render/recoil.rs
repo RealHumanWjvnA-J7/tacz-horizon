@@ -272,6 +272,12 @@ impl Default for RecoilController {
     }
 }
 
+/// What aiming leaves of the recoil: a magnifying sight would make it look stronger.
+pub fn aim_share(ads: f32, zoom: f32) -> f32 {
+    let ads = ads.clamp(0.0, 1.0);
+    (1.0 - ads) + ads / zoom.max(1.0).sqrt().min(1.5)
+}
+
 impl RecoilController {
     /// Deterministic fast PRNG in `[0.0, 1.0)` for sampling `[value[0], value[1]]` recoil ranges.
     fn next_unit(&mut self) -> f32 {
@@ -349,17 +355,21 @@ impl RecoilController {
         ads: f32,
         zoom: f32,
     ) {
-        let ads = ads.clamp(0.0, 1.0);
-        let zoom_div = zoom.max(1.0).sqrt().min(1.5);
-        let ads_mult = (1.0 - ads) + ads / zoom_div;
+        let share = aim_share(ads, zoom);
+        self.fire(gun_data, pitch_mult * share, yaw_mult * share);
+    }
+
+    /// Kicks the camera for one shot, by these shares of the gun's own recoil.
+    pub fn fire(&mut self, gun_data: &GunData, pitch: f32, yaw: f32) {
         self.shoot_sway_elapsed_ms = 0.0;
+        let (pitch_mult, yaw_mult) = (pitch, yaw);
         let Some(recoil) = &gun_data.recoil else {
             self.visual_kick = (self.visual_kick + 0.4).min(1.6);
-            self.visual_pitch = (self.visual_pitch + 0.3 * pitch_mult * ads_mult).min(1.5);
+            self.visual_pitch = (self.visual_pitch + 0.3 * pitch_mult).min(1.5);
             return;
         };
-        let pitch = self.sample_spline(&recoil.pitch, pitch_mult * ads_mult);
-        let yaw = self.sample_spline(&recoil.yaw, yaw_mult * ads_mult);
+        let pitch = self.sample_spline(&recoil.pitch, pitch_mult);
+        let yaw = self.sample_spline(&recoil.yaw, yaw_mult);
         let duration_s = pitch.duration().max(yaw.duration()).max(0.2);
 
         self.active = Some(ActiveRecoilCurve {
@@ -371,7 +381,7 @@ impl RecoilController {
             prev_yaw: 0.0,
         });
         self.visual_kick = (self.visual_kick + 1.0).min(1.6);
-        self.visual_pitch = (self.visual_pitch + 0.65 * pitch_mult * ads_mult).min(1.5);
+        self.visual_pitch = (self.visual_pitch + 0.65 * pitch_mult).min(1.5);
     }
 
     pub fn on_shoot(&mut self, gun_data: &GunData, recoil_mult: f32) {

@@ -55,6 +55,11 @@ pub struct GunSmithTableResult {
     pub item: Option<serde_json::Value>,
     #[serde(default)]
     pub extra_tag: Option<serde_json::Value>,
+    /// A gun's rounds and attachments. Without them it comes empty, with what it has when new.
+    #[serde(default)]
+    pub ammo_count: u32,
+    #[serde(default)]
+    pub attachments: std::collections::BTreeMap<super::item_data::AttachmentType, ResourceId>,
 }
 
 /// Raw `recipe_filters/*.json` configuration.

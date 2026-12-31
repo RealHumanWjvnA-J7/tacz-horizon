@@ -52,6 +52,36 @@ fn default_tracer_interval() -> i32 {
     -1
 }
 
+fn default_bullet_life() -> f32 {
+    10.0
+}
+
+fn default_bullet_five() -> f32 {
+    5.0
+}
+
+fn default_fire_mode() -> Vec<FireMode> {
+    vec![FireMode::Unknown]
+}
+
+fn default_reload_empty() -> f32 {
+    2.5
+}
+
+fn default_reload_tactical() -> f32 {
+    2.0
+}
+
+fn default_reload_timings() -> Option<ReloadTimings> {
+    Some(ReloadTimings::default())
+}
+
+/// A slot this version doesn't know is passed over; the gun still works.
+fn known_types<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<AttachmentType>, D::Error> {
+    let names = Vec::<serde_json::Value>::deserialize(d)?;
+    Ok(names.into_iter().filter_map(|n| serde_json::from_value(n).ok()).collect())
+}
+
 fn default_ammo_amount() -> u32 {
     30
 }
@@ -169,6 +199,7 @@ pub struct GunData {
     pub bolt: BoltType,
     #[serde(default = "default_rpm")]
     pub rpm: u32,
+    #[serde(default)]
     pub bullet: BulletData,
     #[serde(default)]
     pub fire_sound: FireSoundData,
@@ -192,7 +223,7 @@ pub struct GunData {
     pub weight: f32,
     #[serde(default)]
     pub movement_speed: MovementSpeedData,
-    #[serde(default)]
+    #[serde(default = "default_fire_mode")]
     pub fire_mode: Vec<FireMode>,
     #[serde(default)]
     pub fire_mode_adjust: HashMap<FireMode, FireModeAdjustData>,
@@ -218,88 +249,102 @@ pub struct GunData {
     pub melee: Option<GunMeleeData>,
     #[serde(default)]
     pub heat: Option<GunHeatData>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known_types")]
     pub allow_attachment_types: Vec<AttachmentType>,
     #[serde(default)]
-    pub builtin_attachments: HashMap<AttachmentType, BuiltinAttachmentEntry>,
+    pub builtin_attachments: HashMap<AttachmentType, BuiltinAttachments>,
     /// Per-gun attachment stat overrides (TaCZ 1.2.0 `exclusive_attachments`).
     #[serde(default)]
     pub exclusive_attachments: HashMap<ResourceId, super::item_data::AttachmentData>,
 }
 
-/// Entry in `builtin_attachments`: either a single default attachment ID (legacy)
-/// or a TaCZ 1.2.0 virtual OEM attachment group.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum BuiltinAttachmentEntry {
-    Single(ResourceId),
-    Group {
-        #[serde(default)]
-        attachments: Vec<ResourceId>,
-        #[serde(default)]
-        default_attached: Option<ResourceId>,
-        #[serde(default)]
-        display_attachment: Option<ResourceId>,
-        #[serde(default)]
-        show_icon: Option<bool>,
-    },
+/// What `builtin_attachments` says of one slot (`BuiltInAttachment`): attachments that come with the
+/// gun and need no item.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BuiltinAttachments {
+    /// All that may be picked while refitting.
+    pub attachments: Vec<ResourceId>,
+    /// On the gun when it is new.
+    #[serde(rename = "default_attached", skip_serializing_if = "Option::is_none")]
+    pub default_attachment: Option<ResourceId>,
+    /// Only drawn, for as long as the slot is empty: it changes nothing about how the gun shoots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_attachment: Option<ResourceId>,
+    pub show_icon: bool,
 }
 
-impl BuiltinAttachmentEntry {
-    /// Returns the attachment ID mounted by default on a newly created gun, if any.
-    pub fn default_attachment_id(&self) -> Option<&ResourceId> {
-        match self {
-            Self::Single(id) => Some(id),
-            Self::Group {
-                default_attached,
-                display_attachment,
-                ..
-            } => default_attached.as_ref().or(display_attachment.as_ref()),
-        }
-    }
-
-    /// Returns all unique built-in attachment IDs in deterministic display order.
-    pub fn all_ids(&self) -> Vec<&ResourceId> {
-        let mut out = Vec::new();
-        match self {
-            Self::Single(id) => out.push(id),
-            Self::Group {
-                attachments,
-                default_attached,
-                display_attachment,
-                ..
-            } => {
-                if let Some(d) = default_attached && !out.contains(&d) {
-                    out.push(d);
-                }
-                if let Some(d) = display_attachment && !out.contains(&d) {
-                    out.push(d);
-                }
-                for id in attachments {
-                    if !out.contains(&id) {
-                        out.push(id);
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// Returns `true` if `id` belongs to this built-in attachment entry.
+impl BuiltinAttachments {
     pub fn contains(&self, id: &ResourceId) -> bool {
-        match self {
-            Self::Single(single) => single == id,
-            Self::Group {
-                attachments,
-                default_attached,
-                display_attachment,
-                ..
-            } => {
-                attachments.iter().any(|a| a == id)
-                    || default_attached.as_ref() == Some(id)
-                    || display_attachment.as_ref() == Some(id)
-            }
+        self.attachments.contains(id)
+    }
+    /// The ones the refit screen offers. The one the gun shows anyway is not among them.
+    pub fn offered(&self) -> impl Iterator<Item = &ResourceId> {
+        self.attachments
+            .iter()
+            .filter(|id| self.show_icon && self.display_attachment.as_ref() != Some(*id))
+    }
+}
+
+impl<'de> Deserialize<'de> for BuiltinAttachments {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Ids {
+            One(ResourceId),
+            Many(Vec<ResourceId>),
         }
+        #[derive(Deserialize)]
+        struct Full {
+            #[serde(default)]
+            attachments: Option<Ids>,
+            #[serde(default)]
+            default_attached: Option<ResourceId>,
+            #[serde(default)]
+            default: Option<ResourceId>,
+            #[serde(default)]
+            display_attachment: Option<ResourceId>,
+            #[serde(default = "default_true")]
+            show_icon: bool,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Written {
+            Ids(Ids),
+            Full(Full),
+        }
+        Ok(match Written::deserialize(deserializer)? {
+            Written::Ids(Ids::One(id)) => Self {
+                attachments: vec![id.clone()],
+                default_attachment: None,
+                display_attachment: Some(id),
+                show_icon: false,
+            },
+            Written::Ids(Ids::Many(attachments)) => Self {
+                attachments,
+                default_attachment: None,
+                display_attachment: None,
+                show_icon: true,
+            },
+            Written::Full(f) => {
+                let mut attachments = match f.attachments {
+                    None => Vec::new(),
+                    Some(Ids::One(id)) => vec![id],
+                    Some(Ids::Many(ids)) => ids,
+                };
+                let default_attachment = f.default_attached.or(f.default);
+                if let Some(id) = &default_attachment
+                    && !attachments.contains(id)
+                {
+                    attachments.push(id.clone());
+                }
+                Self {
+                    attachments,
+                    default_attachment,
+                    display_attachment: f.display_attachment,
+                    show_icon: f.show_icon,
+                }
+            }
+        })
     }
 }
 
@@ -347,6 +392,35 @@ impl Default for ChargingData {
 }
 
 impl GunData {
+    /// What TaCZ asks of a gun before it takes it in (`CommonGunIndex.checkData`), and puts the
+    /// recoil's keyframes in order.
+    pub fn check(&mut self) -> Result<(), String> {
+        let must = |ok: bool, what: &str| if ok { Ok(()) } else { Err(what.to_owned()) };
+        must(self.ammo_amount >= 1, "ammo_amount must be at least 1")?;
+        let mags = self.extended_mag_ammo_amount.as_ref();
+        must(mags.is_none_or(|m| m.len() >= 3), "extended_mag_ammo_amount needs 3 numbers")?;
+        must(self.rpm >= 1, "rpm must be at least 1")?;
+        must(!self.fire_mode.is_empty(), "fire_mode is empty")?;
+        must(!self.fire_mode.contains(&FireMode::Unknown), "fire_mode is missing or unknown")?;
+        if let Some(recoil) = &mut self.recoil {
+            for frames in [&mut recoil.pitch, &mut recoil.yaw] {
+                for f in frames.iter() {
+                    must(f.value[0] <= f.value[1], "a recoil value's left must not be more than its right")?;
+                    must(f.time >= 0.0, "a recoil time must not be below 0")?;
+                }
+                frames.sort_by(|a, b| a.time.total_cmp(&b.time));
+            }
+        }
+        Ok(())
+    }
+
+    /// Shots a minute in `mode`, before attachments.
+    pub fn rpm_in(&self, mode: FireMode) -> i32 {
+        let more = self.fire_mode_adjust.get(&mode).map_or(0, |a| a.rpm);
+        let rpm = i32::try_from(self.rpm).unwrap_or(i32::MAX).saturating_add(more);
+        if rpm <= 0 { 300 } else { rpm }
+    }
+
     /// Returns the active charging configuration for `mode`, if any.
     #[inline]
     pub fn charging_for(&self, mode: FireMode) -> Option<&ChargingData> {
@@ -398,15 +472,17 @@ pub struct FireModeAdjustData {
 /// Ballistic parameters of the projectile fired by a gun.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BulletData {
-    #[serde(default = "default_one_f32")]
+    #[serde(default = "default_bullet_life")]
     pub life: f32,
     #[serde(default = "default_one_u32")]
     pub bullet_amount: u32,
+    #[serde(default = "default_bullet_five")]
     pub damage: f32,
     #[serde(default = "default_tracer_interval")]
     pub tracer_count_interval: i32,
     #[serde(default)]
     pub extra_damage: Option<ExtraDamageData>,
+    #[serde(default = "default_bullet_five")]
     pub speed: f32,
     #[serde(default)]
     pub gravity: f32,
@@ -423,6 +499,26 @@ pub struct BulletData {
     pub ignite_entity_time: u32,
     #[serde(default)]
     pub explosion: Option<ExplosionData>,
+}
+
+impl Default for BulletData {
+    fn default() -> Self {
+        Self {
+            life: default_bullet_life(),
+            bullet_amount: 1,
+            damage: default_bullet_five(),
+            tracer_count_interval: default_tracer_interval(),
+            extra_damage: None,
+            speed: default_bullet_five(),
+            gravity: 0.0,
+            knockback: 0.0,
+            friction: default_friction(),
+            pierce: 1,
+            ignite: None,
+            ignite_entity_time: default_ignite_entity_time(),
+            explosion: None,
+        }
+    }
 }
 
 /// Armor penetration, headshot multiplier, and stepped distance damage table.
@@ -506,18 +602,20 @@ pub struct DistanceDamagePair {
 
 /// Ignition flags for incendiary projectiles or attachments.
 ///
-/// Accepts either a boolean shorthand (`false` / `true`) or `{ ignite_entity, ignite_block }`.
+/// Accepts either a boolean shorthand (`false` / `true`) or `{ entity, block }`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct IgniteData {
+    #[serde(rename = "entity")]
     pub ignite_entity: bool,
+    #[serde(rename = "block")]
     pub ignite_block: bool,
 }
 
 #[derive(Deserialize)]
 struct IgniteDataObject {
-    #[serde(default)]
+    #[serde(default, rename = "entity")]
     ignite_entity: bool,
-    #[serde(default)]
+    #[serde(default, rename = "block")]
     ignite_block: bool,
 }
 
@@ -626,19 +724,32 @@ pub enum ReloadType {
     Magazine,
     Fuel,
     Inventory,
+    /// Round by round.
+    Manual,
 }
 
 /// Reload timing configuration.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReloadData {
     #[serde(rename = "type", default)]
     pub reload_type: ReloadType,
-    #[serde(default)]
+    #[serde(default = "default_reload_timings")]
     pub feed: Option<ReloadTimings>,
-    #[serde(default)]
+    #[serde(default = "default_reload_timings")]
     pub cooldown: Option<ReloadTimings>,
     #[serde(default)]
     pub infinite: bool,
+}
+
+impl Default for ReloadData {
+    fn default() -> Self {
+        Self {
+            reload_type: ReloadType::default(),
+            feed: default_reload_timings(),
+            cooldown: default_reload_timings(),
+            infinite: false,
+        }
+    }
 }
 
 impl ReloadData {
@@ -649,12 +760,18 @@ impl ReloadData {
 }
 
 /// Empty and tactical reload durations in seconds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReloadTimings {
-    #[serde(default)]
+    #[serde(default = "default_reload_empty")]
     pub empty: f32,
-    #[serde(default)]
+    #[serde(default = "default_reload_tactical")]
     pub tactical: f32,
+}
+
+impl Default for ReloadTimings {
+    fn default() -> Self {
+        Self { empty: default_reload_empty(), tactical: default_reload_tactical() }
+    }
 }
 
 /// Movement speed modifiers while holding, aiming, or reloading the gun.
@@ -989,5 +1106,51 @@ mod tests {
         assert!((h.max - 100.0).abs() < 1e-6);
         assert!((h.per_shot - 3.0).abs() < 1e-6);
         assert_eq!((h.cooling_delay, h.over_heat_time), (1000, 3000));
+    }
+
+    #[test]
+    fn built_in_attachments_are_read_in_each_of_their_forms() {
+        let read = |v: &str| serde_json::from_str::<BuiltinAttachments>(v).unwrap();
+        let offered = |b: &BuiltinAttachments| b.offered().map(|i| i.path().to_owned()).collect::<Vec<_>>();
+        let one = read(r#""tacz:a""#);
+        assert!(one.contains(&ResourceId::parse("tacz:a").unwrap()) && one.default_attachment.is_none());
+        assert_eq!(one.display_attachment, ResourceId::parse("tacz:a").ok());
+        assert!(offered(&one).is_empty());
+        assert_eq!(offered(&read(r#"["tacz:a", "tacz:b"]"#)), ["a", "b"]);
+        let full = read(r#"{ "attachments": "tacz:a", "default": "tacz:b", "display_attachment": "tacz:a" }"#);
+        assert_eq!(full.default_attachment, ResourceId::parse("tacz:b").ok());
+        assert_eq!(offered(&full), ["b"]);
+        assert_eq!(full, read(&serde_json::to_string(&full).unwrap()));
+        assert!(offered(&read(r#"{ "attachments": ["tacz:a"], "show_icon": false }"#)).is_empty());
+    }
+
+    #[test]
+    fn a_gun_tacz_would_not_take_is_refused() {
+        use crate::gunpack::jsonc::from_gson_str;
+        let read = |more: &str| {
+            let text = format!(r#"{{ "ammo": "tacz:9mm", "fire_mode": ["semi"], {more} }}"#);
+            from_gson_str::<GunData>(&text).map_err(|e| e.to_string()).and_then(|mut g| g.check().map(|()| g))
+        };
+        let g = read(r#""rpm": 600.0, "aim_time": null, "reload": { "type": "manual", "feed": { "empty": 1 } }"#);
+        let g = g.unwrap();
+        assert_eq!((g.rpm, g.aim_time, g.reload.reload_type), (600, 0.2, ReloadType::Manual));
+        let (feed, wait) = (g.reload.feed.unwrap(), g.reload.cooldown.unwrap());
+        assert_eq!((feed.empty, feed.tactical, wait.empty, wait.tactical), (1.0, 2.0, 2.5, 2.0));
+        assert_eq!((g.bullet.life, g.bullet.damage, g.bullet.speed), (10.0, 5.0, 5.0));
+        let g = read(r#""allow_attachment_types": ["scope", "bipod", "grip"]"#).unwrap();
+        assert_eq!(g.allow_attachment_types, [AttachmentType::Scope, AttachmentType::Grip]);
+        let g = read(r#""recoil": { "pitch": [{ "time": 0.5, "value": [0, 1] }, { "time": 0, "value": [1, 1] }] }"#);
+        assert_eq!(g.unwrap().recoil.unwrap().pitch[0].time, 0.0);
+        for wrong in [
+            r#""rpm": 0"#,
+            r#""ammo_amount": 0"#,
+            r#""extended_mag_ammo_amount": [1, 2]"#,
+            r#""fire_mode": []"#,
+            r#""fire_mode": ["unknown"]"#,
+            r#""recoil": { "yaw": [{ "time": 0, "value": [2, 1] }] }"#,
+            r#""recoil": { "yaw": [{ "time": -1, "value": [1, 1] }] }"#,
+        ] {
+            assert!(read(wrong).is_err(), "{wrong}");
+        }
     }
 }

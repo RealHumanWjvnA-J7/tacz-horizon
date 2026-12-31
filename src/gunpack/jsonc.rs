@@ -22,6 +22,32 @@ pub fn from_jsonc_str<T: DeserializeOwned>(input: &str) -> Result<T, GunPackErro
     Ok(serde_json::from_value(value)?)
 }
 
+/// As [`from_jsonc_str`], with two liberties TaCZ's own reader takes with a pack's data: a whole
+/// number may be written with a point (`600.0`), and `null` is as good as leaving a key out.
+pub fn from_gson_str<T: DeserializeOwned>(input: &str) -> Result<T, GunPackError> {
+    fn ease(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(map) => {
+                map.retain(|_, v| !v.is_null());
+                map.values_mut().for_each(ease);
+            }
+            serde_json::Value::Array(all) => all.iter_mut().for_each(ease),
+            serde_json::Value::Number(n) => {
+                if let Some(f) = n.as_f64().filter(|_| n.is_f64())
+                    && f.fract() == 0.0
+                    && f.abs() < 1e15
+                {
+                    *n = (f as i64).into();
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut value: serde_json::Value = serde_json::from_str(&strip_jsonc(input)?)?;
+    ease(&mut value);
+    Ok(serde_json::from_value(value)?)
+}
+
 fn strip_comments(input: &str) -> Result<String, GunPackError> {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();

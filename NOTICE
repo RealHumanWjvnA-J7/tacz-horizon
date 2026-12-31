@@ -82,3 +82,13 @@ The gun handling is ported anew from TaCZ's `client.gameplay`, `client.input` an
 (`src/local_player/`, `src/gun_fsm/actions.rs`): the client acts at once, one action at a time behind
 TaCZ's state lock, and shots are timed by when they were fired. Blows with a gun follow
 `ModernKineticGunItem.doMelee`, with bayonets and stocks. The assets are unchanged.
+
+10. Changes in 0.5.0 (2026-12-31)
+---------------------------------
+Gun data, attachments and what attachments change are ported anew from TaCZ's `resource`, `api.item`
+and `item` (`src/gun_fsm/attachment_cache.rs`, `src/gunpack/`): modifiers with their Lua functions,
+explosive, incendiary and slug rounds, risers (`src/gunpack/adapters.rs`), built-in attachments, the
+scripts' `modify_property`, `calcSpread` and `unload_ammo`, and the checks a gun's data has to pass.
+Attachments keep their zoom and laser colour off the gun, crafted guns come empty with the attachments
+their recipe names, and guns and attachments have TaCZ's tooltips (`src/client_render/stats.rs`). The
+assets are unchanged.

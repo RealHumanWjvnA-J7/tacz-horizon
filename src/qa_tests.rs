@@ -61,7 +61,7 @@ fn closed_bolt_chamber_30_plus_1_and_reload_cancel() {
     assert_eq!(item.ammo_count, 30);
     assert!(item.has_bullet_in_barrel);
 
-    let cache = AttachmentCacheProperty::recompute(&gd, &item, &store, None).unwrap();
+    let cache = AttachmentCacheProperty::recompute(&gd, &item, &store);
     let fsm = GunFsmService::default();
     let mut state = ShooterState::default();
 
@@ -162,13 +162,7 @@ fn qa_all_70_guns_load_bake_animate_and_shoot() {
         }
         // Init + attachment cache + basic shot
         let mut item = GunItemState::new_for_gun(gun_id.clone(), gd);
-        let cache = match AttachmentCacheProperty::recompute(gd, &item, &store, None) {
-            Ok(c) => c,
-            Err(e) => {
-                failures.push(format!("{name}: attachment cache error: {e}"));
-                continue;
-            }
-        };
+        let cache = AttachmentCacheProperty::recompute(gd, &item, &store);
         let mut st = ShooterState::default();
         if gd.reload.fed_from_inventory() {
             item.ammo_count = 1;

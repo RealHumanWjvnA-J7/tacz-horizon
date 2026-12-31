@@ -4,11 +4,15 @@
 use std::sync::Arc;
 
 use mod_api::{
-    ClientHost, ItemKey, ItemPart, ItemStack, TooltipComponentDrawEvent, TooltipComponentEvent,
+    ClientHost, ItemKey, ItemPart, ItemStack, Text, TooltipComponentDrawEvent,
+    TooltipComponentEvent, TooltipEvent,
+    text::{TextContent, TextStyle},
 };
 
 use crate::client_render::slot_icon::{SlotKind, dynamic_slot_sprite_id, slot_texture_for};
-use crate::gun_fsm::item_state::{read_attachment_id_from_stack, write_gun_request};
+use crate::gun_fsm::item_state::{
+    GunItemState, read_attachment_from_stack, read_attachment_id_from_stack, write_gun_request,
+};
 use crate::gunpack::ResourceId;
 use crate::gunpack::item_data::AttachmentType;
 use crate::runtime::TaczRuntime;
@@ -24,6 +28,9 @@ pub fn format_advanced_id_tooltip(key: &str, id: &ResourceId) -> String {
 }
 
 const PER_ROW: usize = 16;
+
+/// The game's name for the key that opens the refit screen.
+const REFIT_ACTION: &str = "key.tacz.refit";
 
 #[derive(Clone)]
 pub struct AttachmentTip {
@@ -51,14 +58,50 @@ impl AttachmentTip {
         let index = store.attachments_index.get(&id)?;
         let kind = index.attachment_type;
         let mut lines = Vec::new();
-        if let Ok(cr) = self.runtime.client_render.lock() {
-            if let Some(display) = cr.assets.attachment_displays.get(&index.display)
-                && kind == AttachmentType::Scope
-                && !display.zoom.is_empty()
-            {
-                let zoom: Vec<String> = display.zoom.iter().map(|z| format!("x{z}")).collect();
+        const GREY: u32 = 0xFFAA_AAAA;
+        if index.builtin {
+            // The translation colours itself with a code the text drawing here doesn't know.
+            let text = tr(host, "tooltip.tacz.attachment.builtin");
+            lines.push((text.trim_start_matches("§9").to_owned(), 0xFF55_55FF));
+        }
+        if let Some(key) = &index.tooltip {
+            lines.extend(tr(host, key).split('\n').map(|l| (l.to_owned(), GREY)));
+        }
+        let data = store.attachments_data.get(&index.data);
+        if data.is_some_and(|d| d.recoil_push.is_some()) {
+            lines.push((tr(host, "tooltip.tacz.attachment.recoil_push"), 0xFF55_FFFF));
+        }
+        for (v, name) in [
+            (data.and_then(|d| d.flash_hider), "flash_hider"),
+            (data.and_then(|d| d.smoke_hider), "smoke_hider"),
+        ] {
+            let Some(v) = v.map(|v| v.0).filter(|v| *v != 1.0) else { continue };
+            let (way, colour) = if v < 1.0 { ("decrease", 0xFF55_FF55) } else { ("increase", 0xFFFF_5555) };
+            lines.push((tr(host, &format!("tooltip.tacz.attachment.{name}.{way}")), colour));
+        }
+        if let Ok(cr) = self.runtime.client_render.lock()
+            && let Some(display) = cr.assets.attachment_displays.get(&index.display)
+        {
+            let own = display.laser.as_ref().map(|l| {
+                let hex = l.default_color.trim_start_matches('#').trim_start_matches("0x");
+                u32::from_str_radix(hex, 16).unwrap_or(0xFF_0000)
+            });
+            let laser = read_attachment_from_stack(stack).and_then(|a| a.laser_color).or(own);
+            if let Some(rgb) = laser {
+                let text = tr(host, "tooltip.tacz.attachment.laser.color");
+                lines.push((text.replace("%s", &format!("#{rgb:06X}")), 0xFF00_0000 | rgb));
+            }
+            if kind == AttachmentType::Scope && !display.zoom.is_empty() {
+                let zoom: Vec<String> = display.zoom.iter().map(|z| format!("x{z:?}")).collect();
                 lines.push((tr(host, "tooltip.tacz.attachment.zoom").replace("%s", &zoom.join(", ")), 0xFFFF_AA00));
             }
+        }
+        if let (AttachmentType::ExtendedMag, Some(level @ 1..=3)) = (kind, data.map(|d| d.extended_mag_level)) {
+            let colour = [GREY, 0xFF55_55FF, 0xFFFF_55FF][level as usize - 1];
+            lines.push((tr(host, &format!("tooltip.tacz.attachment.extended_mag_level_{level}")), colour));
+        }
+        if let Some(data) = data {
+            lines.extend(crate::client_render::stats::effects(data).into_iter().map(|(k, c)| (tr(host, &k), c)));
         }
         let mut guns: Vec<(i32, ResourceId)> = store
             .guns_index
@@ -68,6 +111,46 @@ impl AttachmentTip {
             .collect();
         guns.sort();
         Some(Tip { lines, guns: guns.into_iter().map(|(_, g)| g).collect() })
+    }
+}
+
+/// A gun's tooltip, as TaCZ's `ClientGunTooltip`: its rounds, damage and what else it does.
+#[derive(Clone)]
+pub struct GunTip {
+    pub runtime: Arc<TaczRuntime>,
+}
+
+#[mod_api::horizon_part]
+impl ItemPart for GunTip {
+    fn tooltip(&self, host: &dyn ClientHost, event: &mut TooltipEvent<'_>) {
+        let store = self.runtime.store.load_full();
+        // One not yet held is told as the gun it will be.
+        let item = GunItemState::read_from_stack(event.stack).or_else(|| {
+            let id = store.normalize_gun_id(&GunItemState::read_requested_gun_id(event.stack)?)?;
+            let gun = store.get_gun_data(&id)?;
+            Some(GunItemState::new_for_gun(id, gun))
+        });
+        let Some(item) = item else { return };
+        let (Some(gun), Some(index)) = (store.get_gun_data(&item.gun_id), store.guns_index.get(&item.gun_id)) else {
+            return;
+        };
+        let display = self.runtime.client_render.lock().ok().and_then(|cr| {
+            cr.assets.gun_displays.get(&index.display).cloned()
+        });
+        let key = Text::new(TextContent::Keybind(REFIT_ACTION.to_owned()));
+        let key = host.text_string(&key).map_or_else(|_| "Z".to_owned(), |k| k.to_uppercase());
+        let lines = crate::client_render::stats::gun_tooltip(
+            gun, index, &item, &store, display.as_deref(), &key, &|k| tr(host, k),
+        );
+        for parts in lines {
+            let first = parts.first().map_or(0xFFFF_FFFF, |p| p.1);
+            let line = parts.into_iter().fold(Text::literal(""), |line, (text, colour)| {
+                let mut style = TextStyle::default();
+                style.color = Some(format!("#{:06X}", colour & 0xFF_FFFF));
+                line.append(Text::literal(text).with_style(style))
+            });
+            event.lines.push((line, first));
+        }
     }
 }
 

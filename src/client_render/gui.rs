@@ -10,17 +10,16 @@ use mod_api::{
 };
 
 use super::gui_preview::{self, Preview};
-use crate::client_render::ClientRenderState;
+use crate::client_render::{ClientRenderState, stats};
 use crate::client_render::slot_icon::{
     SlotKind, ensure_atlas_sprites_indexed, ensure_slot_uploaded, resolve_slot_sprite,
     slot_texture_for,
 };
-use crate::gun_fsm::attachment_cache::AttachmentCacheProperty;
 use crate::gun_fsm::item_state::{
     GunItemState, read_attachment_id_from_stack, write_ammo_id_to_stack, write_attachment_id_to_stack,
     write_gun_request,
 };
-use crate::gunpack::ResourceId;
+use crate::gunpack::{ResourceId, adapters};
 use crate::gunpack::gun_data::FireMode;
 use crate::gunpack::item_data::AttachmentType;
 use crate::gunpack::jsonc::from_jsonc_str;
@@ -29,9 +28,9 @@ use crate::gunpack::store::GunPackStore;
 use crate::network::packets::{ClientMessagePlayerFireSelect, ID_C2S_FIRE_SELECT};
 use crate::network::sync_packets::{
     ClientMessageCraft, ClientMessageInstallVirtualAttachment, ClientMessageLaserColor,
-    ClientMessageRefitGun, ClientMessageSetAttachmentVariant, ClientMessageSetSlotAdapter,
+    ClientMessageRefitGun, ClientMessageSetSlotAdapter,
     ClientMessageUnloadAttachment, ID_C2S_CRAFT, ID_C2S_INSTALL_VIRTUAL_ATTACHMENT,
-    ID_C2S_LASER_COLOR, ID_C2S_REFIT_GUN, ID_C2S_SET_ATTACHMENT_VARIANT,
+    ID_C2S_LASER_COLOR, ID_C2S_REFIT_GUN,
     ID_C2S_SET_SLOT_ADAPTER, ID_C2S_UNLOAD_ATTACHMENT, LaserColorEntry,
 };
 use crate::workshop::{ATTACHMENT_TYPES, fits, ingredient_matches, representative_item};
@@ -511,7 +510,6 @@ enum Action {
     Slot(Option<AttachmentType>),
     Install(AttachmentType, i32),
     InstallVirtual(AttachmentType, ResourceId),
-    SetVariant(AttachmentType, String),
     SetAdapter(AttachmentType, String),
     CycleFireMode,
     Remove(AttachmentType),
@@ -692,6 +690,30 @@ fn refit_widgets(
         let label = tr(host, &format!("tooltip.tacz.attachment.{slot_name}"));
         w.tip = Some(if name.is_empty() { label } else { format!("{label}: {name}") });
         out.push(w);
+        if selected {
+            // The gun's risers for this slot, and none. The one chosen has a mark; those that what
+            // is in the slot doesn't go on are left out.
+            let on = installed.map(|a| &a.attachment_id);
+            let chosen = adapters::chosen_adapter(store, &item.gun_id, &item.slot_adapters, kind);
+            let mut choices: Vec<(String, String)> = adapters::adapters_for(store, &item.gun_id, kind)
+                .into_iter()
+                .filter(|(_, a)| on.is_none_or(|on| a.allows(store, on)))
+                .map(|(id, a)| (id.to_string(), tr(host, &a.name)))
+                .collect();
+            let direct = on.is_none_or(|on| adapters::allows_direct(store, &item.gun_id, on));
+            if direct && (chosen.is_some() || !choices.is_empty()) {
+                choices.insert(0, (String::new(), "-".to_owned()));
+            }
+            let now = chosen.map(|(id, _)| id.to_string()).unwrap_or_default();
+            for (n, (id, label)) in choices.into_iter().enumerate() {
+                let label = if id == now { format!("> {label}") } else { label };
+                out.push(widget(
+                    [(x - 74.0).max(8.0), 10.0 + SLOT + 14.0 + n as f32 * 11.0, 88.0, 10.0],
+                    Look::Flat(label),
+                    Action::SetAdapter(kind, id),
+                ));
+            }
+        }
         if selected && installed.is_some() {
             let mut unload = widget(
                 [x + 5.0, 10.0 + SLOT + 2.0, 8.0, 8.0],
@@ -700,50 +722,6 @@ fn refit_widgets(
             );
             unload.tip = Some(tr(host, "tooltip.tacz.refit.unload"));
             out.push(unload);
-            if kind == AttachmentType::Scope {
-                let current_adapter = installed
-                    .and_then(|a| a.adapter_id.as_deref())
-                    .unwrap_or("");
-                let row_y = 10.0 + SLOT + 14.0;
-                for (ai, (adapter_id, label, _)) in
-                    super::mounted::SCOPE_SLOT_ADAPTERS.iter().enumerate()
-                {
-                    let active = current_adapter == *adapter_id;
-                    let text = if active {
-                        format!("> {label}")
-                    } else {
-                        (*label).to_owned()
-                    };
-                    let mut btn = widget(
-                        [(x - 54.0).max(8.0), row_y + (ai as f32) * 11.0, 68.0, 10.0],
-                        Look::Flat(text),
-                        Action::SetAdapter(kind, (*adapter_id).to_owned()),
-                    );
-                    btn.tip = Some(format!("Adapter: {label}"));
-                    out.push(btn);
-                }
-            }
-            if let Some(inst) = installed {
-                let next_var = if inst.display_id.is_some() {
-                    String::new()
-                } else {
-                    store
-                        .attachments_index
-                        .get(&inst.attachment_id)
-                        .map(|idx| idx.display.to_string())
-                        .unwrap_or_default()
-                };
-                if !next_var.is_empty() || inst.display_id.is_some() {
-                    let vlabel = if inst.display_id.is_some() { "Reset" } else { "Var" };
-                    let mut vbtn = widget(
-                        [x + 15.0, 10.0 + SLOT + 2.0, 22.0, 8.0],
-                        Look::Flat(vlabel.to_owned()),
-                        Action::SetVariant(kind, next_var),
-                    );
-                    vbtn.tip = Some("Toggle attachment variant".to_owned());
-                    out.push(vbtn);
-                }
-            }
             if kind == AttachmentType::Laser {
                 const LASER_SWATCHES: [u32; 8] = [
                     0xFF2222, 0xFF8800, 0xFFEE22, 0x22FF44, 0x00FFFF, 0x2288FF, 0xFF22FF, 0xFFFFFF,
@@ -770,18 +748,21 @@ fn refit_widgets(
             Inventory(i32, ResourceId),
         }
         let mut entries: Vec<RefitEntry> = Vec::new();
+        let fits_now = |id: &ResourceId| adapters::fits(store, &item.gun_id, &item.slot_adapters, id, kind);
         if let Some(entry) = store
             .get_gun_data(&item.gun_id)
             .and_then(|gd| gd.builtin_attachments.get(&kind))
         {
-            for id in entry.all_ids() {
-                entries.push(RefitEntry::Virtual(id.clone()));
+            for id in entry.offered() {
+                if fits_now(id) && item.attachments.get(&kind).is_none_or(|a| a.attachment_id != *id) {
+                    entries.push(RefitEntry::Virtual(id.clone()));
+                }
             }
         }
         for (nth, s) in inventory(host).into_iter().enumerate() {
             if s.item() == keys.attachment
                 && let Some(id) = read_attachment_id_from_stack(&s)
-                && fits(store, &item.gun_id, &id, kind)
+                && fits_now(&id)
             {
                 entries.push(RefitEntry::Inventory(nth as i32, id));
             }
@@ -836,7 +817,7 @@ fn refit_widgets(
         fm.tip = Some("Click to switch fire mode".to_owned());
         out.push(fm);
         widget(
-            [11.0, 26.0 + 10.0 * stat_rows() as f32, 288.0, 12.0],
+            [11.0, 26.0 + 10.0 * stats::ROWS as f32, 288.0, 12.0],
             Look::Flat(tr(host, "gui.tacz.gun_refit.property_diagrams.hide")),
             Action::Stats,
         )
@@ -1074,24 +1055,11 @@ fn draw_smith(
     }
 }
 
-/// Rows of the property diagram under the fire mode.
-fn stat_rows() -> usize {
-    18
-}
-
 /// TaCZ's `GunPropertyDiagrams`: each value as a bar, green or red where attachments change it.
 fn draw_stats(host: &dyn ClientHost, draw: &mut dyn DrawContext, store: &GunPackStore, item: &GunItemState) {
     let Some(gun) = store.get_gun_data(&item.gun_id) else { return };
-    let mut bare = item.clone();
-    bare.attachments.clear();
-    let (Ok(now), Ok(base)) = (
-        AttachmentCacheProperty::recompute(gun, item, store, None),
-        AttachmentCacheProperty::recompute(gun, &bare, store, None),
-    ) else {
-        return;
-    };
     let (x, y) = (11.0, 11.0);
-    draw.fill([x, y, 288.0, 14.0 + 10.0 * stat_rows() as f32], 0xAF22_2222);
+    draw.fill([x, y, 288.0, 14.0 + 10.0 * stats::ROWS as f32], 0xAF22_2222);
     let grey = 0xFFCC_CCCC;
     let mode = match item.fire_mode {
         FireMode::Auto => "auto",
@@ -1106,66 +1074,24 @@ fn draw_stats(host: &dyn ClientHost, draw: &mut dyn DrawContext, store: &GunPack
     );
     draw.text(&mode, [x + 17.0, y + 5.0], grey, false);
 
-    let capacity = |i: &GunItemState| crate::gun_fsm::reload_bolt::effective_max_ammo(gun, i, Some(store)) as f32;
-    let spread = |c: &AttachmentCacheProperty, key: &str| c.inaccuracy.get(key).copied().unwrap_or(0.0);
-    let aim_accuracy = |c: &AttachmentCacheProperty| (1.0 - (spread(c, "aim") * 0.5).clamp(0.0, 1.0)) * 100.0;
-    let label_or = |key: &str, fallback: &str| {
-        let full_key = format!("gui.tacz.gun_refit.property_diagrams.{key}");
-        let t = tr(host, &full_key);
-        if t == full_key { fallback.to_owned() } else { t }
-    };
-    let fmt_int = |v: f32| format!("{v:.0}");
-    let fmt_s = |v: f32| format!("{v:.2}s");
-    let fmt_ms = |v: f32| format!("{v:.0}m/s");
-    let fmt_pct = |v: f32| format!("{:.1}%", v * 100.0);
-    let fmt_f2 = |v: f32| format!("{v:.2}");
-    let fmt_m = |v: f32| format!("{v:.1}m");
-    let fmt_x = |v: f32| format!("x{v:.2}");
-    let fmt_pct100 = |v: f32| format!("{v:.1}%");
-    let fmt_rpm = |v: f32| format!("{v:.0}rpm");
-    let fmt_kg = |v: f32| format!("{v:.2}kg");
-    // (label, value, value without attachments, full bar, more_is_better, format, suffix_delta_scale)
-    let rows: [(String, f32, f32, f32, bool, &dyn Fn(f32) -> String, bool); 18] = [
-        (label_or("ammo_capacity", "Ammo"), capacity(item), capacity(&bare), 100.0, true, &fmt_int, false),
-        (label_or("sprint_time", "SPT"), gun.sprint_time, gun.sprint_time, 0.5, false, &fmt_s, false),
-        (label_or("ads_time", "ADS"), now.ads_time, base.ads_time, 0.5, false, &fmt_s, false),
-        (label_or("ammo_speed", "Ammo Speed"), now.ammo_speed, base.ammo_speed, 600.0, true, &fmt_ms, false),
-        (label_or("armor_ignore", "AP Ratio"), now.armor_ignore, base.armor_ignore, 1.0, true, &fmt_pct, true),
-        (label_or("damage", "Damage"), now.damage, base.damage, 50.0, true, &fmt_f2, false),
-        (label_or("effective_range", "Eff.Range"), now.effective_range, base.effective_range, 100.0, true, &fmt_m, false),
-        (label_or("head_shot", "Headshot"), now.head_shot_multiplier, base.head_shot_multiplier, 5.0, true, &fmt_x, false),
-        (label_or("inaccuracy", "Hipfire"), spread(&now, "stand"), spread(&base, "stand"), 10.0, false, &fmt_f2, false),
-        (label_or("sneak_inaccuracy", "Sneak Spread"), spread(&now, "sneak"), spread(&base, "sneak"), 10.0, false, &fmt_f2, false),
-        (label_or("lie_inaccuracy", "Crawl Spread"), spread(&now, "lie"), spread(&base, "lie"), 10.0, false, &fmt_f2, false),
-        (label_or("aim_inaccuracy", "Accuracy"), aim_accuracy(&now), aim_accuracy(&base), 100.0, true, &fmt_pct100, false),
-        (label_or("knockback", "Knockback"), now.knockback, base.knockback, 1.0, true, &fmt_f2, false),
-        (label_or("pierce", "Pierce"), now.pierce as f32, base.pierce as f32, 5.0, true, &fmt_int, false),
-        (label_or("recoil", "Ver.Recoil"), now.recoil_pitch_multiplier, base.recoil_pitch_multiplier, 2.0, false, &fmt_f2, false),
-        (label_or("yaw_recoil", "Hor.Recoil"), now.recoil_yaw_multiplier, base.recoil_yaw_multiplier, 2.0, false, &fmt_f2, false),
-        (label_or("rpm", "RPM"), now.rpm as f32, base.rpm as f32, 1200.0, true, &fmt_rpm, false),
-        (label_or("weight", "Weight"), now.weight, base.weight, 20.0, false, &fmt_kg, false),
-    ];
-    for (n, (label, value, without, full, more_is_better, show, pct_delta)) in rows.into_iter().enumerate() {
+    for (n, row) in stats::rows(gun, item, store).into_iter().enumerate() {
         let ry = y + 15.0 + 10.0 * n as f32;
+        let label = tr(host, &format!("gui.tacz.gun_refit.property_diagrams.{}", row.key));
         draw.text(&label, [x + 5.0, ry], grey, false);
         let (bar, max) = (x + 83.0, 120.0);
         draw.fill([bar, ry + 2.0, max, 4.0], 0xFF00_0000);
-        let len = |v: f32| (v / full).clamp(0.0, 1.0) * max;
-        let (from, to) = (len(without), len(value));
-        draw.fill([bar, ry + 2.0, from.min(to), 4.0], 0xFFFF_FFFF);
-        let change = value - without;
-        if change.abs() > 1e-4 {
-            let colour = if (change > 0.0) == more_is_better { 0xFF55_FF55 } else { 0xFFFF_5555 };
-            draw.fill([bar + from.min(to), ry + 2.0, (to - from).abs(), 4.0], colour);
-            let delta = if pct_delta {
-                format!("{:+.1}%", change * 100.0)
-            } else {
-                format!("{change:+.2}")
-            };
-            draw.text(&format!("{} ({delta})", show(value)), [x + 210.0, ry], colour, false);
-        } else {
-            draw.text(&show(value), [x + 210.0, ry], grey, false);
+        let own = row.own as f32 * max;
+        let to = (own + row.change as f32 * max).clamp(0.0, max);
+        draw.fill([bar, ry + 2.0, own, 4.0], 0xFFFF_FFFF);
+        let colour = match row.better {
+            Some(true) => 0xFF55_FF55,
+            Some(false) => 0xFFFF_5555,
+            None => grey,
+        };
+        if row.better.is_some() {
+            draw.fill([bar + own.min(to), ry + 2.0, (to - own).abs(), 4.0], colour);
         }
+        draw.text(&row.text, [x + 210.0, ry], colour, false);
     }
 }
 
@@ -1302,15 +1228,6 @@ pub fn click(
                 gun_slot: 0,
                 attachment_type: kind as u8,
                 attachment_id: id.to_string(),
-            },
-        ),
-        Action::SetVariant(kind, variant_id) => send(
-            host,
-            ID_C2S_SET_ATTACHMENT_VARIANT,
-            &ClientMessageSetAttachmentVariant {
-                gun_slot: 0,
-                attachment_type: kind as u8,
-                variant_id,
             },
         ),
         Action::SetAdapter(kind, adapter_id) => send(

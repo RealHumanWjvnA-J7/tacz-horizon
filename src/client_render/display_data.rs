@@ -35,6 +35,15 @@ pub enum AmmoCountStyle {
     Percent,
 }
 
+/// How a gun's tooltip tells the damage of a round of several bullets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DamageStyle {
+    #[default]
+    Total,
+    PerProjectile,
+}
+
 /// Reads a `sounds` map, skipping entries that are empty (`""` means "no sound") or malformed
 /// instead of failing the whole display file (which would drop the gun's model).
 fn lenient_sounds<'de, D>(deserializer: D) -> Result<HashMap<String, SoundEntry>, D::Error>
@@ -230,6 +239,8 @@ pub struct GunDisplay {
     pub slot: Option<ResourceId>,
     #[serde(default)]
     pub ammo_count_style: AmmoCountStyle,
+    #[serde(default)]
+    pub damage_style: DamageStyle,
     /// How a player holds it, seen from outside: a `player_animator/` file...
     #[serde(default)]
     pub player_animator_3rd: Option<ResourceId>,
@@ -563,6 +574,9 @@ pub struct AttachmentDisplay {
     pub scope_lens: Option<ScopeLensConfig>,
     #[serde(default)]
     pub adapter: Option<String>,
+    /// Where a riser puts the sight on it, in texels.
+    #[serde(default)]
+    pub mount_offset: [f32; 3],
     #[serde(default, deserialize_with = "lenient_sounds")]
     pub sounds: HashMap<String, SoundEntry>,
 }
@@ -668,6 +682,7 @@ pub struct ClientAssetStore {
     pub player_clips: HashMap<ResourceId, std::sync::Arc<super::player_anim::ClipSet>>,
     pub ammo_displays: HashMap<ResourceId, AmmoDisplay>,
     pub attachment_displays: HashMap<ResourceId, AttachmentDisplay>,
+    pub slot_adapter_displays: HashMap<ResourceId, AttachmentDisplay>,
     /// Raw `assets/<ns>/scripts/*.lua` animation state machine sources.
     pub scripts: std::collections::BTreeMap<ResourceId, String>,
     /// Raw `assets/<ns>/particle_definitions/*.particle.json` texts by file stem.
@@ -716,6 +731,7 @@ impl ClientAssetStore {
         self.player_clips.clear();
         self.ammo_displays.clear();
         self.attachment_displays.clear();
+        self.slot_adapter_displays.clear();
         self.scripts.clear();
         self.particle_defs.clear();
         self.geo_sources.clear();
@@ -1000,6 +1016,19 @@ impl ClientAssetStore {
                 && let Ok(id) = ResourceId::new(ns, sub)
             {
                 self.attachment_displays.insert(id, display);
+            }
+            return;
+        }
+        if let Some(sub) = rel_slash
+            .strip_prefix("display/slot_adapters/")
+            .and_then(|s| s.strip_suffix(".json"))
+        {
+            if let Some(bytes) = eager_bytes
+                && let Ok(text) = std::str::from_utf8(bytes)
+                && let Ok(display) = from_jsonc_str::<AttachmentDisplay>(text)
+                && let Ok(id) = ResourceId::new(ns, sub)
+            {
+                self.slot_adapter_displays.insert(id, display);
             }
             return;
         }

@@ -11,7 +11,7 @@ of TaCZ's own source.
 | Stage | TaCZ's packages | |
 |---|---|---|
 | 1. Gun handling | `client.gameplay`, `client.input`, `entity.shooter`, their mixins | Done in 0.4.0 |
-| 2. Gun data and attachments | `resource`, `api.item`, `item` | |
+| 2. Gun data and attachments | `resource`, `api.item`, `item` | Done in 0.5.0 |
 | 3. Bullets and damage | `entity`, `util`, `event.ammo` | |
 | 4. Animation, first person, scopes | `api.client.animation`, `client.model`, `client.renderer` | |
 | 5. Screens, HUD, sounds, options | `client.gui`, `client.sound`, `config` | |
@@ -22,6 +22,11 @@ Only a pull of the trigger or a sprint that comes after a shell by shell reload 
 own shots that the server's ammo count doesn't show yet, so it shows none that doesn't happen. A click shorter than a
 tick fires. A bolt the server didn't take is asked for again.
 
+Stage 2 differs from TaCZ in these places. A script's `modify_property` for `damage` is asked for each distance as the
+shot goes, not as each bullet lands. An `extra_damage` with an empty `damage_adjust` counts as one without it, where TaCZ
+fails. A script's `modify_cached_property` isn't called: TaCZ calls it and then drops its answer. An attachment keeps
+the variant it is given, and a riser lifts the sight on it, but neither is drawn yet. That is part of stage 4.
+
 ## Tested with the real default pack
 
 Point `TACZ_PACK_DIR` and `TACZ_REF_DIR` at a folder with the unpacked `tacz_default_gun` and run `cargo test --lib`.
@@ -30,6 +35,11 @@ Point `TACZ_PACK_DIR` and `TACZ_REF_DIR` at a folder with the unpacked `tacz_def
   their own scripts where they have one.
 - Every gun is played from the mouse button to the server and back, with up to 4 ticks of delay each way: it fires at
   its own rate, every shot shown is one the server fired, and it empties, reloads and fires again.
+- Every gun, in each of its fire modes, bare, with each attachment it takes and with all slots full, has the damage,
+  range, speed, spread, recoil, rate of fire, weight, sound and other numbers that TaCZ's formulas give for the pack's
+  own files. The test works them out a second time, apart from the mod's code.
+- Every riser takes the sights it is made for, everything that comes with a gun goes on it, and every gun's recipe makes
+  it with the attachments it names.
 - All 70 animation scripts take every input in every state of ammunition without an error.
 - Every gun's place on the body is on the body.
 - All the pack's third-person animations play in every stance and action, and every gun is in its owner's hands.
@@ -39,7 +49,7 @@ Point `TACZ_PACK_DIR` and `TACZ_REF_DIR` at a folder with the unpacked `tacz_def
 | | |
 |---|---|
 | Interaction hints | The "press to interact" overlay and its block and entity lists |
-| Gun scripts | `calcSpread`, `unload_ammo`, `modifyProperty` hooks, `getNbt` and `getEntityUtil`. The default pack uses none |
+| Gun scripts | `getNbt` and `getEntityUtil`. The default pack uses neither |
 | Loot | Packs' loot injectors (the default pack has one: a Taurus 943 in the bonus chest) |
 | Servers | Sending gun packs, or links to them, to players who lack them |
 | Controllers | Rumble by `controllable` |

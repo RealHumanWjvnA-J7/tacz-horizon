@@ -490,6 +490,7 @@ mod tests {
             dummy_ammo: 100,
             max_dummy_ammo: 100,
             attachments: BTreeMap::new(),
+            slot_adapters: Default::default(),
             attachment_lock: true,
             hide_tooltip_part: 0x5,
             laser_color: None,

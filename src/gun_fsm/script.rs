@@ -14,10 +14,11 @@ use piccolo::{Closure, Executor, Table, Value};
 
 use crate::gun_fsm::attachment_cache::AttachmentCacheProperty;
 use crate::gun_fsm::item_state::GunItemState;
-use crate::gun_fsm::aux_actions::apply_shot_heat;
-use crate::gun_fsm::service::{FsmOutput, GunFsmService, build_shot_outputs};
+use crate::gun_fsm::aux_actions::{apply_shot_heat, heat_lerp_inaccuracy};
+use crate::gun_fsm::service::{FsmOutput, GunFsmService, build_shot_outputs, push_of};
 use crate::gun_fsm::shoot::{
-    ShootResult, burst_min_interval_ms, consume_round, rpm_to_interval_ms_with_heat,
+    ShootResult, burst_bpm_interval_ms, burst_min_interval_ms, consume_round,
+    rpm_to_interval_ms_with_heat,
 };
 use crate::gun_fsm::shooter_state::{ReloadState, ShooterState};
 use crate::gunpack::gun_data::{BoltType, FireMode, GunData, ReloadType};
@@ -222,6 +223,14 @@ function __gun_call(module, name, key, c, arg)
     c.result2 = b or -1
     c.answered = a ~= nil
 end
+function __gun_property(module, method, key, c, id, value)
+    __answer = module[method](api_of(key, c), id, value)
+end
+function __gun_spread(module, key, c, n, spread)
+    local at = module.calcSpread(api_of(key, c), n, spread)
+    __answer, __answer2 = nil, nil
+    if type(at) == "table" then __answer, __answer2 = at[1], at[2] end
+end
 function __gun_tasks(key, c)
     local api = api_of(key, c)
     local kept = {}
@@ -393,6 +402,197 @@ impl GunScripts {
         Ok(out)
     }
 
+    /// What the gun's `modify_property` makes of a number it is about to use. One that fails, or
+    /// answers with no number, leaves it as it was (`ModernKineticGunItem.modifyProperty`).
+    fn property(&mut self, input: &ScriptInput<'_>, id: &str, value: Value<'static>) -> Option<Value<'static>> {
+        let script = text_key(input.gun.script.as_ref()?);
+        let value = match value {
+            Value::Boolean(b) => b.to_string(),
+            Value::Integer(n) => n.to_string(),
+            Value::Number(n) if n.is_finite() => format!("{n:?}"),
+            _ => return None,
+        };
+        let key = input.shooter;
+        let run = format!(
+            "__gun_property(require(\"{script}\"), \"modify_property\", \"{key:x}\", __gun_c, \"{id}\", {value})"
+        );
+        if let Err(e) = self.chunk("@gun_property", &run) {
+            log::warn!("[tacz] gun script '{script}' failed to change {id}: {e}");
+            return None;
+        }
+        self.vm.lua_mut().enter(|ctx| match ctx.get_global("__answer") {
+            Value::Boolean(b) => Some(Value::Boolean(b)),
+            Value::Integer(n) => Some(Value::Integer(n)),
+            Value::Number(n) if n.is_finite() => Some(Value::Number(n)),
+            _ => None,
+        })
+    }
+    fn number(&mut self, input: &ScriptInput<'_>, id: &str, v: &mut f32) {
+        match self.property(input, id, Value::Number(f64::from(*v))) {
+            Some(Value::Integer(n)) => *v = n as f32,
+            Some(Value::Number(n)) => *v = n as f32,
+            _ => {}
+        }
+    }
+    fn whole(&mut self, input: &ScriptInput<'_>, id: &str, v: i64) -> i64 {
+        match self.property(input, id, Value::Integer(v)) {
+            Some(Value::Integer(n)) => n,
+            Some(Value::Number(n)) => n as i64,
+            _ => v,
+        }
+    }
+    fn flag(&mut self, input: &ScriptInput<'_>, id: &str, v: &mut bool) {
+        if let Some(Value::Boolean(b)) = self.property(input, id, Value::Boolean(*v)) {
+            *v = b;
+        }
+    }
+
+    /// Lets the gun's script change the numbers of the shots in `out` and where their bullets go;
+    /// `first` when they are the ones a burst starts with.
+    ///
+    /// TaCZ asks for the damage as each bullet lands. Here it is asked for every distance as the
+    /// shot goes, which comes to the same as long as the script goes by the damage alone.
+    pub fn touch_up(
+        &mut self,
+        input: &ScriptInput<'_>,
+        item: &mut GunItemState,
+        state: &mut ShooterState,
+        out: &mut [FsmOutput],
+        first: bool,
+    ) {
+        let gun = input.gun;
+        let (changes, aims) = (self.has(gun, "modify_property"), self.has(gun, "calcSpread"));
+        let shots = out.iter().any(|o| matches!(o, FsmOutput::SpawnBullet(_)));
+        if !shots || !(changes || aims) {
+            return;
+        }
+        let ready = self
+            .give_params(gun, &item.gun_id)
+            .and_then(|()| self.hand_over(input, item, state));
+        if let Err(e) = ready {
+            log::warn!("[tacz] {e}");
+            return;
+        }
+        for o in out.iter_mut() {
+            match o {
+                FsmOutput::SpawnBullet(spec) => {
+                    if changes {
+                        self.change_shot(input, item, state, spec);
+                    }
+                    if aims {
+                        spec.pattern = self.pattern(input, spec.bullet_amount, spec.spread);
+                    }
+                }
+                FsmOutput::PlaySound { sound_name, distance, .. }
+                    if changes && matches!(&**sound_name, "shoot" | "silence") =>
+                {
+                    let d = self.whole(input, "sound_distance", i64::from(*distance));
+                    *distance = d.clamp(0, 1 << 20) as i32;
+                }
+                _ => {}
+            }
+        }
+        if changes && first {
+            let burst = item.fire_mode == FireMode::Burst;
+            let count = if burst { i64::from(gun.burst_data.unwrap_or_default().count) } else { 1 };
+            let wait = if burst { burst_bpm_interval_ms(gun, input.cache.rpm) } else { 1 };
+            let count = self.whole(input, "burst_count", count).clamp(1, 1000);
+            let wait = self.whole(input, "burst_shoot_interval", wait).max(1);
+            state.burst_remaining = (count - 1) as u32;
+            state.burst_interval_ms = wait;
+            state.burst_next_shot_ms = if count > 1 { input.now_ms + wait } else { -1 };
+        }
+    }
+
+    fn change_shot(
+        &mut self,
+        input: &ScriptInput<'_>,
+        item: &GunItemState,
+        state: &ShooterState,
+        spec: &mut crate::gun_fsm::service::BulletSpawnSpec,
+    ) {
+        if let Some(heat) = input.gun.heat {
+            let mut most = heat.max;
+            self.number(input, "max_heat", &mut most);
+            if most != heat.max && most > 0.0 {
+                let mut hot = input.gun.clone();
+                let was = heat_lerp_inaccuracy(&hot, item);
+                hot.heat = Some(crate::gunpack::gun_data::GunHeatData { max: most, ..heat });
+                if was > 0.0 {
+                    spec.spread *= heat_lerp_inaccuracy(&hot, item) / was;
+                }
+            }
+        }
+        self.number(input, "inaccuracy", &mut spec.spread);
+        spec.spread = spec.spread.max(0.0);
+        // The script that fired the shot may have set a factor of its own on it.
+        let factor = if input.cache.ammo_speed > 0.0 { spec.speed / input.cache.ammo_speed } else { 1.0 };
+        let mut speed = input.cache.ammo_speed;
+        self.number(input, "ammo_speed", &mut speed);
+        spec.speed = (speed * factor).max(0.0);
+        let bullets = self.whole(input, "bullet_amount", i64::from(spec.bullet_amount));
+        spec.bullet_amount = bullets.clamp(1, 1000) as u32;
+        spec.recoil_push = push_of(input.cache, state, spec.bullet_amount);
+        self.number(input, "armor_ignore", &mut spec.armor_ignore);
+        self.number(input, "head_shot", &mut spec.head_shot_multiplier);
+        self.number(input, "knockback", &mut spec.knockback);
+        self.number(input, "effective_range", &mut spec.effective_range);
+        spec.pierce = self.whole(input, "pierce", i64::from(spec.pierce)).clamp(1, 1 << 20) as u32;
+
+        let b = &mut spec.bullet;
+        self.number(input, "bullet_life", &mut b.life);
+        self.number(input, "bullet_gravity", &mut b.gravity);
+        self.number(input, "bullet_friction", &mut b.friction);
+        let mut ignite = b.ignite.unwrap_or_default();
+        self.flag(input, "ignite_entity", &mut ignite.ignite_entity);
+        self.flag(input, "ignite_block", &mut ignite.ignite_block);
+        b.ignite = Some(ignite);
+        let burn = self.whole(input, "ignite_entity_time", i64::from(b.ignite_entity_time));
+        b.ignite_entity_time = burn.clamp(0, 1 << 20) as u32;
+        let mut blast = b.explosion.unwrap_or_default();
+        self.flag(input, "explode_enabled", &mut blast.explode);
+        if blast.explode {
+            self.number(input, "explosion_damage", &mut blast.damage);
+            self.number(input, "explosion_radius", &mut blast.radius);
+            self.flag(input, "explosion_knockback", &mut blast.knockback);
+            self.number(input, "explosion_delay", &mut blast.delay);
+            self.flag(input, "explosion_destroys_block", &mut blast.destroy_block);
+        }
+        b.explosion = Some(blast);
+
+        // A bullet of a shotgun has its share of the damage.
+        let of = spec.bullet_amount as f32;
+        for step in &mut spec.damage_adjust {
+            let mut each = (step.damage / of).max(0.0);
+            self.number(input, "damage", &mut each);
+            step.damage = each * of;
+        }
+        spec.damage = spec.damage_adjust.first().map_or(spec.damage, |s| s.damage);
+    }
+
+    /// Where the script's `calcSpread` sends each bullet. Empty when it leaves that to chance.
+    fn pattern(&mut self, input: &ScriptInput<'_>, bullets: u32, spread: f32) -> Vec<[f64; 2]> {
+        let Some(script) = input.gun.script.as_ref().map(text_key) else {
+            return Vec::new();
+        };
+        let mut all = Vec::new();
+        for n in 0..bullets {
+            let key = input.shooter;
+            let run = format!("__gun_spread(require(\"{script}\"), \"{key:x}\", __gun_c, {n}, {spread:?})");
+            if let Err(e) = self.chunk("@gun_spread", &run) {
+                log::warn!("[tacz] gun script '{script}' failed in calcSpread: {e}");
+                return Vec::new();
+            }
+            let at = self.vm.lua_mut().enter(|ctx| {
+                let of = |k| ctx.get_global(k).to_number().filter(|v: &f64| v.is_finite());
+                Some([of("__answer")?, of("__answer2")?])
+            });
+            let Some(at) = at else { return Vec::new() };
+            all.push(at);
+        }
+        all
+    }
+
     /// Runs the shooter's delayed tasks that are due.
     pub fn tasks(
         &mut self,
@@ -518,14 +718,15 @@ impl GunScripts {
             ("asked_later", false),
         ];
         let properties: &[(&'static str, f64)] = &[
-            ("ads_time", f64::from(input.cache.ads_time)),
+            ("ads", f64::from(input.cache.ads_time)),
             ("ammo_speed", f64::from(input.cache.ammo_speed)),
             ("armor_ignore", f64::from(input.cache.armor_ignore)),
             ("effective_range", f64::from(input.cache.effective_range)),
-            ("head_shot_multiplier", f64::from(input.cache.head_shot_multiplier)),
+            ("head_shot", f64::from(input.cache.head_shot_multiplier)),
             ("knockback", f64::from(input.cache.knockback)),
             ("pierce", f64::from(input.cache.pierce)),
-            ("rounds_per_minute", f64::from(input.cache.rpm)),
+            ("rpm", f64::from(input.cache.rpm)),
+            ("weight_modifier", f64::from(input.cache.weight)),
         ];
         self.vm
             .lua_mut()
@@ -742,6 +943,25 @@ impl GunScripts {
         started
     }
 
+    /// Empties the gun as its script does.
+    pub fn unload(
+        &mut self,
+        input: &ScriptInput<'_>,
+        item: &mut GunItemState,
+        state: &mut ShooterState,
+    ) -> Vec<FsmOutput> {
+        let mut out = Vec::new();
+        if !self.handles(input, state, "unload_ammo") {
+            return out;
+        }
+        match self.call("unload_ammo", input, item, state, None) {
+            Ok(o) => Self::told(&o, input.gun, &mut out),
+            Err(e) => Self::failed("unload_ammo", input, state, &e),
+        }
+        out.push(FsmOutput::SyncState);
+        out
+    }
+
     /// One tick of a bolt the script works. None when it works none.
     pub fn tick_bolt(
         &mut self,
@@ -883,7 +1103,6 @@ mod tests {
         ReloadStartResult, effective_max_ammo, mag_extend_level, resolved_bolt_times,
     };
     use crate::gun_fsm::service::ShooterTickInput;
-    use crate::gunpack::meta::Version;
     use crate::gunpack::store::GunPackStore;
 
     /// Loads one round after the other, as the packs' shotguns do, with words of its own.
@@ -936,8 +1155,8 @@ mod tests {
         let id = ResourceId::parse("tacz:test_gun").unwrap();
         let mut item = GunItemState::new_for_gun(id, &g);
         (item.ammo_count, item.has_bullet_in_barrel) = (0, false);
-        let cache = AttachmentCacheProperty::recompute(&g, &item, &GunPackStore::default(), None);
-        (scripts, g, item, cache.unwrap())
+        let cache = AttachmentCacheProperty::recompute(&g, &item, &GunPackStore::default());
+        (scripts, g, item, cache)
     }
     fn input<'a>(
         now_ms: i64,
@@ -1035,13 +1254,7 @@ mod tests {
         assert!(s.tick_reload(&i, &mut item, &mut state).is_some());
     }
 
-    /// The real packs, for whoever has them: `TACZ_PACK_DIR` names the folder they are in. They
-    /// are not this mod's to ship.
-    fn real_packs() -> Option<GunPackStore> {
-        let dir = std::env::var_os("TACZ_PACK_DIR")?;
-        let version = Version::parse(crate::runtime::MC_VERSION).ok()?;
-        Some(GunPackStore::load_from_dir(std::path::Path::new(&dir), &version).expect("packs"))
-    }
+    use crate::gunpack::store::real_packs;
 
     #[test]
     fn every_gun_of_the_real_packs_reloads_and_fires_dry() {
@@ -1060,11 +1273,11 @@ mod tests {
             scripted += usize::from(g.script.is_some());
             for (start, chambered) in [(0, false), (g.ammo_amount / 2, true)] {
                 let mut item = GunItemState::new_for_gun(id.clone(), g);
-                let cache = AttachmentCacheProperty::recompute(g, &item, &store, None).unwrap();
+                let cache = AttachmentCacheProperty::recompute(g, &item, store);
                 let open = g.bolt == BoltType::OpenBolt;
                 (item.ammo_count, item.has_bullet_in_barrel) = (start, chambered && !open);
                 let had = start + u32::from(item.has_bullet_in_barrel);
-                let max = effective_max_ammo(g, &item, Some(&store));
+                let max = effective_max_ammo(g, &item, Some(store));
                 let mut state = ShooterState::default();
                 state.reset_for_draw(0, 0.0);
                 let mut reserve = 500_u32;
@@ -1075,14 +1288,14 @@ mod tests {
                     reloading_consumes: true,
                     shooting_consumes: true,
                     max_ammo: max,
-                    mag_level: mag_extend_level(g, &item, Some(&store)),
+                    mag_level: mag_extend_level(g, &item, Some(store)),
                     gun: g,
                     cache: &cache,
                 };
                 let mut item = item.clone();
                 let mut now = 20_000;
                 let (r, _) =
-                    fsm.try_reload(now, reserve, cache.rpm, g, Some(&store), &item, false, &mut state);
+                    fsm.try_reload(now, reserve, cache.rpm, g, Some(store), &item, false, &mut state);
                 assert!(
                     matches!(
                         r,
@@ -1114,7 +1327,7 @@ mod tests {
                         ..ShooterTickInput::default()
                     };
                     out.extend(fsm.tick_shooter(
-                        tick, g, &cache, Some(&store), &mut item, &mut state,
+                        tick, g, &cache, Some(store), &mut item, &mut state,
                     ));
                     reserve -= taken(&out);
                     for o in &out {
@@ -1169,7 +1382,7 @@ mod tests {
                                     ..ShooterTickInput::default()
                                 };
                                 fsm.tick_shooter(
-                                    tick, g, &cache, Some(&store), &mut item, &mut state,
+                                    tick, g, &cache, Some(store), &mut item, &mut state,
                                 );
                             }
                         }
@@ -1185,7 +1398,7 @@ mod tests {
                         bolt_done: true,
                         ..ShooterTickInput::default()
                     };
-                    fsm.tick_shooter(tick, g, &cache, Some(&store), &mut item, &mut state);
+                    fsm.tick_shooter(tick, g, &cache, Some(store), &mut item, &mut state);
                 }
                 assert!(fired > 0 && item.ammo_count == 0, "{id}: {fired} fired");
             }
@@ -1209,23 +1422,23 @@ mod tests {
             let cr = &mut assets;
             let mut item = GunItemState::new_for_gun(id.clone(), g);
             (item.ammo_count, item.has_bullet_in_barrel) = (start, chambered);
-            let cache = AttachmentCacheProperty::recompute(g, &item, &store, None).unwrap();
-            let max = effective_max_ammo(g, &item, Some(&store));
+            let cache = AttachmentCacheProperty::recompute(g, &item, store);
+            let max = effective_max_ammo(g, &item, Some(store));
             let mut state = ShooterState::default();
             state.reset_for_draw(0, 0.0);
             let (mut now, mut reserve) = (20_000_i64, 50_u32);
             let show = |cr: &mut crate::client_render::ClientRenderState, item: &GunItemState| {
                 cr.set_held_item_env(item, max);
-                cr.sync_held_gun_env_from_store(&store, item, true);
+                cr.sync_held_gun_env_from_store(store, item, true);
             };
             show(cr, &item);
-            cr.switch_held_gun(None, &store, &id);
+            cr.switch_held_gun(None, store, &id);
             (0..80).for_each(|_| {
                 cr.anim_fsm.env.now_ms += 16.0;
                 cr.anim_fsm.tick(0.016);
             });
             let at = |now, reserve| ScriptInput { max_ammo: max, ..input(now, reserve, g, &cache) };
-            let (_, out) = fsm.try_reload(now, reserve, cache.rpm, g, Some(&store), &item, false, &mut state);
+            let (_, out) = fsm.try_reload(now, reserve, cache.rpm, g, Some(store), &item, false, &mut state);
             let empty = out.contains(&FsmOutput::ReloadStarted { is_empty: true });
             assert_eq!(empty, !chambered);
             let mut more = Vec::new();
@@ -1256,12 +1469,68 @@ mod tests {
         // Fired and not pumped yet: pumped first, then loaded.
         let mut item = GunItemState::new_for_gun(id, g);
         (item.ammo_count, item.has_bullet_in_barrel) = (3, false);
-        let cache = AttachmentCacheProperty::recompute(g, &item, &store, None).unwrap();
+        let cache = AttachmentCacheProperty::recompute(g, &item, store);
         let mut state = ShooterState::default();
         state.reset_for_draw(0, 0.0);
-        let (r, _) = fsm.try_reload(20_000, 50, cache.rpm, g, Some(&store), &item, false, &mut state);
+        let (r, _) = fsm.try_reload(20_000, 50, cache.rpm, g, Some(store), &item, false, &mut state);
         assert_eq!(r, ReloadStartResult::Blocked);
         fsm.try_bolt(20_000, cache.rpm, 50, g, &item, &mut state);
         assert!(state.is_bolting);
+    }
+
+    #[test]
+    fn a_script_changes_the_numbers_of_a_shot() {
+        const CHANGES: &str = r#"
+            local M = {}
+            local new = { ammo_speed = 400, bullet_amount = 4, damage = 3, head_shot = 9, pierce = 2.0,
+                bullet_life = 1, explode_enabled = true, explosion_radius = 7, ignite_block = true,
+                sound_distance = 5, burst_count = 3, burst_shoot_interval = 70, knockback = "no" }
+            function M.modify_property(api, id, was)
+                if id == "inaccuracy" then return was * api:getCachedProperty("rpm") / 60 end
+                if id == "armor_ignore" then error("not this one") end
+                return new[id]
+            end
+            function M.calcSpread(api, n, spread) return { n, spread } end
+            return M"#;
+        let id = ResourceId::parse("tacz:changes").unwrap();
+        let mut scripts = GunScripts::new(&[(id, CHANGES.to_owned())].into()).unwrap();
+        let g = gun(serde_json::json!({
+            "ammo": "tacz:12g", "bolt": "open_bolt", "rpm": 120, "fire_mode": ["semi"],
+            "script": "tacz:changes", "inaccuracy": { "stand": 2 },
+            "bullet": { "damage": 20.0, "speed": 200, "knockback": 0.5, "bullet_amount": 8,
+                "extra_damage": { "armor_ignore": 0.3 } }
+        }));
+        let (store, fsm) = (GunPackStore::default(), GunFsmService::new());
+        let mut item = GunItemState::new_for_gun(ResourceId::parse("tacz:g").unwrap(), &g);
+        let cache = AttachmentCacheProperty::recompute(&g, &item, &store);
+        let mut state = ShooterState::default();
+        let mut turn = crate::gun_fsm::actions::Turn {
+            fsm: &fsm, scripts: Some(&mut scripts), store: &store, gun: &g, cache: &cache, shooter: 1,
+            now_ms: 10_000, reserve: 0, creative: false, free: false,
+        };
+        let (res, out) = turn.shoot(10_000, 0.0, &mut item, &mut state);
+        assert_eq!(res, ShootResult::Success);
+        let Some(FsmOutput::SpawnBullet(b)) = out.first() else { panic!("{out:?}") };
+        assert_eq!((b.speed, b.bullet_amount, b.pierce, b.head_shot_multiplier), (400.0, 4, 2, 9.0));
+        // 3 for each of the 4 bullets.
+        assert_eq!((b.damage, b.damage_adjust[0].damage), (12.0, 12.0));
+        assert_eq!((b.armor_ignore, b.knockback, b.spread), (0.3, 0.5, 4.0));
+        let blast = b.bullet.explosion.unwrap();
+        assert_eq!((blast.explode, blast.radius, blast.damage), (true, 7.0, 2.0));
+        assert!(b.bullet.ignite.unwrap().ignite_block && !b.bullet.ignite.unwrap().ignite_entity);
+        assert_eq!(b.bullet.life, 1.0);
+        assert_eq!(b.pattern, [[0.0, 4.0], [1.0, 4.0], [2.0, 4.0], [3.0, 4.0]]);
+        assert!(out.iter().any(|o| matches!(o, FsmOutput::PlaySound { distance: 5, .. })));
+        assert_eq!((state.burst_remaining, state.burst_next_shot_ms), (2, 10_070));
+        // The shots that follow are changed as well, and keep the script's pace.
+        for (now, left) in [(10_070, 1), (10_140, 0)] {
+            let mut turn = crate::gun_fsm::actions::Turn {
+                fsm: &fsm, scripts: Some(&mut scripts), store: &store, gun: &g, cache: &cache, shooter: 1,
+                now_ms: now, reserve: 0, creative: false, free: false,
+            };
+            let out = turn.tick(false, &mut item, &mut state);
+            assert!(out.iter().any(|o| matches!(o, FsmOutput::SpawnBullet(b) if b.damage == 12.0)));
+            assert_eq!(state.burst_remaining, left);
+        }
     }
 }

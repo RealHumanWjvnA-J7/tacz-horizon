@@ -636,8 +636,7 @@ impl TaczMod {
         sway.rotation_deg[1] += shoot_ry_deg;
         let gun_disp = cr.assets.resolve_gun_display(&store, &item.gun_id).cloned();
         let ads_zoom = item
-            .attachments
-            .get(&crate::gunpack::item_data::AttachmentType::Scope)
+            .seen_scope(store.get_gun_data(&item.gun_id))
             .and_then(|att| {
                 let idx = store.attachments_index.get(&att.attachment_id)?;
                 let disp = cr.assets.attachment_displays.get(&idx.display)?;
@@ -645,18 +644,10 @@ impl TaczMod {
                 disp.zoom.get(z_idx).copied().filter(|z| *z > 1.0)
             })
             .unwrap_or_else(|| gun_disp.as_ref().map(|d| d.iron_zoom).unwrap_or(1.2));
-        let silenced = item
-            .attachments
-            .get(&crate::gunpack::item_data::AttachmentType::Muzzle)
-            .is_some_and(|att| {
-                store
-                    .attachments_index
-                    .get(&att.attachment_id)
-                    .and_then(|idx| store.attachments_data.get(&idx.data))
-                    .or_else(|| store.attachments_data.get(&att.attachment_id))
-                    .and_then(|d| d.silence.as_ref())
-                    .is_some_and(|s| s.use_silence_sound)
-            });
+        let silenced = store.get_gun_data(&item.gun_id).is_some_and(|gd| {
+            crate::gun_fsm::attachment_cache::attachment_data(gd, &item, &store)
+                .any(|d| d.silence.as_ref().is_some_and(|s| s.use_silence_sound))
+        });
         let renew_flash = gun_disp
             .as_ref()
             .and_then(|d| d.muzzle_flash.as_ref())
@@ -966,7 +957,7 @@ impl TaczMod {
         let ads = cr.aim_progress;
         let zoom = held_zoom(&cr, &store, &item);
         cr.base_world_fov_deg = event.degrees;
-        let pip_scope = if cr.cached_mounted_key.as_ref().is_some_and(|(gid, atts, _)| {
+        let pip_scope = if cr.cached_mounted_key.as_ref().is_some_and(|(gid, atts, ..)| {
             gid == &item.gun_id
                 && atts.len() == item.attachments.len()
                 && atts.iter().all(|(k, id, z, _)| {

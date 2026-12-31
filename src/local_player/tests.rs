@@ -96,7 +96,7 @@ impl<'a> Sim<'a> {
         effective_max_ammo(self.gun, &self.item, Some(self.store))
     }
     fn cache(&self) -> AttachmentCacheProperty {
-        AttachmentCacheProperty::recompute(self.gun, &self.item, self.store, None).unwrap()
+        AttachmentCacheProperty::recompute(self.gun, &self.item, self.store)
     }
     fn client<R>(&mut self, f: impl FnOnce(&mut LocalGun, &Held<'_>, &mut Vec<Act>, i64) -> R) -> R {
         let (item, reserve) = self.seen.clone();
@@ -275,10 +275,8 @@ impl<'a> Sim<'a> {
     }
 }
 
-fn pack() -> Option<GunPackStore> {
-    let dir = std::env::var_os("TACZ_PACK_DIR")?;
-    let version = crate::gunpack::meta::Version::parse(crate::runtime::MC_VERSION).ok()?;
-    Some(GunPackStore::load_from_dir(std::path::Path::new(&dir), &version).expect("packs"))
+fn pack() -> Option<&'static GunPackStore> {
+    crate::gunpack::store::real_packs()
 }
 /// Guns with a magazine of rounds.
 fn guns(store: &GunPackStore) -> Vec<ResourceId> {
@@ -288,11 +286,11 @@ fn guns(store: &GunPackStore) -> Vec<ResourceId> {
 #[test]
 fn every_gun_fires_as_fast_as_it_should_and_every_shot_shown_is_a_shot() {
     let Some(store) = pack() else { return };
-    let all = guns(&store);
+    let all = guns(store);
     assert!(all.len() > 40, "{}", all.len());
     for id in &all {
         for lag in [0, 1, 4] {
-            let mut sim = Sim::new(&store, id, lag);
+            let mut sim = Sim::new(store, id, lag);
             sim.draw();
             let auto = sim.item.fire_mode == FireMode::Auto;
             sim.hold(60);
@@ -317,9 +315,9 @@ fn every_gun_fires_as_fast_as_it_should_and_every_shot_shown_is_a_shot() {
 #[test]
 fn every_gun_empties_reloads_and_fires_again() {
     let Some(store) = pack() else { return };
-    for id in &guns(&store) {
+    for id in &guns(store) {
         for lag in [0, 2] {
-            let mut sim = Sim::new(&store, id, lag);
+            let mut sim = Sim::new(store, id, lag);
             if sim.gun.reload.fed_from_inventory() || sim.gun.reload.infinite {
                 continue;
             }
@@ -352,8 +350,8 @@ fn every_gun_empties_reloads_and_fires_again() {
 #[test]
 fn a_reload_right_after_a_shot_waits_and_then_fills_the_gun() {
     let Some(store) = pack() else { return };
-    for id in &guns(&store) {
-        let mut sim = Sim::new(&store, id, 1);
+    for id in &guns(store) {
+        let mut sim = Sim::new(store, id, 1);
         if sim.gun.reload.fed_from_inventory() || sim.gun.reload.infinite || sim.gun.ammo_amount < 2 {
             continue;
         }
@@ -385,7 +383,7 @@ fn a_new_pull_ends_a_shell_by_shell_reload_and_the_gun_fires() {
     let Some(store) = pack() else { return };
     let id = ResourceId::parse("tacz:m870").unwrap();
     for lag in [0, 1, 3] {
-        let mut sim = Sim::new(&store, &id, lag);
+        let mut sim = Sim::new(store, &id, lag);
         sim.item.ammo_count = 1;
         sim.seen.0.ammo_count = 1;
         sim.draw();
@@ -409,9 +407,9 @@ fn what_is_shown_ends_when_the_server_is_done() {
     };
     let mut render = ClientRenderState::default();
     render.assets.load_from_dir(std::path::Path::new(&dir));
-    for id in &guns(&store) {
+    for id in &guns(store) {
         for (start, chambered) in [(0, false), (1, true)] {
-            let mut sim = Sim::new(&store, id, 1);
+            let mut sim = Sim::new(store, id, 1);
             if sim.gun.reload.fed_from_inventory() || sim.gun.reload.infinite || sim.gun.ammo_amount < 2 {
                 continue;
             }
@@ -420,7 +418,7 @@ fn what_is_shown_ends_when_the_server_is_done() {
             sim.seen.0 = sim.item.clone();
             let max = sim.max();
             render.set_held_item_env(&sim.item, max);
-            render.switch_held_gun(None, &store, id);
+            render.switch_held_gun(None, store, id);
             sim.anim = Some(&mut render);
             sim.draw();
             sim.run(20);
@@ -448,7 +446,7 @@ fn what_is_shown_ends_when_the_server_is_done() {
 fn one_thing_at_a_time_is_done_with_a_gun() {
     let Some(store) = pack() else { return };
     let id = ResourceId::parse("tacz:ak47").unwrap();
-    let mut sim = Sim::new(&store, &id, 2);
+    let mut sim = Sim::new(store, &id, 2);
     sim.item.ammo_count = 3;
     sim.seen.0.ammo_count = 3;
     sim.draw();
@@ -483,7 +481,7 @@ fn one_thing_at_a_time_is_done_with_a_gun() {
 fn a_gun_in_the_hand_of_a_runner_fires_once_they_have_stopped() {
     let Some(store) = pack() else { return };
     let id = ResourceId::parse("tacz:ak47").unwrap();
-    let mut sim = Sim::new(&store, &id, 1);
+    let mut sim = Sim::new(store, &id, 1);
     sim.draw();
     sim.sprinting = true;
     sim.run(20);
@@ -497,8 +495,8 @@ fn a_gun_in_the_hand_of_a_runner_fires_once_they_have_stopped() {
 #[test]
 fn the_sights_come_down_for_a_reload_and_up_again_after() {
     let Some(store) = pack() else { return };
-    for id in guns(&store) {
-        let mut sim = Sim::new(&store, &id, 1);
+    for id in guns(store) {
+        let mut sim = Sim::new(store, &id, 1);
         if !sim.gun.force_aim_exit_on_reload || sim.gun.reload.fed_from_inventory() {
             continue;
         }

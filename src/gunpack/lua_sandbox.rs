@@ -200,38 +200,34 @@ end
         &mut self.lua
     }
 
-    /// Evaluates an inline attachment modifier function `(val, base) -> y`.
-    ///
-    /// Supports both TaCZ's `x, r -> y` assignment convention (e.g. `"if (x > 10) then y = 10 else y = x end"`)
-    /// and explicit `return` statements using either `(x, r)` or `(val, base)`.
-    pub fn eval_modifier(&mut self, script: &str, val: f64, base: f64) -> Result<f64, GunPackError> {
+    /// Runs an attachment modifier's `function`. It finds the value so far in `x` and the gun's own
+    /// in `r`, and leaves its answer in `y`: None when that is no number. TaCZ reads such scripts in
+    /// lower case.
+    pub fn eval_modifier(
+        &mut self,
+        script: &str,
+        value: f64,
+        base: f64,
+    ) -> Result<Option<f64>, GunPackError> {
+        let script = script.to_lowercase();
         let wrapped = format!(
-            "local x, r = ..., select(2, ...)\n\
-             local val, base = x, r\n\
-             local y = x\n\
-             local __res = (function()\n{script}\nend)()\n\
-             if __res ~= nil then return __res end\n\
-             return y"
+            "local x, r = ...\nlocal y\ndo\nlocal function modifier()\n{script}\nend\nmodifier()\nend\nreturn y"
         );
         let exec = self
             .lua
             .try_enter(|ctx| {
                 let closure = Closure::load(ctx, Some("@modifier"), wrapped.as_bytes())?;
-                Ok(ctx.stash(Executor::start(ctx, closure.into(), (val, base))))
+                Ok(ctx.stash(Executor::start(ctx, closure.into(), (value, base))))
             })
             .map_err(|e| GunPackError::LuaError(format!("modifier compile error: {e}")))?;
-
         run_with_fuel(&mut self.lua, &exec, self.fuel_budget)?;
-
         self.lua
             .try_enter(|ctx| {
-                let result: Value<'_> = ctx.fetch(&exec).take_result::<Value<'_>>(ctx)??;
-                match result.to_number() {
-                    Some(n) => Ok(n),
-                    None => Err(piccolo::Error::from_value(Value::String(
-                        piccolo::String::from_slice(&ctx, b"modifier did not return a number"),
-                    ))),
-                }
+                Ok(match ctx.fetch(&exec).take_result::<Value<'_>>(ctx)?? {
+                    Value::Integer(n) => Some(n as f64),
+                    Value::Number(n) => Some(n),
+                    _ => None,
+                })
             })
             .map_err(|e| GunPackError::LuaError(format!("modifier runtime error: {e}")))
     }
@@ -394,15 +390,10 @@ mod tests {
             .unwrap();
         assert_eq!(shots, 2.0);
 
-        // Inline modifier: TaCZ (x, r) -> y style and (val, base) return style.
-        let clamped = vm
-            .eval_modifier("if (x > 10) then y = 10 else y = x end", 15.0, 8.0)
-            .unwrap();
-        assert_eq!(clamped, 10.0);
-
-        let scaled = vm
-            .eval_modifier("return val * 0.5 + base", 20.0, 4.0)
-            .unwrap();
-        assert_eq!(scaled, 14.0);
+        // An attachment's function: `x` and `r` in, `y` out.
+        let mut run = |f: &str| vm.eval_modifier(f, 15.0, 8.0).unwrap();
+        assert_eq!(run("if (x > 10) then y = 10 else y = x end"), Some(10.0));
+        assert_eq!(run("y = x * 0.5 + r"), Some(15.5));
+        assert_eq!(run("local y = 3"), None);
     }
 }

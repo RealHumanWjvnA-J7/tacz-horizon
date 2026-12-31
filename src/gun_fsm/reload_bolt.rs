@@ -98,21 +98,14 @@ pub fn mag_extend_level(
     item: &GunItemState,
     store: Option<&GunPackStore>,
 ) -> u32 {
-    if gun_data.extended_mag_ammo_amount.is_none() {
-        return 0;
-    }
     let Some(mag) = item.attachment(AttachmentType::ExtendedMag) else {
         return 0;
     };
     let level = store
-        .and_then(|s| {
-            s.attachments_index
-                .get(&mag.attachment_id)
-                .and_then(|idx| s.attachments_data.get(&idx.data))
-                .or_else(|| s.attachments_data.get(&mag.attachment_id))
-        })
+        .and_then(|s| crate::gun_fsm::attachment_cache::data_of(gun_data, &mag.attachment_id, s))
+        .or_else(|| gun_data.exclusive_attachments.get(&mag.attachment_id))
         .map_or(0, |data| data.extended_mag_level);
-    u32::try_from(level).unwrap_or(0)
+    level.clamp(0, 3) as u32
 }
 
 /// Returns whether the firearm magazine is already at full capacity (`AbstractGunItem.java:108-115`).
@@ -244,7 +237,7 @@ pub fn tick_reload(
                     (0, 0)
                 }
             }
-            ReloadType::Magazine => {
+            ReloadType::Magazine | ReloadType::Manual => {
                 let t = if infinite {
                     needed
                 } else {
@@ -556,6 +549,7 @@ mod tests {
                 "ammo_amount": 30,
                 "bolt": "closed_bolt",
                 "rpm": 600,
+                "fire_mode": ["auto"],
                 "bullet": { "damage": 8.0, "speed": 200 },
                 "reload": {
                     "feed": { "empty": 1.2, "tactical": 0.9 },

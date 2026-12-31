@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 
 use zip::ZipArchive;
 
+use super::adapters::{AttachmentVariantIndex, SlotAdapterIndex};
 use super::gun_data::{GunData, GunIndex};
 use super::item_data::{AmmoIndex, AttachmentData, AttachmentIndex, BlockData, BlockIndex};
-use super::jsonc::from_jsonc_str;
 use super::meta::{PackMeta, Version, resolve_safe_path, validate_safe_relative_path};
 use super::recipes::{GUN_SMITH_TABLE_RECIPE_TYPE, GunSmithTableRecipe, RecipeFilter};
 use super::tags::AllowAttachmentTagMatcher;
@@ -65,6 +65,8 @@ pub struct LoadedGunPack {
     pub ammo_index: BTreeMap<ResourceId, AmmoIndex>,
     pub attachments_index: BTreeMap<ResourceId, AttachmentIndex>,
     pub attachments_data: BTreeMap<ResourceId, AttachmentData>,
+    pub slot_adapters_index: BTreeMap<ResourceId, SlotAdapterIndex>,
+    pub attachment_variants_index: BTreeMap<ResourceId, AttachmentVariantIndex>,
     pub blocks_index: BTreeMap<ResourceId, BlockIndex>,
     pub blocks_data: BTreeMap<ResourceId, BlockData>,
     pub allow_attachment_tags: AllowAttachmentTagMatcher,
@@ -740,6 +742,11 @@ fn parse_virtual_data_layer(
             ) else {
                 continue;
             };
+            let mut parsed = parsed;
+            if let Err(e) = parsed.check() {
+                log::warn!("[tacz] skipping gun '{rel}': {e}");
+                continue;
+            }
             out.guns_data.insert(id, parsed);
         } else if let Some(sub) = rest.strip_prefix("index/ammo/").and_then(|s| s.strip_suffix(".json")) {
             let (Some(id), Some(parsed)) = (
@@ -771,6 +778,24 @@ fn parse_virtual_data_layer(
                 continue;
             };
             out.attachments_data.insert(id, parsed);
+        } else if let Some(sub) = rest
+            .strip_prefix("index/slot_adapters/")
+            .and_then(|s| s.strip_suffix(".json"))
+        {
+            if let Ok(id) = ResourceId::new(ns, sub)
+                && let Some(parsed) = try_parse_utf8_jsonc::<SlotAdapterIndex>(bytes, rel)
+            {
+                out.slot_adapters_index.insert(id, parsed);
+            }
+        } else if let Some(sub) = rest
+            .strip_prefix("index/attachment_variants/")
+            .and_then(|s| s.strip_suffix(".json"))
+        {
+            if let Ok(id) = ResourceId::new(ns, sub)
+                && let Some(parsed) = try_parse_utf8_jsonc::<AttachmentVariantIndex>(bytes, rel)
+            {
+                out.attachment_variants_index.insert(id, parsed);
+            }
         } else if let Some(sub) = rest
             .strip_prefix("index/blocks/")
             .and_then(|s| s.strip_suffix(".json"))
@@ -866,7 +891,7 @@ fn try_parse_utf8_jsonc<T: serde::de::DeserializeOwned>(
             return None;
         }
     };
-    match from_jsonc_str(text) {
+    match super::jsonc::from_gson_str(text) {
         Ok(val) => Some(val),
         Err(e) => {
             log::warn!("[tacz] skipping malformed gunpack file '{rel_path}': {e}");

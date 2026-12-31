@@ -12,7 +12,7 @@ pub mod raycast;
 use std::collections::HashMap;
 
 use crate::ballistics::bullet::{
-    KineticBulletEntity, compute_initial_spawn_pos, compute_initial_velocity,
+    KineticBulletEntity, compute_initial_spawn_pos, compute_initial_velocity, compute_tacz_spread_velocity,
     speed_mps_to_blocks_per_tick,
 };
 use crate::ballistics::damage::{
@@ -30,7 +30,6 @@ use crate::ballistics::raycast::{
 };
 use crate::gun_fsm::service::BulletSpawnSpec;
 use crate::gunpack::ResourceId;
-use crate::gunpack::gun_data::BulletData;
 
 /// Shooter kinematics at the instant a firearm discharges.
 #[derive(Clone, Debug)]
@@ -135,7 +134,6 @@ impl BallisticsService {
         launch: &ShooterLaunchContext,
         spec: &BulletSpawnSpec,
         gun_display_id: ResourceId,
-        bullet_data: &BulletData,
     ) -> Vec<u64> {
         let count = spec.bullet_amount.max(1) as usize;
         let spawn_pos = compute_initial_spawn_pos(launch.old_pos, launch.pos, launch.eye_height);
@@ -145,14 +143,15 @@ impl BallisticsService {
         for idx in 0..count {
             let error = launch.spread_samples.get(idx).copied().unwrap_or([0.0; 3]);
 
-            let init_vel = compute_initial_velocity(
-                launch.pitch_deg,
-                launch.yaw_deg,
-                error,
-                speed_bpt,
-                launch.shooter_vel,
-                launch.on_ground,
-            );
+            let (pitch, yaw) = (launch.pitch_deg, launch.yaw_deg);
+            let init_vel = match spec.pattern.get(idx) {
+                Some(&[x, y]) => compute_tacz_spread_velocity(
+                    pitch, yaw, x, y, speed_bpt, launch.shooter_vel, launch.on_ground,
+                ),
+                None => compute_initial_velocity(
+                    pitch, yaw, error, speed_bpt, launch.shooter_vel, launch.on_ground,
+                ),
+            };
 
             let bullet_id = self.next_bullet_id;
             self.next_bullet_id = self.next_bullet_id.saturating_add(1);
@@ -170,7 +169,7 @@ impl BallisticsService {
                 spec.ammo_id.clone(),
                 spawn_pos,
                 init_vel,
-                bullet_data,
+                &spec.bullet,
                 pellet_is_tracer,
             );
             entity.base_damage = spec.damage.max(0.0);
@@ -361,6 +360,7 @@ impl BallisticsService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gunpack::gun_data::BulletData;
     use crate::ballistics::explosion::ExplosionEntityCandidate;
     use crate::ballistics::hitbox_helper::Aabb;
     use crate::ballistics::raycast::BlockRayHit;
@@ -501,6 +501,8 @@ mod tests {
             has_silencer: false,
             damage_multiplier: 1.0,
             recoil_push: 0.0,
+            pattern: Vec::new(),
+            bullet: bullet_data,
         };
 
         let launch = ShooterLaunchContext {
@@ -524,7 +526,6 @@ mod tests {
             &launch,
             &spec,
             ResourceId::new("tacz", "m24_display").unwrap(),
-            &bullet_data,
         );
         assert_eq!(ids.len(), 1);
         let bid = ids[0];
@@ -664,6 +665,8 @@ mod tests {
             has_silencer: false,
             damage_multiplier: 1.0,
             recoil_push: 0.0,
+            pattern: Vec::new(),
+            bullet: make_data(0.0),
         };
         let launch = ShooterLaunchContext {
             owner_id: Some(1),
@@ -686,13 +689,11 @@ mod tests {
             &launch,
             &spec,
             ResourceId::new("tacz", "rpg7_display").unwrap(),
-            &make_data(0.0),
         )[0];
         let bid_neg = service.spawn_bullet(
             &launch,
-            &spec,
+            &BulletSpawnSpec { bullet: make_data(-1.0), ..spec.clone() },
             ResourceId::new("tacz", "rpg7_display").unwrap(),
-            &make_data(-1.0),
         )[0];
 
         assert_eq!(service.get_bullet(bid_zero).unwrap().explosion_delay_ticks, Some(1));

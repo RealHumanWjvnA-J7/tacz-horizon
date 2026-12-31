@@ -83,30 +83,17 @@ mod tests {
     use crate::gun_fsm::shooter_state::ReloadState;
 
     fn cache_with(weight: f32, base: f32, aim: f32, reload: f32) -> AttachmentCacheProperty {
+        let gun = serde_json::from_str(r#"{ "ammo": "tacz:9mm" }"#).unwrap();
+        let item = crate::gun_fsm::item_state::GunItemState::new_for_gun(
+            crate::gunpack::ResourceId::parse("tacz:gun").unwrap(),
+            &gun,
+        );
         AttachmentCacheProperty {
-            damage_adjust: Vec::new(),
-            ads_time: 0.2,
-            ammo_speed: 200.0,
-            armor_ignore: 0.0,
-            damage: 10.0,
-            effective_range: 30.0,
-            explosion: None,
-            head_shot_multiplier: 1.5,
-            ignite: Default::default(),
-            inaccuracy: Default::default(),
-            knockback: 0.0,
-            pierce: 1,
-            recoil_push: None,
-            recoil_pitch_multiplier: 1.0,
-            recoil_yaw_multiplier: 1.0,
-            rpm: 600,
-            silence_distance_addend: 0,
-            use_silence_sound: false,
-            has_silencer: false,
             weight,
             movement_speed_base: base,
             movement_speed_aim: aim,
             movement_speed_reload: reload,
+            ..AttachmentCacheProperty::recompute(&gun, &item, &Default::default())
         }
     }
 

@@ -88,6 +88,8 @@ pub struct ShooterState {
     /// Remaining shots queued in an active burst cycle and next scheduled burst shot timestamp (ms).
     pub burst_remaining: u32,
     pub burst_next_shot_ms: i64,
+    /// Between the shots of the burst under way.
+    pub burst_interval_ms: i64,
     /// Monotonic shot counter matching `ShooterDataHolder.shootCount` (`LivingEntityMixin.java:230-233`).
     pub shoot_count: u64,
     /// The gun's script failed: its built-in rules stand in until the next draw.
@@ -125,6 +127,7 @@ impl Default for ShooterState {
             heard: 0,
             burst_remaining: 0,
             burst_next_shot_ms: -1,
+            burst_interval_ms: 300,
             shoot_count: 0,
             script_failed: false,
             script_fresh: true,

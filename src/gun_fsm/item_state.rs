@@ -17,6 +17,7 @@ pub const GUN_STATE_COMPONENT_ID: &str = "tacz:gun_state";
 pub struct AttachmentStack {
     pub attachment_id: ResourceId,
     #[serde(default)]
+    /// Another look for it, one of the packs' `attachment_variants`.
     pub display_id: Option<ResourceId>,
     #[serde(default)]
     pub zoom_number: u8,
@@ -24,9 +25,9 @@ pub struct AttachmentStack {
     pub laser_color: Option<u32>,
     #[serde(default)]
     pub is_virtual: bool,
-    /// Optional scope riser/adapter ID (TaCZ 1.2.0 `ClientMessageSetSlotAdapter`).
-    #[serde(default)]
-    pub adapter_id: Option<String>,
+    /// Where versions before 0.5.0 kept the slot's riser; it is the gun's now.
+    #[serde(default, skip_serializing)]
+    adapter_id: Option<String>,
 }
 
 impl AttachmentStack {
@@ -59,6 +60,9 @@ pub struct GunItemState {
     pub max_dummy_ammo: u32,
     #[serde(default)]
     pub attachments: BTreeMap<AttachmentType, AttachmentStack>,
+    /// The riser or other adapter chosen for a slot.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub slot_adapters: BTreeMap<AttachmentType, ResourceId>,
     #[serde(default)]
     pub attachment_lock: bool,
     #[serde(default)]
@@ -85,7 +89,7 @@ impl GunItemState {
             && gun_data.ammo_amount > 0;
         let mut attachments = BTreeMap::new();
         for (&slot, entry) in &gun_data.builtin_attachments {
-            if let Some(def_id) = entry.default_attachment_id() {
+            if let Some(def_id) = &entry.default_attachment {
                 let mut att = AttachmentStack::new(def_id.clone());
                 att.is_virtual = true;
                 attachments.insert(slot, att);
@@ -100,6 +104,7 @@ impl GunItemState {
             dummy_ammo: 0,
             max_dummy_ammo: 0,
             attachments,
+            slot_adapters: BTreeMap::new(),
             attachment_lock: false,
             hide_tooltip_part: 0,
             laser_color: None,
@@ -107,6 +112,26 @@ impl GunItemState {
             overheated: false,
             level_exp: 0,
         }
+    }
+
+    /// What is seen on the gun: its attachments, and in an empty slot the one the gun shows there.
+    /// That one doesn't count for how the gun shoots (`getBuiltinAttachment`).
+    pub fn seen_attachments(&self, gun: Option<&GunData>) -> BTreeMap<AttachmentType, AttachmentStack> {
+        let mut seen = self.attachments.clone();
+        for (&slot, own) in gun.iter().flat_map(|g| &g.builtin_attachments) {
+            if let Some(id) = &own.display_attachment {
+                seen.entry(slot).or_insert_with(|| AttachmentStack::new(id.clone()));
+            }
+        }
+        seen
+    }
+
+    /// The scope the player looks through, or the one the gun shows without one.
+    pub fn seen_scope(&self, gun: Option<&GunData>) -> Option<AttachmentStack> {
+        self.attachment(AttachmentType::Scope).cloned().or_else(|| {
+            let own = gun?.builtin_attachments.get(&AttachmentType::Scope)?;
+            own.display_attachment.clone().map(AttachmentStack::new)
+        })
     }
 
     /// Returns the attachment currently installed in `slot`, if any.
@@ -165,7 +190,13 @@ impl GunItemState {
 
     /// Deserializes [`GunItemState`] from a component JSON string.
     pub fn from_component_json(raw: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(raw)
+        let mut state: Self = serde_json::from_str(raw)?;
+        for (&slot, a) in &mut state.attachments {
+            if let Some(id) = a.adapter_id.take().and_then(|a| ResourceId::parse(&a).ok()) {
+                state.slot_adapters.entry(slot).or_insert(id);
+            }
+        }
+        Ok(state)
     }
 
     /// Reads [`GunItemState`] from a Horizon [`ItemStack`]'s `minecraft:custom_data` component.
@@ -351,6 +382,9 @@ fn parse_attachment_tag(tag: &Tag) -> Option<AttachmentStack> {
 
 /// Writes a string key into `minecraft:custom_data`, keeping other entries.
 fn write_custom_id(stack: &mut ItemStack, key: &str, id: &ResourceId) {
+    write_custom(stack, key, Tag::String(id.to_string().as_str().into()));
+}
+fn write_custom(stack: &mut ItemStack, key: &str, value: Tag) {
     let mut custom = stack
         .components()
         .and_then(|c| match c.as_nbt().get(&"minecraft:custom_data".into()) {
@@ -358,7 +392,7 @@ fn write_custom_id(stack: &mut ItemStack, key: &str, id: &ResourceId) {
             _ => None,
         })
         .unwrap_or_else(Compound::new);
-    custom.insert(key.into(), Tag::String(id.to_string().as_str().into()));
+    custom.insert(key.into(), value);
     let patch: Compound = [("minecraft:custom_data".into(), Tag::Compound(custom))].into();
     let _ = stack.apply_components(&patch);
 }
@@ -370,6 +404,28 @@ pub fn write_gun_request(host: Option<&dyn Host>, stack: &mut ItemStack, gun_id:
         let title = plain_name(&crate::gunpack::lang::gun_name(gun_id.namespace(), gun_id.path()));
         let _ = stack.set_display(h, Some(&title), &[]);
     }
+}
+
+/// Reads a `tacz:attachment` stack, with the zoom, laser colour and look it was taken off with.
+pub fn read_attachment_from_stack(stack: &ItemStack) -> Option<AttachmentStack> {
+    let Tag::Compound(custom) = stack.components()?.as_nbt().get(&"minecraft:custom_data".into())? else {
+        return None;
+    };
+    parse_attachment_tag(&Tag::Compound(custom.clone()))
+}
+
+/// Writes an attachment taken off a gun into a `tacz:attachment` stack.
+pub fn write_attachment_to_stack(host: Option<&dyn Host>, stack: &mut ItemStack, a: &AttachmentStack) {
+    if let Some(look) = &a.display_id {
+        write_custom_id(stack, "DisplayId", look);
+    }
+    if a.zoom_number != 0 {
+        write_custom(stack, "ZoomNumber", Tag::Int(i32::from(a.zoom_number)));
+    }
+    if let Some(c) = a.laser_color {
+        write_custom(stack, "LaserColor", Tag::Int((c & 0xFF_FFFF) as i32));
+    }
+    write_attachment_id_to_stack(host, stack, &a.attachment_id);
 }
 
 /// Reads `AttachmentId` from a `tacz:attachment` stack.
@@ -496,7 +552,8 @@ pub fn convert_legacy_custom_data(custom: &Compound) -> LegacyConvertResult {
             has_bullet_in_barrel,
             dummy_ammo,
             max_dummy_ammo,
-            attachments: BTreeMap::new(),
+            attachments: GunItemState::read_requested_attachments_from_custom(custom),
+            slot_adapters: BTreeMap::new(),
             attachment_lock,
             hide_tooltip_part,
             laser_color: None,
@@ -709,17 +766,34 @@ mod tests {
             }
         }"#;
         let gd: GunData = from_jsonc_str(json).unwrap();
+        let mut state = GunItemState::new_for_gun(ResourceId::parse("tacz:aug").unwrap(), &gd);
+        // Its own scope and stock are only seen: they have no part in how it shoots.
+        assert!(state.attachments.is_empty());
+        let seen = state.seen_attachments(Some(&gd));
+        assert_eq!(seen[&AttachmentType::Scope].attachment_id.to_string(), "tacz:scope_aug_default");
+        assert_eq!(seen[&AttachmentType::Stock].attachment_id.to_string(), "tacz:oem_stock_tactical");
+        let on = AttachmentStack::new(ResourceId::parse("tacz:sight_t1").unwrap());
+        state.install_attachment(AttachmentType::Scope, on.clone());
+        assert_eq!(state.seen_scope(Some(&gd)), Some(on));
+        // One it is given by default is on it, and counts.
+        let mut gd = gd;
+        let stock = gd.builtin_attachments.get_mut(&AttachmentType::Stock).unwrap();
+        stock.default_attachment = stock.display_attachment.clone();
         let state = GunItemState::new_for_gun(ResourceId::parse("tacz:aug").unwrap(), &gd);
-
-        let scope = state.attachment(AttachmentType::Scope).unwrap();
-        assert_eq!(scope.attachment_id.to_string(), "tacz:scope_aug_default");
-        assert!(scope.is_virtual);
-        let stock = state.attachment(AttachmentType::Stock).unwrap();
-        assert_eq!(stock.attachment_id.to_string(), "tacz:oem_stock_tactical");
-        assert!(stock.is_virtual);
+        assert!(state.attachment(AttachmentType::Stock).unwrap().is_virtual);
 
         let store = GunPackStore::default();
-        let cache = AttachmentCacheProperty::recompute(&gd, &state, &store, None).unwrap();
+        let cache = AttachmentCacheProperty::recompute(&gd, &state, &store);
         assert!((cache.damage - 15.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_riser_kept_on_its_sight_moves_to_the_gun() {
+        let old = r#"{ "gun_id": "tacz:g", "fire_mode": "semi", "attachments": {
+            "scope": { "attachment_id": "tacz:s", "adapter_id": "tacz:riser_rail_mid" } } }"#;
+        let state = GunItemState::from_component_json(old).unwrap();
+        assert_eq!(state.slot_adapters[&AttachmentType::Scope].to_string(), "tacz:riser_rail_mid");
+        let again = GunItemState::from_component_json(&state.to_component_json().unwrap()).unwrap();
+        assert_eq!(state, again);
     }
 }

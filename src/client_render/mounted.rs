@@ -10,27 +10,22 @@ use crate::gun_fsm::item_state::GunItemState;
 use crate::gunpack::item_data::AttachmentType;
 use crate::gunpack::store::GunPackStore;
 
-/// Scope riser/adapter presets from `tacz_default_gun/assets/tacz/display/slot_adapters/*.json`.
-/// Tuple: `(adapter_id, display_label, mount_offset_y_texels)`.
-pub const SCOPE_SLOT_ADAPTERS: &[(&str, &str, f32)] = &[
-    ("", "No Adapter", 0.0),
-    ("tacz:riser_pistol_low", "Pistol Low", 0.375),
-    ("tacz:riser_pistol_mid", "Pistol Mid", 1.0),
-    ("tacz:riser_pistol_high", "Pistol High", 1.25),
-    ("tacz:riser_rail_mid", "Rail Mid", 0.75),
-    ("tacz:riser_rail_unity", "Unity Riser", 0.85),
-    ("tacz:riser_rail_high", "Rail High", 1.825),
-];
-
-/// Returns the Y mount offset in blocks (`mount_offset_y_texels / 16.0`) for `adapter_id`.
-pub fn slot_adapter_y_offset(adapter_id: Option<&str>) -> f32 {
-    let Some(id) = adapter_id.filter(|s| !s.is_empty()) else {
-        return 0.0;
-    };
-    SCOPE_SLOT_ADAPTERS
-        .iter()
-        .find(|(key, _, _)| *key == id)
-        .map_or(0.0, |(_, _, y)| *y / 16.0)
+/// How much higher a riser puts the sight on it, in blocks (`mount_offset` of its display).
+fn riser_height(
+    cr: &ClientRenderState,
+    store: &GunPackStore,
+    item: &GunItemState,
+    sight: &crate::gunpack::ResourceId,
+) -> f32 {
+    crate::gunpack::adapters::chosen_adapter(
+        store,
+        &item.gun_id,
+        &item.slot_adapters,
+        AttachmentType::Scope,
+    )
+    .filter(|(_, a)| a.allows(store, sight))
+    .and_then(|(_, a)| cr.assets.slot_adapter_displays.get(&a.display))
+    .map_or(0.0, |d| d.mount_offset[1] / 16.0)
 }
 
 #[derive(Clone)]
@@ -200,12 +195,13 @@ fn sprite_id(texture: &crate::gunpack::ResourceId) -> String {
 /// What to draw on `item`. Models are baked once and cached; textures come from [`upload`].
 pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunItemState) -> Vec<Mounted> {
     let mut out = Vec::new();
-    for (&kind, stack) in &item.attachments {
-        let level = store
-            .attachments_index
-            .get(&stack.attachment_id)
-            .and_then(|i| store.attachments_data.get(&i.data))
-            .map_or(0, |d| d.extended_mag_level);
+    let gun = store.get_gun_data(&item.gun_id);
+    for (kind, stack) in item.seen_attachments(gun) {
+        let level = if kind == AttachmentType::ExtendedMag {
+            gun.map_or(0, |g| crate::gun_fsm::reload_bolt::mag_extend_level(g, item, Some(store)) as u8)
+        } else {
+            0
+        };
         let parts = display_of(cr, store, &stack.attachment_id)
             .and_then(|d| {
                 let model = d.model.clone()?;
@@ -296,7 +292,7 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
         let thermal = lens_params.is_thermal();
         let adapter = display_of(cr, store, &stack.attachment_id).and_then(|d| d.adapter.clone());
         let adapter_y_offset = if kind == AttachmentType::Scope {
-            slot_adapter_y_offset(stack.adapter_id.as_deref())
+            riser_height(cr, store, item, &stack.attachment_id)
         } else {
             0.0
         };
@@ -323,7 +319,7 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
 
 /// Notes which of the held gun's attachment skins the atlas holds (client tick).
 pub fn upload(host: &mut dyn ClientHost, cr: &mut ClientRenderState, store: &GunPackStore, item: &GunItemState) {
-    for stack in item.attachments.values() {
+    for stack in item.seen_attachments(store.get_gun_data(&item.gun_id)).values() {
         let Some(display) = display_of(cr, store, &stack.attachment_id) else { continue };
         let Some(texture) = display.texture.as_ref() else { continue };
         let sprite = sprite_id(texture);
@@ -338,19 +334,6 @@ pub fn upload(host: &mut dyn ClientHost, cr: &mut ClientRenderState, store: &Gun
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn slot_adapter_offsets_match_tacz_1_2_0_display_json() {
-        assert_eq!(slot_adapter_y_offset(None), 0.0);
-        assert_eq!(slot_adapter_y_offset(Some("")), 0.0);
-        assert_eq!(slot_adapter_y_offset(Some("tacz:unknown")), 0.0);
-        assert!((slot_adapter_y_offset(Some("tacz:riser_pistol_low")) - 0.375 / 16.0).abs() < 1e-6);
-        assert!((slot_adapter_y_offset(Some("tacz:riser_pistol_mid")) - 1.0 / 16.0).abs() < 1e-6);
-        assert!((slot_adapter_y_offset(Some("tacz:riser_pistol_high")) - 1.25 / 16.0).abs() < 1e-6);
-        assert!((slot_adapter_y_offset(Some("tacz:riser_rail_mid")) - 0.75 / 16.0).abs() < 1e-6);
-        assert!((slot_adapter_y_offset(Some("tacz:riser_rail_unity")) - 0.85 / 16.0).abs() < 1e-6);
-        assert!((slot_adapter_y_offset(Some("tacz:riser_rail_high")) - 1.825 / 16.0).abs() < 1e-6);
-    }
 
     #[test]
     fn scope_view_applies_scope_pos_bind_rotation() {

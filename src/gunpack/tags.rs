@@ -88,6 +88,11 @@ impl AllowAttachmentTagMatcher {
         self.contains_safe(&allow_tag, attachment_id, &mut visited)
     }
 
+    /// Whether `attachment` carries `tag`, itself or by a tag in it.
+    pub fn has(&self, tag: &ResourceId, attachment: &ResourceId) -> bool {
+        self.contains_safe(tag, attachment, &mut HashSet::new())
+    }
+
     fn contains_safe(
         &self,
         tag_id: &ResourceId,
