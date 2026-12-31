@@ -273,8 +273,7 @@ impl TaczMod {
                             .client_render
                             .lock()
                             .is_ok_and(|cr| cr.anim_fsm.is_reloading());
-                    let trigger_held =
-                        input.attack_down || std::mem::take(&mut input.charge_trigger_edge);
+                    let (button_held, trigger_held) = input.take_charge_trigger(item.fire_mode);
                     if crate::gun_fsm::shoot::tick_charging(
                         trigger_held,
                         on_cooldown,
@@ -284,6 +283,7 @@ impl TaczMod {
                     ) && let Some(net) = self.payloads.get()
                     {
                         input.last_charge_fire_ms = now;
+                        input.charge_spent = true;
                         let client_ts = now.saturating_sub(input.base_timestamp_ms);
                         let _ = net.c2s_shoot.send(
                             host,
@@ -295,11 +295,12 @@ impl TaczMod {
                     }
                     (
                         input.is_crawling,
-                        input.attack_down || input.charge_state.charge_progress > 0.0,
+                        button_held || input.charge_state.charge_progress > 0.0,
                     )
                 } else {
                     input.charge_state.charge_progress = 0.0;
                     input.charge_trigger_edge = false;
+                    input.attack_down = false;
                     (input.is_crawling, false)
                 }
             } else {

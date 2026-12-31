@@ -36,3 +36,9 @@ inside `tacz.hmod` and retain their own respective licenses from their upstream 
 This copy was modified from tacz-horizon 0.1.1 by sivorytks: its pin moved from Horizon c666da0
 (Minecraft 26.3) to Horizon 66610a2 (Minecraft 26.4.1), and its registry lock was regenerated with
 Horizon's launcher. The source code in `src/` and the assets are unchanged.
+
+4. Changes in 0.1.3 (2026-12-31)
+--------------------------------
+Revolvers (rhino357, taurus500, taurus943) fire: `src/gun_fsm/input.rs` and `src/client_hooks.rs`
+count the attack button as held when any of a tick's readings had it down, and a charged semi gun
+fires once a pull. The assets are unchanged.

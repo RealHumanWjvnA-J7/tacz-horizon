@@ -42,7 +42,10 @@ pub struct ClientGunInputState {
     pub is_aiming: bool,
     pub is_crawling: bool,
     pub attack_up_streak: u32,
+    /// The attack button was down in any reading since the last client tick.
     pub attack_down: bool,
+    /// The charged shot of this trigger pull is fired: semi guns wait for the next pull.
+    pub charge_spent: bool,
     pub charge_trigger_edge: bool,
     pub last_charge_fire_ms: i64,
     pub last_charge_gun: Option<crate::gunpack::ResourceId>,
@@ -100,6 +103,26 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+impl ClientGunInputState {
+    /// Notes one reading of the attack button. Horizon reads the buttons twice a tick, and the
+    /// second reading is this mod's own answer to the first, which is always "up": so one "down"
+    /// counts for the whole tick.
+    fn note_attack(&mut self, down: bool) {
+        self.attack_down |= down;
+    }
+    /// Takes this tick's readings of the attack button: whether it is held, and whether it pulls
+    /// a charged trigger. A gun that can't keep firing charges once a pull (`ShootKey.autoShoot`).
+    pub fn take_charge_trigger(&mut self, mode: FireMode) -> (bool, bool) {
+        let down = std::mem::take(&mut self.attack_down);
+        let clicked = std::mem::take(&mut self.charge_trigger_edge);
+        if clicked || !down {
+            self.charge_spent = false;
+        }
+        let held = down || clicked;
+        (held, held && (mode == FireMode::Auto || !self.charge_spent))
+    }
+}
+
 /// Intercepts vanilla attack/use clicks when holding a firearm, suppressing vanilla
 /// block digging / item use and dispatching C2S shoot & aim packets.
 pub fn handle_client_click_input(
@@ -136,7 +159,7 @@ pub fn handle_client_click_input(
     let held_auto =
         is_auto && vanilla.attack_down && (now - input_state.last_auto_send_ms >= 25);
     let trigger_shoot = !has_charging && (clicked_edge || held_auto);
-    input_state.attack_down = vanilla.attack_down;
+    input_state.note_attack(vanilla.attack_down);
     if has_charging && clicked_edge {
         input_state.charge_trigger_edge = true;
     }
@@ -292,4 +315,68 @@ pub fn poll_client_keybinds(
         }
     }
     inspect_pressed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gun_fsm::shoot::tick_charging;
+    use crate::gunpack::gun_data::GunData;
+
+    /// One of the default pack's revolvers, by the numbers that set its trigger.
+    fn revolver(max: f32) -> GunData {
+        serde_json::from_value(serde_json::json!({
+            "ammo": "tacz:357mag", "ammo_amount": 6, "bolt": "open_bolt", "rpm": 200,
+            "bullet": { "damage": 20.0, "speed": 200 }, "fire_mode": ["semi"],
+            "charging": { "semi": {
+                "type": "auto", "increase_per_tick": 0.1, "decrease_per_tick": 0.1,
+                "decrease_on_fire": max, "max_charge": max, "fire_threshold": max,
+                "charge_during_cooldown": false
+            } }
+        }))
+        .expect("revolver data")
+    }
+    /// Shots over `ticks`, read as Horizon does: the button, then this mod's own "up".
+    fn shots(gun: &GunData, input: &mut ClientGunInputState, down: bool, ticks: usize) -> usize {
+        (0..ticks)
+            .filter(|_| {
+                input.note_attack(down);
+                input.note_attack(false);
+                let (_, held) = input.take_charge_trigger(FireMode::Semi);
+                let state = &mut input.charge_state;
+                let fired = tick_charging(held, false, gun, FireMode::Semi, state);
+                input.charge_spent |= fired;
+                fired
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_held_trigger_fires_each_revolver_once_a_pull() {
+        // taurus943, rhino357 and taurus500: 2, 3 and 5 ticks of hammer.
+        for (max, ticks) in [(0.2, 2), (0.3, 3), (0.5, 5)] {
+            let gun = revolver(max);
+            let mut input = ClientGunInputState::default();
+            assert_eq!(shots(&gun, &mut input, true, ticks - 1), 0, "{max}");
+            assert_eq!(shots(&gun, &mut input, true, 1), 1, "{max}");
+            assert_eq!(shots(&gun, &mut input, true, 40), 0, "{max} fired twice a pull");
+            assert_eq!(shots(&gun, &mut input, false, 2), 0);
+            assert_eq!(shots(&gun, &mut input, true, 10), 1, "{max} on the next pull");
+        }
+    }
+    #[test]
+    fn a_trigger_let_go_early_fires_nothing() {
+        let gun = revolver(0.5);
+        let mut input = ClientGunInputState::default();
+        assert_eq!(shots(&gun, &mut input, true, 3), 0);
+        assert_eq!(shots(&gun, &mut input, false, 20), 0);
+    }
+    #[test]
+    fn a_new_click_counts_even_if_the_release_was_never_seen() {
+        let gun = revolver(0.2);
+        let mut input = ClientGunInputState::default();
+        assert_eq!(shots(&gun, &mut input, true, 5), 1);
+        input.charge_trigger_edge = true;
+        assert_eq!(shots(&gun, &mut input, true, 5), 1);
+    }
 }

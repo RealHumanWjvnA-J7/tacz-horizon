@@ -8,11 +8,11 @@
 
 
 > **This is a repinned copy.** It is [sivorytks/tacz-horizon](https://github.com/sivorytks/tacz-horizon) 0.1.1 moved to
-> Horizon Nightly 2026-12-30 (`66610a2`, Minecraft 26.4.1), as 0.1.2. The code and assets are unchanged; see
-> [NOTICE](NOTICE). It only runs on that exact build. All credit goes to sivorytks and to the TaCZ team.
+> Horizon Nightly 2026-12-30 (`66610a2`, Minecraft 26.4.1), with
+> revolvers fixed (0.1.3). The assets are unchanged; [NOTICE](NOTICE) lists every change. It only runs on that exact build. All credit goes to sivorytks and to the TaCZ team.
 >
 > **Это копия** порта [sivorytks/tacz-horizon](https://github.com/sivorytks/tacz-horizon) 0.1.1 для Horizon Nightly
-> 2026-12-30 (`66610a2`). Код и ассеты не изменены.
+> 2026-12-30 (`66610a2`). Исправлены револьверы; ассеты не изменены.
 
 ---
 
