@@ -19,7 +19,6 @@ use crate::network::handlers::RegisteredPayloads;
 use crate::network::packets::{
     ClientMessagePlayerAim, ClientMessagePlayerCrawl, ClientMessagePlayerFireSelect,
     ClientMessagePlayerMelee, ClientMessagePlayerShoot, ClientMessagePlayerZoom,
-    ClientMessageReloadGun,
 };
 
 /// Category translation key shown under Options -> Controls.
@@ -49,6 +48,10 @@ pub struct ClientGunInputState {
     /// The charged shot of this trigger pull is fired: semi guns wait for the next pull.
     pub charge_spent: bool,
     pub charge_trigger_edge: bool,
+    /// The trigger was pulled anew since the last client tick. One still held from the last shot
+    /// doesn't count.
+    pub trigger_pulled: bool,
+    pub reload_wish: ReloadWish,
     pub last_charge_fire_ms: i64,
     pub last_charge_gun: Option<crate::gunpack::ResourceId>,
     pub charge_state: crate::gun_fsm::shooter_state::ShooterState,
@@ -125,6 +128,45 @@ impl ClientGunInputState {
     }
 }
 
+/// A reload asked for that the gun isn't ready for yet: it cools down from a shot, or is pumped. It is
+/// kept for a while and asked of the server when the gun is.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReloadWish {
+    until_ms: i64,
+    next_ms: i64,
+}
+impl ReloadWish {
+    pub fn make(&mut self, now_ms: i64) {
+        (self.until_ms, self.next_ms) = (now_ms + 1500, now_ms);
+    }
+    pub fn drop(&mut self) {
+        self.until_ms = 0;
+    }
+    /// Whether to ask now. `ready`: nothing else is going on with the gun.
+    pub fn due(&mut self, now_ms: i64, ready: bool) -> bool {
+        let due = ready && now_ms < self.until_ms && now_ms >= self.next_ms;
+        if due {
+            // The server may see it otherwise: again if it didn't begin.
+            self.next_ms = now_ms + 200;
+        }
+        due
+    }
+}
+
+/// Tells a sprint that begins from one that only stops for a moment, as reloading makes it do.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SprintStart {
+    still: u8,
+}
+impl SprintStart {
+    /// Once a tick. True in the tick a sprint begins after a while without.
+    pub fn begins(&mut self, sprints: bool) -> bool {
+        let begins = sprints && self.still >= 5;
+        self.still = if sprints { 0 } else { self.still.saturating_add(1) };
+        begins
+    }
+}
+
 /// Notices when the server has gone on for a while with another aim than the client shows.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AimSync {
@@ -196,6 +238,7 @@ pub fn handle_client_click_input(
         is_auto && vanilla.attack_down && (now - input_state.last_auto_send_ms >= 25);
     let trigger_shoot = !has_charging && (clicked_edge || held_auto);
     input_state.note_attack(vanilla.attack_down);
+    input_state.trigger_pulled |= clicked_edge;
     if has_charging && clicked_edge {
         input_state.charge_trigger_edge = true;
     }
@@ -311,10 +354,7 @@ pub fn poll_client_keybinds(
     };
 
     if host.consume_click(MOD_ID, KEY_RELOAD) {
-        let client_ts = now_millis().saturating_sub(input_state.base_timestamp_ms);
-        let _ = net
-            .c2s_reload
-            .send(host, &ClientMessageReloadGun { timestamp: client_ts });
+        input_state.reload_wish.make(now_millis());
     }
     if host.consume_click(MOD_ID, KEY_UNLOAD) {
         let _ = net.c2s_unload.send(host, &crate::network::packets::ClientMessageUnloadGun);
@@ -360,6 +400,28 @@ pub fn poll_client_keybinds(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_reload_asked_for_too_soon_comes_when_the_gun_is_ready() {
+        let mut wish = ReloadWish::default();
+        assert!(!wish.due(100, true), "nobody asked");
+        wish.make(1000);
+        assert!(!wish.due(1050, false) && !wish.due(1300, false));
+        assert!(wish.due(1350, true) && !wish.due(1400, true), "once, and not every tick");
+        assert!(wish.due(1550, true), "again, if it didn't begin");
+        wish.drop();
+        assert!(!wish.due(1800, true));
+        wish.make(2000);
+        assert!(!wish.due(3600, true), "long ago");
+    }
+    #[test]
+    fn only_a_sprint_that_begins_counts() {
+        let mut s = SprintStart::default();
+        (0..6).for_each(|_| assert!(!s.begins(false)));
+        assert!(s.begins(true) && !s.begins(true));
+        assert!(!s.begins(false) && !s.begins(true), "it only stopped for a moment");
+        (0..6).for_each(|_| assert!(!s.begins(false)));
+        assert!(s.begins(true), "and the next one counts again");
+    }
     #[test]
     fn a_lost_aim_is_told_again() {
         let mut sync = AimSync::default();

@@ -139,6 +139,11 @@ pub fn try_reload(
     {
         return ReloadStartResult::Blocked;
     }
+    // A spent pump or bolt gun with rounds left is worked first. Loaded with its chamber empty it would
+    // be shown opened and emptied, and be worked again after.
+    if gun_data.bolt == BoltType::ManualAction && !item.has_bullet_in_barrel && item.ammo_count > 0 {
+        return ReloadStartResult::Blocked;
+    }
     if is_magazine_full(gun_data, item, max_ammo) {
         return ReloadStartResult::AlreadyFull;
     }

@@ -68,3 +68,10 @@ Shots go where the crosshair is: each carries the look it was fired with (`src/n
 where the server used to take the last one it had heard of; bullets no longer drift with their
 shooter's own movement and start at the eye; an aim the server lost is told again. Added: a "Hip-fire
 spread" option. The assets are unchanged.
+
+8. Changes in 0.3.2 (2026-12-31)
+--------------------------------
+Guns loaded round by round (the M870 and others): a trigger still held from the last shot no longer
+stops the reload, only a new pull or a new sprint does. A spent pump or bolt gun is worked before it is
+loaded, trigger held or not, and a reload asked for too soon waits for that instead of being lost
+(`src/gun_fsm/input.rs`, `src/client_hooks.rs`). The assets are unchanged.

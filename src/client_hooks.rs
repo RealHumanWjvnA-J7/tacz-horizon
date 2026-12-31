@@ -191,18 +191,37 @@ impl TaczMod {
             if let Ok(mut input) = self.client_input.lock() {
                 input.auto_reload_sent = false;
             }
-        } else if self.runtime.client_render.lock().is_ok_and(|cr| !cr.anim_fsm.is_reloading())
-            && let Some(net) = self.payloads.get()
-        {
-            let send = self.client_input.lock().ok().and_then(|mut input| {
-                if input.auto_reload_sent {
-                    None
-                } else {
-                    input.auto_reload_sent = true;
-                    Some(input.base_timestamp_ms)
-                }
+        } else if self.runtime.client_render.lock().is_ok_and(|cr| !cr.anim_fsm.is_reloading()) {
+            if let Ok(mut input) = self.client_input.lock()
+                && !std::mem::replace(&mut input.auto_reload_sent, true)
+            {
+                input.reload_wish.make(now_millis());
+            }
+        }
+
+        // A gun is reloaded once it is done with its last shot: cooled down, and pumped if it has to
+        // be. Asked for sooner, the wish waits.
+        if let Some(item) = held.as_ref() {
+            let manual = self.runtime.store.load_full().get_gun_data(&item.gun_id).is_some_and(|g| {
+                g.bolt == crate::gunpack::gun_data::BoltType::ManualAction
             });
-            if let Some(base) = send {
+            let unpumped = manual && !item.has_bullet_in_barrel && item.ammo_count > 0;
+            let bolting = self.runtime.remote_entity_data.lock().is_ok_and(|all| {
+                all.get(&(player.entity().id() as i32)).is_some_and(|d| d.bolting)
+            });
+            let (reloads, cooling) = self.runtime.client_render.lock().map_or((false, false), |cr| {
+                let env = &cr.anim_fsm.env;
+                let cool_ms = env.last_shoot_ms + env.shoot_interval_ms;
+                (cr.anim_fsm.is_reloading(), cool_ms > now_millis() as f64)
+            });
+            let ask = self.client_input.lock().ok().and_then(|mut input| {
+                if reloads {
+                    input.reload_wish.drop();
+                }
+                let ready = !unpumped && !bolting && !cooling;
+                input.reload_wish.due(now_millis(), ready).then_some(input.base_timestamp_ms)
+            });
+            if let (Some(base), Some(net)) = (ask, self.payloads.get()) {
                 let _ = net.c2s_reload.send(
                     host,
                     &crate::network::packets::ClientMessageReloadGun {
@@ -212,7 +231,7 @@ impl TaczMod {
             }
         }
 
-        // TaCZ `tickAutoBolt`: pump and bolt guns cycle by themselves once the trigger is let go.
+        // TaCZ `tickAutoBolt`: pump and bolt guns cycle by themselves, trigger held or not.
         if let Some(item) = held.as_ref()
             && !item.has_bullet_in_barrel
             && item.ammo_count > 0
@@ -220,7 +239,6 @@ impl TaczMod {
                 g.bolt == crate::gunpack::gun_data::BoltType::ManualAction
             })
             && self.runtime.client_render.lock().is_ok_and(|cr| !cr.anim_fsm.is_reloading())
-            && self.client_input.lock().is_ok_and(|i| i.attack_up_streak > 0)
             && let Some(net) = self.payloads.get()
         {
             let _ = net.c2s_bolt.send(host, &crate::network::packets::ClientMessagePlayerBolt);
@@ -264,7 +282,7 @@ impl TaczMod {
                     input.charge_state.charge_progress = 0.0;
                     input.charge_trigger_edge = false;
                 }
-                pulled = input.attack_down || input.charge_trigger_edge;
+                pulled = std::mem::take(&mut input.trigger_pulled) || input.charge_trigger_edge;
                 let has_charging = gd.charging_for(item.fire_mode).is_some();
                 if has_charging {
                     let now = now_millis();
@@ -332,7 +350,7 @@ impl TaczMod {
         // The trigger, or a sprint, ends a reload that goes round by round after the one in hand.
         let sprints = player.entity().is_sprinting(host).unwrap_or(false);
         if let Ok(mut cr) = self.runtime.client_render.lock() {
-            let started = sprints && !std::mem::replace(&mut cr.was_sprinting, sprints);
+            let started = cr.sprint_start.begins(sprints);
             if !cr.anim_fsm.is_reloading() {
                 cr.reload_cancelled = false;
             } else if (pulled || started) && !cr.reload_cancelled {

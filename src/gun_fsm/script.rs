@@ -1191,4 +1191,76 @@ mod tests {
         }
         assert!(scripted >= 30, "{scripted} scripted guns");
     }
+
+    /// A gun loaded shell by shell, as its server script loads it and as its player sees it.
+    #[test]
+    fn the_m870_is_loaded_as_it_is_shown() {
+        let (Some(store), Some(dir)) = (real_packs(), std::env::var_os("TACZ_PACK_DIR")) else {
+            return;
+        };
+        let id = ResourceId::parse("tacz:m870").unwrap();
+        let Some(g) = store.get_gun_data(&id) else { return };
+        let fsm = GunFsmService::new();
+        let mut assets = crate::client_render::ClientRenderState::default();
+        assets.assets.load_from_dir(std::path::Path::new(&dir));
+        for (start, chambered, shells) in [(0, false, 5), (2, true, 3), (4, true, 1)] {
+            let mut scripts = GunScripts::new(&store.scripts).unwrap();
+            let cr = &mut assets;
+            let mut item = GunItemState::new_for_gun(id.clone(), g);
+            (item.ammo_count, item.has_bullet_in_barrel) = (start, chambered);
+            let cache = AttachmentCacheProperty::recompute(g, &item, &store, None).unwrap();
+            let max = effective_max_ammo(g, &item, Some(&store));
+            let mut state = ShooterState::default();
+            state.reset_for_draw(0, 0.0);
+            let (mut now, mut reserve) = (20_000_i64, 50_u32);
+            let show = |cr: &mut crate::client_render::ClientRenderState, item: &GunItemState| {
+                cr.set_held_item_env(item, max);
+                cr.sync_held_gun_env_from_store(&store, item, true);
+            };
+            show(cr, &item);
+            cr.switch_held_gun(None, &store, &id);
+            (0..80).for_each(|_| {
+                cr.anim_fsm.env.now_ms += 16.0;
+                cr.anim_fsm.tick(0.016);
+            });
+            let at = |now, reserve| ScriptInput { max_ammo: max, ..input(now, reserve, g, &cache) };
+            let (_, out) = fsm.try_reload(now, reserve, cache.rpm, g, Some(&store), &item, &mut state);
+            let empty = out.contains(&FsmOutput::ReloadStarted { is_empty: true });
+            assert_eq!(empty, !chambered);
+            let mut more = Vec::new();
+            assert!(scripts.start_reload(&at(now, reserve), &mut item, &mut state, &mut more));
+            cr.anim_fsm.trigger_reload(empty);
+            let (mut loaded, mut shown, mut heard) = (None, None, 0);
+            for tick in 1..200 {
+                now += 50;
+                reserve -= taken(&scripts.tick_reload(&at(now, reserve), &mut item, &mut state).unwrap());
+                if !state.reload_state.is_reloading() {
+                    loaded = loaded.or(Some(tick));
+                }
+                show(cr, &item);
+                for _ in 0..3 {
+                    cr.anim_fsm.env.now_ms += 50.0 / 3.0;
+                    let sounds = cr.anim_fsm.tick(0.05 / 3.0);
+                    heard += sounds.iter().filter(|s| s.contains("shellin")).count();
+                }
+                if !cr.anim_fsm.is_reloading() {
+                    shown = shown.or(Some(tick));
+                }
+            }
+            assert_eq!((item.ammo_count, item.has_bullet_in_barrel), (5, true), "from {start}");
+            assert_eq!(heard, shells, "a shell is seen going in for each that does, from {start}");
+            let (loaded, shown) = (loaded.unwrap(), shown.unwrap());
+            assert!((0..20).contains(&(shown - loaded)), "from {start}: {loaded} and {shown}");
+        }
+        // Fired and not pumped yet: pumped first, then loaded.
+        let mut item = GunItemState::new_for_gun(id, g);
+        (item.ammo_count, item.has_bullet_in_barrel) = (3, false);
+        let cache = AttachmentCacheProperty::recompute(g, &item, &store, None).unwrap();
+        let mut state = ShooterState::default();
+        state.reset_for_draw(0, 0.0);
+        let (r, _) = fsm.try_reload(20_000, 50, cache.rpm, g, Some(&store), &item, &mut state);
+        assert_eq!(r, ReloadStartResult::Blocked);
+        fsm.try_bolt(20_000, cache.rpm, 50, g, &item, &mut state);
+        assert!(state.is_bolting);
+    }
 }
