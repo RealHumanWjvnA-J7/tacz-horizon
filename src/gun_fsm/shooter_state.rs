@@ -46,6 +46,8 @@ pub struct ShooterState {
     /// Synchronized base timestamp (ms) used to validate client shoot timestamps (`alpha` window).
     pub base_timestamp: i64,
     pub shoot_timestamp: i64,
+    /// The shot before the last one, which scripts tell sustained fire by.
+    pub last_shoot_timestamp: i64,
     pub draw_timestamp: i64,
     pub reload_timestamp: i64,
     pub bolt_timestamp: i64,
@@ -65,12 +67,17 @@ pub struct ShooterState {
     pub is_crawling: bool,
     pub is_sneaking: bool,
     pub is_moving: bool,
+    pub is_on_ground: bool,
 
     /// Remaining shots queued in an active burst cycle and next scheduled burst shot timestamp (ms).
     pub burst_remaining: u32,
     pub burst_next_shot_ms: i64,
     /// Monotonic shot counter matching `ShooterDataHolder.shootCount` (`LivingEntityMixin.java:230-233`).
     pub shoot_count: u64,
+    /// The gun's script failed: its built-in rules stand in until the next draw.
+    pub script_failed: bool,
+    /// Drawn anew: what the last gun's script kept is to be forgotten.
+    pub script_fresh: bool,
 }
 
 impl Default for ShooterState {
@@ -78,6 +85,7 @@ impl Default for ShooterState {
         Self {
             base_timestamp: 0,
             shoot_timestamp: -1,
+            last_shoot_timestamp: -1,
             draw_timestamp: -1,
             reload_timestamp: -1,
             bolt_timestamp: -1,
@@ -96,9 +104,12 @@ impl Default for ShooterState {
             is_crawling: false,
             is_sneaking: false,
             is_moving: false,
+            is_on_ground: true,
             burst_remaining: 0,
             burst_next_shot_ms: -1,
             shoot_count: 0,
+            script_failed: false,
+            script_fresh: true,
         }
     }
 }
@@ -109,6 +120,11 @@ impl ShooterState {
         self.draw_timestamp = now_ms;
         self.heat_timestamp = now_ms;
         self.current_put_away_time_s = put_away_time_s.max(0.0);
+        self.last_shoot_timestamp = -1;
+        self.reload_timestamp = -1;
+        self.bolt_timestamp = -1;
+        self.script_failed = false;
+        self.script_fresh = true;
         self.reload_state = ReloadState::NotReloading;
         self.is_bolting = false;
         self.is_aiming = false;

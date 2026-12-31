@@ -245,6 +245,7 @@ impl TaczMod {
         }
 
         // Delayed-trigger / hammer-charge firing (e.g. `taurus500`, `rhino357`, `taurus943`).
+        let mut pulled = false;
         let (is_crawling_client, charging_active) = if let Ok(mut input) = self.client_input.lock() {
             if let Some(item) = held.as_ref()
                 && let Some(gd) = store.get_gun_data(&item.gun_id)
@@ -263,6 +264,7 @@ impl TaczMod {
                     input.charge_state.charge_progress = 0.0;
                     input.charge_trigger_edge = false;
                 }
+                pulled = input.attack_down || input.charge_trigger_edge;
                 let has_charging = gd.charging_for(item.fire_mode).is_some();
                 if has_charging {
                     let now = now_millis();
@@ -312,6 +314,34 @@ impl TaczMod {
         } else {
             (false, false)
         };
+
+        // Lying down there is only so far to look up and down.
+        if is_crawling_client
+            && let Some(rot) = player.entity().rotation(host)
+        {
+            let low = -config::DEFAULT_CRAWL_MAX_UP_ANGLE;
+            let pitch = rot[1].clamp(low, config::DEFAULT_CRAWL_MAX_DOWN_ANGLE);
+            if (pitch - rot[1]).abs() > 1e-3 {
+                let _ = host.set_local_rotation(rot[0], pitch);
+            }
+        }
+
+        // The trigger, or a sprint, ends a reload that goes round by round after the one in hand.
+        let sprints = player.entity().is_sprinting(host).unwrap_or(false);
+        if let Ok(mut cr) = self.runtime.client_render.lock() {
+            let started = sprints && !std::mem::replace(&mut cr.was_sprinting, sprints);
+            if !cr.anim_fsm.is_reloading() {
+                cr.reload_cancelled = false;
+            } else if (pulled || started) && !cr.reload_cancelled {
+                cr.reload_cancelled = true;
+                cr.anim_fsm.trigger_cancel_reload();
+                if let Some(net) = self.payloads.get() {
+                    let _ = net
+                        .c2s_cancel_reload
+                        .send(host, &crate::network::packets::ClientMessageCancelReload);
+                }
+            }
+        }
 
         if let Ok(mut cr) = self.runtime.client_render.lock() {
             let cr = &mut *cr;
@@ -1344,7 +1374,13 @@ impl TaczMod {
             if is_local {
                 (cr.is_aiming || cr.aim_progress > 0.35, cr.anim_fsm.is_reloading())
             } else {
-                (false, false)
+                // Someone else's, as the server tells it.
+                self.runtime
+                    .remote_entity_data
+                    .lock()
+                    .ok()
+                    .and_then(|all| all.get(&(event.entity_id as i32)).copied())
+                    .map_or((false, false), |d| (d.aiming, d.reloading()))
             }
         } else {
             (false, false)
@@ -1459,7 +1495,12 @@ impl TaczMod {
         let Some(baked) = cr.get_or_bake_gun_model(&store, &item.gun_id).cloned() else {
             return;
         };
-        let is_reloading = event.who.local && cr.anim_fsm.is_reloading();
+        let is_reloading = if event.who.local {
+            cr.anim_fsm.is_reloading()
+        } else {
+            let all = self.runtime.remote_entity_data.lock();
+            all.is_ok_and(|m| m.get(&(event.player.id as i32)).is_some_and(|d| d.reloading()))
+        };
         // Reuse the local player's cached attachment list for `who.local`, and a separate
         // per-entity cache for each remote player (never mixing local attachments onto others).
         let uploaded_gen = cr.uploaded_textures_gen;

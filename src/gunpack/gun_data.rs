@@ -84,6 +84,10 @@ fn default_hurt_bob() -> f32 {
     0.05
 }
 
+fn default_one_f64() -> f64 {
+    1.0
+}
+
 fn default_neg_one_f32() -> f32 {
     -1.0
 }
@@ -710,8 +714,30 @@ pub struct GunRecoilPushData {
     pub crawl_strength: Option<f64>,
     #[serde(default)]
     pub per_projectile: bool,
-    #[serde(default)]
+    #[serde(default = "default_one_f64")]
     pub projectile_multiplier: f64,
+}
+
+impl GunRecoilPushData {
+    /// How hard a shot of `bullets` projectiles pushes its shooter back, in blocks a tick.
+    pub fn strength(&self, on_ground: bool, sneaking: bool, crawling: bool, bullets: u32) -> f64 {
+        const MOST: f64 = 4.0;
+        let stance = if !on_ground {
+            self.air_strength
+        } else if crawling {
+            self.crawl_strength.unwrap_or(self.ground_strength)
+        } else if sneaking {
+            self.sneak_strength.unwrap_or(self.ground_strength)
+        } else {
+            self.ground_strength
+        };
+        let all = if self.per_projectile {
+            f64::from(bullets.max(1)) * self.projectile_multiplier.max(0.0)
+        } else {
+            1.0
+        };
+        (stance.clamp(0.0, MOST) * all).clamp(0.0, MOST)
+    }
 }
 
 /// Single keyframe in a recoil curve (`time` in seconds, `[min, max]` angle range).

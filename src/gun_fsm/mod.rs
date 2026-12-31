@@ -6,6 +6,7 @@ pub mod aux_actions;
 pub mod input;
 pub mod item_state;
 pub mod reload_bolt;
+pub mod script;
 pub mod service;
 pub mod shoot;
 pub mod shooter_state;

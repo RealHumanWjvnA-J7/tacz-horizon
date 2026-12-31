@@ -280,6 +280,18 @@ pub(crate) fn run_with_fuel(
     .map_err(|e| GunPackError::LuaError(e.to_string()))
 }
 
+/// Runs `exec` and hands on the error it ended with. [`run_with_fuel`] alone leaves that in the
+/// executor, for callers that take the results themselves.
+pub(crate) fn run_checked(
+    lua: &mut Lua,
+    exec: &StashedExecutor,
+    budget: i32,
+) -> Result<(), GunPackError> {
+    run_with_fuel(lua, exec, budget)?;
+    lua.try_enter(|ctx| ctx.fetch(exec).take_result::<()>(ctx)?)
+        .map_err(|e| GunPackError::LuaError(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

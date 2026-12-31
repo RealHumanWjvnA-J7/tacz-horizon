@@ -12,7 +12,7 @@ use std::rc::Rc;
 use piccolo::registry::StashedString;
 use piccolo::{Callback, CallbackReturn, Closure, Executor, Table, Value};
 
-use crate::gunpack::lua_sandbox::{LuaSandbox, run_with_fuel};
+use crate::gunpack::lua_sandbox::{LuaSandbox, run_checked};
 use crate::gunpack::{GunPackError, ResourceId, TACZ_NAMESPACE};
 
 mod prelude;
@@ -209,7 +209,7 @@ fn err<'gc>(ctx: piccolo::Context<'gc>, msg: &str) -> piccolo::Error<'gc> {
     piccolo::Error::from_value(Value::String(piccolo::String::from_slice(&ctx, msg.as_bytes())))
 }
 
-fn json_to_lua<'gc>(ctx: piccolo::Context<'gc>, v: &serde_json::Value) -> Value<'gc> {
+pub(crate) fn json_to_lua<'gc>(ctx: piccolo::Context<'gc>, v: &serde_json::Value) -> Value<'gc> {
     match v {
         serde_json::Value::Null => Value::Boolean(false),
         serde_json::Value::Bool(b) => Value::Boolean(*b),
@@ -253,7 +253,7 @@ fn exec_chunk(sandbox: &mut LuaSandbox, name: &str, code: &str) -> Result<(), St
             Ok(ctx.stash(Executor::start(ctx, closure.into(), ())))
         })
         .map_err(|e| format!("{name}: {e}"))?;
-    run_with_fuel(lua, &exec, FUEL).map_err(|e| format!("{name}: {e}"))
+    run_checked(lua, &exec, FUEL).map_err(|e| format!("{name}: {e}"))
 }
 
 impl AnimSm {
@@ -396,7 +396,7 @@ impl AnimSm {
                 Ok(ctx.stash(Executor::start(ctx, f, (arg,))))
             })
             .map_err(|e| format!("{name}: {e}"))?;
-        run_with_fuel(lua, &exec, FUEL).map_err(|e| format!("{name}: {e}"))
+        run_checked(lua, &exec, FUEL).map_err(|e| format!("{name}: {e}"))
     }
 
     fn call_global_str(&mut self, name: &'static str, arg: &str) -> Result<(), String> {
@@ -410,7 +410,7 @@ impl AnimSm {
                 Ok(ctx.stash(Executor::start(ctx, f, (s,))))
             })
             .map_err(|e| format!("{name}: {e}"))?;
-        run_with_fuel(lua, &exec, FUEL).map_err(|e| format!("{name}: {e}"))
+        run_checked(lua, &exec, FUEL).map_err(|e| format!("{name}: {e}"))
     }
 
     fn call_global_0(&mut self, name: &'static str) -> Result<(), String> {
@@ -423,7 +423,7 @@ impl AnimSm {
                 Ok(ctx.stash(Executor::start(ctx, f, ())))
             })
             .map_err(|e| format!("{name}: {e}"))?;
-        run_with_fuel(lua, &exec, FUEL).map_err(|e| format!("{name}: {e}"))
+        run_checked(lua, &exec, FUEL).map_err(|e| format!("{name}: {e}"))
     }
 
     /// Feeds an input (`INPUT_*` string) to the state machine.

@@ -27,7 +27,8 @@ use crate::client_render::ClientRenderState;
 use crate::client_render::sound::{effective_sound_distance, effective_volume};
 use crate::gun_fsm::attachment_cache::AttachmentCacheProperty;
 use crate::gun_fsm::item_state::{GunItemState, read_ammo_id_from_stack, write_ammo_id_to_stack};
-use crate::gun_fsm::reload_bolt::effective_max_ammo;
+use crate::gun_fsm::reload_bolt::{effective_max_ammo, mag_extend_level};
+use crate::gun_fsm::script::{GunScripts, ScriptInput};
 use crate::gun_fsm::service::{BulletSpawnSpec, FsmOutput, GunFsmService, ShooterTickInput};
 use crate::gun_fsm::shoot::ShootResult;
 use crate::gun_fsm::shooter_state::ShooterState;
@@ -48,7 +49,7 @@ use crate::network::packets::*;
 /// Fake owner id used so the shooter can be excluded from bullet hits.
 const OWNER_ENTITY_ID: i64 = -1;
 /// Minecraft version used for gunpack overlay selection.
-const MC_VERSION: &str = "1.21.1";
+pub(crate) const MC_VERSION: &str = "1.21.1";
 /// Ammo stacks (of 64) given together with an auto-initialised gun.
 const STARTER_AMMO_STACKS: u32 = 2;
 
@@ -76,6 +77,12 @@ pub(crate) fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+/// Whom a gun script's caches belong to.
+fn script_key(player: PlayerRef) -> u64 {
+    let id = player.uuid();
+    (id as u64) ^ ((id >> 64) as u64)
+}
+
 struct InFlight {
     bullet_id: u64,
     level: LevelRef,
@@ -97,8 +104,14 @@ struct AmmoTrail {
 pub struct RemoteEntityData {
     pub aiming: bool,
     pub aiming_progress: f32,
-    pub reloading: bool,
+    pub reload_state: i32,
+    pub bolting: bool,
     pub crawling: bool,
+}
+impl RemoteEntityData {
+    pub fn reloading(&self) -> bool {
+        self.reload_state != 0
+    }
 }
 
 /// Shared server/client runtime owned by [`crate::TaczMod`].
@@ -110,6 +123,8 @@ pub struct TaczRuntime {
     pub(crate) last_pack_fingerprint: AtomicU64,
     pub(crate) last_empty_scan_ms: AtomicI64,
     fsm: GunFsmService,
+    /// The packs' own gun logic, for the packs of this `reload_generation`.
+    scripts: Mutex<Option<(u64, GunScripts)>>,
     ballistics: Mutex<BallisticsService>,
     in_flight: Mutex<Vec<InFlight>>,
     pub(crate) shooters: Mutex<HashMap<PlayerRef, ShooterState>>,
@@ -131,6 +146,8 @@ pub struct TaczRuntime {
     player_entity_key: OnceLock<Option<mod_api::EntityTypeKey>>,
     pub target_carts: Mutex<Vec<crate::props::TrackedCart>>,
     pub remote_entity_data: Mutex<HashMap<i32, RemoteEntityData>>,
+    /// What each player's own state was when it was last told, and at which tick.
+    told_entity_data: Mutex<HashMap<PlayerRef, (RemoteEntityData, i64)>>,
     next_cart_id: std::sync::atomic::AtomicI64,
     water_fluid_key: OnceLock<Option<mod_api::FluidKey>>,
     pub payloads: OnceLock<Arc<RegisteredPayloads>>,
@@ -292,6 +309,18 @@ impl TaczRuntime {
         self.reserve_ammo(host, player, ammo)
     }
 
+    /// The rounds the player has for the gun in hand, 0 without one.
+    fn held_reserve(&self, host: &dyn ServerHost, player: PlayerRef) -> u32 {
+        self.held_gun(host, player)
+            .and_then(|stack| GunItemState::read_from_stack(&stack))
+            .and_then(|item| {
+                let store = self.store.load_full();
+                let gd = store.get_gun_data(&item.gun_id)?;
+                Some(self.effective_reserve_ammo(host, player, &item, &gd.ammo))
+            })
+            .unwrap_or(0)
+    }
+
     fn reserve_ammo(&self, host: &dyn ServerHost, player: PlayerRef, ammo: &ResourceId) -> u32 {
         if has_infinite_reserve(self.is_creative(host, player)) {
             return 9999;
@@ -378,6 +407,27 @@ impl TaczRuntime {
         }
     }
 
+    /// Runs `f` with the loaded packs' gun scripts, made anew when the packs changed. None when
+    /// the machine can't be made: the guns then follow their built-in rules.
+    fn with_scripts<R>(
+        &self,
+        store: &GunPackStore,
+        f: impl FnOnce(&mut GunScripts) -> R,
+    ) -> Option<R> {
+        let mut held = self.scripts.lock().ok()?;
+        let now = self.reload_generation.load(Ordering::SeqCst);
+        if held.as_ref().is_none_or(|(of, _)| *of != now) {
+            match GunScripts::new(&store.scripts) {
+                Ok(s) => *held = Some((now, s)),
+                Err(e) => {
+                    log::warn!("[tacz] gun scripts are off: {e}");
+                    return None;
+                }
+            }
+        }
+        held.as_mut().map(|(_, s)| f(s))
+    }
+
     /// Runs `f` against the held gun; writes the stack back and applies outputs.
     fn with_gun<R>(
         &self,
@@ -414,6 +464,13 @@ impl TaczRuntime {
         let mut remaining = Vec::with_capacity(outputs.len());
         for out in outputs {
             match out {
+                FsmOutput::RefundAmmo { ammo_id, count } => {
+                    if item.uses_dummy_ammo() {
+                        item.add_dummy_ammo(i64::from(count));
+                    } else {
+                        self.give_ammo(host, player, &ammo_id, count);
+                    }
+                }
                 FsmOutput::ConsumeAmmo { ammo_id, count } => {
                     if !has_infinite_reserve(is_creative) {
                         if item.uses_dummy_ammo() {
@@ -452,7 +509,7 @@ impl TaczRuntime {
                         );
                     }
                 }
-                FsmOutput::ConsumeAmmo { .. } => {}
+                FsmOutput::ConsumeAmmo { .. } | FsmOutput::RefundAmmo { .. } => {}
                 FsmOutput::ReloadStarted { is_empty } => {
                     if let Some(net) = self.payloads.get() {
                         let _ = net.s2c_gun_reload.send(
@@ -616,6 +673,18 @@ impl TaczRuntime {
         };
         let pos = entity.position(host).unwrap_or([0.0; 3]);
         let rot = entity.rotation(host).unwrap_or([0.0, 0.0]);
+        if spec.recoil_push > 0.0 && entity.is_passenger(host) != Some(true) {
+            let [yaw, pitch] = rot.map(|v| f64::from(v).to_radians());
+            let back = -spec.recoil_push;
+            let _ = entity.push(
+                host,
+                [
+                    -yaw.sin() * pitch.cos() * back,
+                    -pitch.sin() * back,
+                    yaw.cos() * pitch.cos() * back,
+                ],
+            );
+        }
         let eye = entity.eye_height(host).unwrap_or(1.62);
         let vel = entity.velocity(host).unwrap_or([0.0; 3]);
         let old_pos = self
@@ -817,6 +886,7 @@ impl TaczRuntime {
                     last.remove(&player);
                 }
                 self.cool_inventory_guns(host, player, None);
+                self.tell_entity_data(host, player, RemoteEntityData::default(), now);
                 self.sync_player_speed_modifiers(host, player, SpeedModifierPlan::cleared());
                 continue;
             };
@@ -880,6 +950,7 @@ impl TaczRuntime {
             // TaCZ counts a player as moving above 0.05 blocks of travel per tick.
             let entity = player.entity();
             let sneaking = entity.is_crouching(host).unwrap_or(false);
+            let on_ground = entity.on_ground(host).unwrap_or(true);
             let sprinting = entity.is_sprinting(host).unwrap_or(false);
             let pos = entity.position(host).unwrap_or([0.0; 3]);
             let moving = self.last_positions.lock().is_ok_and(|mut last| {
@@ -889,18 +960,51 @@ impl TaczRuntime {
                 })
             });
             let free = self.ammo_is_free(host, player);
+            let creative = self.is_creative(host, player);
+            let shooter = script_key(player);
             let allow_crawl_cfg = crate::config::ENABLE_CRAWL.get();
             let tick_res = self.with_gun(host, player, |s, store, gd, cache, item, state| {
                 state.is_sneaking = sneaking;
                 state.is_moving = moving;
+                state.is_on_ground = on_ground;
                 let was_crawling = state.is_crawling;
                 if state.is_crawling && (!allow_crawl_cfg || !gd.can_crawl) {
                     state.is_crawling = false;
                 }
                 let (bolt_feed_time_s, bolt_action_time_s) =
                     crate::gun_fsm::reload_bolt::resolved_bolt_times(gd);
+                let (mut reload_done, mut bolt_done, mut heat_done) = (false, false, false);
+                let mut scripted = Vec::new();
+                if gd.script.is_some() {
+                    let input = ScriptInput {
+                        shooter,
+                        now_ms: now,
+                        reserve,
+                        reloading_consumes: !creative,
+                        shooting_consumes: !free,
+                        max_ammo: effective_max_ammo(gd, item, Some(store)),
+                        mag_level: mag_extend_level(gd, item, Some(store)),
+                        gun: gd,
+                        cache,
+                    };
+                    s.with_scripts(store, |scripts| {
+                        scripts.tasks(&input, item, state);
+                        if let Some(o) = scripts.tick_reload(&input, item, state) {
+                            reload_done = true;
+                            scripted.extend(o);
+                        }
+                        if let Some(o) = scripts.tick_bolt(&input, item, state) {
+                            bolt_done = true;
+                            scripted.extend(o);
+                        }
+                        heat_done = scripts.tick_heat(&input, item, state);
+                    });
+                }
                 let out = s.fsm.tick_shooter(
                     ShooterTickInput {
+                        reload_done,
+                        bolt_done,
+                        heat_done,
                         now_ms: now,
                         is_sprinting: sprinting,
                         available_reserve_ammo: reserve,
@@ -914,6 +1018,7 @@ impl TaczRuntime {
                     item,
                     state,
                 );
+                let out = scripted.into_iter().chain(out).collect();
                 // Burst rounds after the first are fired from here.
                 if free {
                     Self::top_up(gd, item, store);
@@ -923,10 +1028,19 @@ impl TaczRuntime {
                     Some(state),
                     DEFAULT_WEIGHT_SPEED_MULTIPLIER,
                 );
-                ((plan, was_crawling, state.is_crawling), out)
+                let shown = RemoteEntityData {
+                    aiming: state.is_aiming,
+                    aiming_progress: state.aiming_progress,
+                    reload_state: state.reload_state as i32,
+                    bolting: state.is_bolting,
+                    crawling: state.is_crawling,
+                };
+                ((plan, was_crawling, shown), out)
             });
-            let (speed_plan, was_crawling, is_crawling) =
-                tick_res.unwrap_or_else(|| (SpeedModifierPlan::cleared(), false, false));
+            let (speed_plan, was_crawling, shown) = tick_res
+                .unwrap_or_else(|| (SpeedModifierPlan::cleared(), false, RemoteEntityData::default()));
+            let is_crawling = shown.crawling;
+            self.tell_entity_data(host, player, shown, now);
             if is_crawling {
                 let _ = entity.set_swimming(host, true);
             } else if was_crawling && !entity.is_in_water(host).unwrap_or(false) {
@@ -937,6 +1051,49 @@ impl TaczRuntime {
             self.sync_player_speed_modifiers(host, player, speed_plan);
         }
         self.tick_bullets(host);
+    }
+
+    /// Tells a player's own client, and everyone near, how they hold their gun: when it changes, and
+    /// now and then for who came near since.
+    fn tell_entity_data(
+        &self,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        shown: RemoteEntityData,
+        now: i64,
+    ) {
+        let same = |a: &RemoteEntityData, b: &RemoteEntityData| {
+            (a.aiming, a.reload_state, a.bolting, a.crawling)
+                == (b.aiming, b.reload_state, b.bolting, b.crawling)
+                && (a.aiming_progress >= 1.0) == (b.aiming_progress >= 1.0)
+        };
+        {
+            let Ok(mut told) = self.told_entity_data.lock() else {
+                return;
+            };
+            let last = told.get(&player).copied();
+            let idle = same(&shown, &RemoteEntityData::default());
+            let known = last.is_some_and(|(d, at)| same(&d, &shown) && (idle || now - at < 2_000));
+            if known || last.is_none() && idle {
+                return;
+            }
+            told.insert(player, (shown, now));
+        }
+        let Some(net) = self.payloads.get() else {
+            return;
+        };
+        let msg = crate::network::sync_packets::ServerMessageUpdateEntityData {
+            entity_id: player.entity().id() as i32,
+            aiming: shown.aiming,
+            aiming_progress: shown.aiming_progress,
+            reload_state: shown.reload_state,
+            bolting: shown.bolting,
+            crawling: shown.crawling,
+        };
+        let entity = player.entity();
+        if let (Some(level), Some(at)) = (entity.level(host), entity.position(host)) {
+            let _ = net.s2c_update_entity_data.send_near(host, level, at, 96.0, None, &msg);
+        }
     }
 
     /// Cools heated firearms stored in non-held inventory slots (`cool_in_inventory`).
@@ -1445,7 +1602,7 @@ impl TaczRuntime {
 
     // ---- C2S handlers -------------------------------------------------------------------
 
-    fn on_shoot(&self, host: &mut dyn ServerHost, player: PlayerRef, ts: i64) {
+    fn on_shoot(&self, host: &mut dyn ServerHost, player: PlayerRef, ts: i64, charge: f32) {
         let now = now_millis();
         let feed = self
             .held_gun(host, player)
@@ -1457,6 +1614,9 @@ impl TaczRuntime {
                 fed.then(|| self.effective_reserve_ammo(host, player, &item, &gd.ammo))
             });
         let free = self.ammo_is_free(host, player);
+        let creative = self.is_creative(host, player);
+        let reserve = self.held_reserve(host, player);
+        let shooter = script_key(player);
         let res = self.with_gun(host, player, |s, st, gd, cache, item, state| {
             if free && item.ammo_count == 0 {
                 Self::top_up(gd, item, st);
@@ -1473,7 +1633,25 @@ impl TaczRuntime {
                 item.ammo_count = injected;
                 injected
             });
-            let (res, mut out) = s.fsm.try_shoot(now, ts, gd, cache, item, state);
+            state.charge_progress = charge;
+            let shot = gd.script.as_ref().and_then(|_| {
+                let input = ScriptInput {
+                    shooter,
+                    now_ms: now,
+                    reserve,
+                    reloading_consumes: !creative,
+                    shooting_consumes: !free,
+                    max_ammo: effective_max_ammo(gd, item, Some(st)),
+                    mag_level: mag_extend_level(gd, item, Some(st)),
+                    gun: gd,
+                    cache,
+                };
+                s.with_scripts(st, |scripts| {
+                    scripts.fire(&s.fsm, ts, &input, item, state)
+                })?
+            });
+            let (res, mut out) =
+                shot.unwrap_or_else(|| s.fsm.try_shoot(now, ts, gd, cache, item, state));
             if let (Some(prev_ammo), Some(_prev_barrel)) = (inv_prev_ammo, inv_prev_barrel) {
                 let consumed = prev_ammo.saturating_sub(item.ammo_count);
                 item.ammo_count = 0;
@@ -1936,7 +2114,7 @@ impl ExplosionWorldBackend for Explosion<'_, '_> {
 
 impl NetworkPacketDispatcher for TaczRuntime {
     fn on_c2s_shoot(&self, host: &mut dyn ServerHost, player: PlayerRef, msg: ClientMessagePlayerShoot) {
-        self.on_shoot(host, player, msg.timestamp);
+        self.on_shoot(host, player, msg.timestamp, msg.charge_progress);
     }
 
     fn on_c2s_reload(&self, host: &mut dyn ServerHost, player: PlayerRef, _msg: ClientMessageReloadGun) {
@@ -1949,16 +2127,61 @@ impl NetworkPacketDispatcher for TaczRuntime {
             return;
         }
         let reserve = self.effective_reserve_ammo(host, player, &item, &gd.ammo);
+        let creative = self.is_creative(host, player);
+        let shooter = script_key(player);
         self.with_gun(host, player, |s, st, gd, cache, item, state| {
-            let (r, out) = s
+            let (r, mut out) = s
                 .fsm
                 .try_reload(now, reserve, cache.rpm, gd, Some(st), item, state);
+            if gd.script.is_some() && state.reload_state.is_reloading() && !out.is_empty() {
+                let input = ScriptInput {
+                    shooter,
+                    now_ms: now,
+                    reserve,
+                    reloading_consumes: !creative,
+                    shooting_consumes: true,
+                    max_ammo: effective_max_ammo(gd, item, Some(st)),
+                    mag_level: mag_extend_level(gd, item, Some(st)),
+                    gun: gd,
+                    cache,
+                };
+                let mut more = Vec::new();
+                let started = s.with_scripts(st, |scripts| {
+                    scripts.start_reload(&input, item, state, &mut more)
+                });
+                if started == Some(false) {
+                    out.clear();
+                }
+                out.extend(more);
+            }
             (r, out)
         });
     }
 
     fn on_c2s_cancel_reload(&self, host: &mut dyn ServerHost, player: PlayerRef) {
-        self.with_gun(host, player, |s, _st, _gd, _c, _i, state| ((), s.fsm.cancel_reload(state)));
+        let now = now_millis();
+        let reserve = self.held_reserve(host, player);
+        let creative = self.is_creative(host, player);
+        let shooter = script_key(player);
+        self.with_gun(host, player, |s, st, gd, cache, item, state| {
+            // Only a script can stop a reload: a magazine that is out has to go in.
+            if gd.script.is_none() {
+                return ((), Vec::new());
+            }
+            let input = ScriptInput {
+                shooter,
+                now_ms: now,
+                reserve,
+                reloading_consumes: !creative,
+                shooting_consumes: true,
+                max_ammo: effective_max_ammo(gd, item, Some(st)),
+                mag_level: mag_extend_level(gd, item, Some(st)),
+                gun: gd,
+                cache,
+            };
+            let out = s.with_scripts(st, |scripts| scripts.interrupt_reload(&input, item, state));
+            ((), out.unwrap_or_default())
+        });
     }
 
     fn on_c2s_aim(&self, host: &mut dyn ServerHost, player: PlayerRef, msg: ClientMessagePlayerAim) {
@@ -1971,17 +2194,28 @@ impl NetworkPacketDispatcher for TaczRuntime {
 
     fn on_c2s_bolt(&self, host: &mut dyn ServerHost, player: PlayerRef) {
         let now = now_millis();
-        let reserve = self
-            .held_gun(host, player)
-            .and_then(|stack| GunItemState::read_from_stack(&stack))
-            .and_then(|item| {
-                let store = self.store.load_full();
-                let gd = store.get_gun_data(&item.gun_id)?;
-                Some(self.effective_reserve_ammo(host, player, &item, &gd.ammo))
-            })
-            .unwrap_or(0);
-        self.with_gun(host, player, |s, _st, gd, cache, item, state| {
-            let (r, out) = s.fsm.try_bolt(now, cache.rpm, reserve, gd, item, state);
+        let reserve = self.held_reserve(host, player);
+        let creative = self.is_creative(host, player);
+        let shooter = script_key(player);
+        self.with_gun(host, player, |s, st, gd, cache, item, state| {
+            let (r, mut out) = s.fsm.try_bolt(now, cache.rpm, reserve, gd, item, state);
+            if gd.script.is_some() && state.is_bolting && !out.is_empty() {
+                let input = ScriptInput {
+                    shooter,
+                    now_ms: now,
+                    reserve,
+                    reloading_consumes: !creative,
+                    shooting_consumes: true,
+                    max_ammo: effective_max_ammo(gd, item, Some(st)),
+                    mag_level: mag_extend_level(gd, item, Some(st)),
+                    gun: gd,
+                    cache,
+                };
+                if s.with_scripts(st, |scripts| scripts.start_bolt(&input, item, state)) == Some(false)
+                {
+                    out.clear();
+                }
+            }
             (r, out)
         });
     }
@@ -2685,16 +2919,23 @@ impl NetworkPacketDispatcher for TaczRuntime {
 
     fn on_s2c_update_entity_data(
         &self,
-        _host: &mut dyn ClientHost,
+        host: &mut dyn ClientHost,
         msg: crate::network::sync_packets::ServerMessageUpdateEntityData,
     ) {
+        let own = host.local_player().map(|p| p.entity().id() as i32);
+        if own == Some(msg.entity_id)
+            && let Ok(mut cr) = self.client_render.lock()
+        {
+            cr.anim_fsm.told_reload_state = Some(msg.reload_state);
+        }
         if let Ok(mut map) = self.remote_entity_data.lock() {
             map.insert(
                 msg.entity_id,
                 RemoteEntityData {
                     aiming: msg.aiming,
                     aiming_progress: msg.aiming_progress,
-                    reloading: msg.reloading,
+                    reload_state: msg.reload_state,
+                    bolting: msg.bolting,
                     crawling: msg.crawling,
                 },
             );

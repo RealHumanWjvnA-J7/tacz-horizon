@@ -123,7 +123,9 @@ pub struct ServerMessageUpdateEntityData {
     pub entity_id: i32,
     pub aiming: bool,
     pub aiming_progress: f32,
-    pub reloading: bool,
+    /// `ReloadState` as a number: 0 for none, then feeding and finishing, of an empty gun first.
+    pub reload_state: i32,
+    pub bolting: bool,
     pub crawling: bool,
 }
 
@@ -240,7 +242,8 @@ mod tests {
             entity_id: 42,
             aiming: true,
             aiming_progress: 0.75,
-            reloading: false,
+            reload_state: 3,
+            bolting: false,
             crawling: true,
         };
         assert_eq!(

@@ -29,6 +29,21 @@ pub enum AttachmentType {
     None,
 }
 
+impl AttachmentType {
+    /// The name scripts know it by (`AttachmentType.java`'s own).
+    pub fn script_name(self) -> &'static str {
+        match self {
+            Self::Scope => "SCOPE",
+            Self::Muzzle => "MUZZLE",
+            Self::Stock => "STOCK",
+            Self::Grip => "GRIP",
+            Self::Laser => "LASER",
+            Self::ExtendedMag => "EXTENDED_MAG",
+            Self::None => "NONE",
+        }
+    }
+}
+
 /// Entry from `data/<ns>/index/ammo/<id>.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AmmoIndex {

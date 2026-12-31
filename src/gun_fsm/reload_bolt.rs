@@ -83,24 +83,36 @@ pub fn effective_max_ammo(
     item: &GunItemState,
     store: Option<&GunPackStore>,
 ) -> u32 {
-    if let Some(ext_amounts) = &gun_data.extended_mag_ammo_amount
-        && let Some(ext_stack) = item.attachment(AttachmentType::ExtendedMag)
-    {
-        let level = store
-            .and_then(|s| {
-                s.attachments_index
-                    .get(&ext_stack.attachment_id)
-                    .and_then(|idx| s.attachments_data.get(&idx.data))
-                    .or_else(|| s.attachments_data.get(&ext_stack.attachment_id))
-            })
-            .map_or(0, |data| data.extended_mag_level);
-        if level > 0
-            && let Some(&cap) = ext_amounts.get((level - 1) as usize)
-        {
-            return cap;
-        }
+    let level = mag_extend_level(gun_data, item, store);
+    let extended = gun_data
+        .extended_mag_ammo_amount
+        .as_ref()
+        .and_then(|amounts| amounts.get(level.checked_sub(1)? as usize));
+    extended.copied().unwrap_or(gun_data.ammo_amount)
+}
+
+/// The level of the installed extended magazine, 0 without one
+/// (`AttachmentDataUtils.getMagExtendLevel`).
+pub fn mag_extend_level(
+    gun_data: &GunData,
+    item: &GunItemState,
+    store: Option<&GunPackStore>,
+) -> u32 {
+    if gun_data.extended_mag_ammo_amount.is_none() {
+        return 0;
     }
-    gun_data.ammo_amount
+    let Some(mag) = item.attachment(AttachmentType::ExtendedMag) else {
+        return 0;
+    };
+    let level = store
+        .and_then(|s| {
+            s.attachments_index
+                .get(&mag.attachment_id)
+                .and_then(|idx| s.attachments_data.get(&idx.data))
+                .or_else(|| s.attachments_data.get(&mag.attachment_id))
+        })
+        .map_or(0, |data| data.extended_mag_level);
+    u32::try_from(level).unwrap_or(0)
 }
 
 /// Returns whether the firearm magazine is already at full capacity (`AbstractGunItem.java:108-115`).

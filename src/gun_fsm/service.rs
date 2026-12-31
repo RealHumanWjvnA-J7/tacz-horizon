@@ -40,6 +40,10 @@ pub struct BulletSpawnSpec {
     pub is_silenced: bool,
     /// `GunSoundAngerEvent.java:53-61`: true whenever any installed attachment defines `SilenceModifier`.
     pub has_silencer: bool,
+    /// A script's own factor for this shot.
+    pub damage_multiplier: f32,
+    /// The shot pushes its shooter back this hard, in blocks a tick.
+    pub recoil_push: f64,
 }
 
 /// Domain events emitted by [`GunFsmService`] for the network / ballistics / audio layers.
@@ -58,6 +62,11 @@ pub enum FsmOutput {
     },
     FireModeChanged {
         fire_mode: FireMode,
+    },
+    /// Rounds a script unloaded, back to the shooter.
+    RefundAmmo {
+        ammo_id: ResourceId,
+        count: u32,
     },
     /// A stock or bayonet strike began (drives the animation).
     MeleeStarted,
@@ -86,6 +95,10 @@ pub struct ShooterTickInput {
     pub available_reserve_ammo: u32,
     pub bolt_feed_time_s: f32,
     pub bolt_action_time_s: f32,
+    /// The gun's script did these already.
+    pub reload_done: bool,
+    pub bolt_done: bool,
+    pub heat_done: bool,
 }
 
 impl Default for ShooterTickInput {
@@ -97,6 +110,9 @@ impl Default for ShooterTickInput {
             available_reserve_ammo: 0,
             bolt_feed_time_s: DEFAULT_BOLT_FEED_TIME_S,
             bolt_action_time_s: DEFAULT_BOLT_ACTION_TIME_S,
+            reload_done: false,
+            bolt_done: false,
+            heat_done: false,
         }
     }
 }
@@ -318,6 +334,7 @@ impl GunFsmService {
 
         // 2. Reload phase transitions
         let max_ammo = effective_max_ammo(gun_data, item, store);
+        if !input.reload_done {
         match tick_reload(
             input.now_ms,
             input.available_reserve_ammo,
@@ -347,8 +364,10 @@ impl GunFsmService {
                 outputs.push(FsmOutput::SyncState);
             }
         }
+        }
 
         // 3. Manual bolt cycling
+        if !input.bolt_done {
         match tick_bolt(
             input.now_ms,
             input.bolt_feed_time_s,
@@ -364,13 +383,16 @@ impl GunFsmService {
                 outputs.push(FsmOutput::SyncState);
             }
         }
+        }
 
         // 4. Aim & Sprint
         tick_aim(input.dt_s, cache.ads_time, gun_data, state);
         tick_sprint(input.now_ms, input.dt_s, input.is_sprinting, gun_data, state);
 
         // 5. Heat cooling
-        tick_heat(input.now_ms, input.dt_s, gun_data, item, state);
+        if !input.heat_done {
+            tick_heat(input.now_ms, input.dt_s, gun_data, item, state);
+        }
 
         // 6. Melee strike landing
         if let Some(hit) = tick_melee(gun_data, state) {
@@ -398,7 +420,7 @@ fn stance_inaccuracy(cache: &AttachmentCacheProperty, state: &ShooterState) -> f
     cache.inaccuracy.get(key).copied().unwrap_or(default).max(0.0)
 }
 
-fn build_shot_outputs(
+pub(crate) fn build_shot_outputs(
     gun_data: &GunData,
     cache: &AttachmentCacheProperty,
     item: &GunItemState,
@@ -421,6 +443,12 @@ fn build_shot_outputs(
         effective_range: cache.effective_range,
         is_silenced: cache.use_silence_sound,
         has_silencer: cache.has_silencer,
+        damage_multiplier: 1.0,
+        recoil_push: cache.recoil_push.map_or(0.0, |p| {
+            let bullets = gun_data.bullet.bullet_amount;
+            let ground = state.is_on_ground || state.is_crawling;
+            p.strength(ground, state.is_sneaking, state.is_crawling, bullets)
+        }),
     };
 
     vec![

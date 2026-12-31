@@ -140,7 +140,7 @@ impl TaczRuntime {
         }
     }
 
-    fn give_ammo(&self, host: &mut dyn ServerHost, player: PlayerRef, ammo: &ResourceId, mut count: u32) {
+    pub(crate) fn give_ammo(&self, host: &mut dyn ServerHost, player: PlayerRef, ammo: &ResourceId, mut count: u32) {
         let Some(key) = self.ammo_key.get().copied() else { return };
         let size = self
             .store

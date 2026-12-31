@@ -197,6 +197,10 @@ pub struct ClientRenderState {
     pub put_away_until_ms: i64,
     pub pending_draw_gun: Option<ResourceId>,
     pub is_aiming: bool,
+    /// The player sprinted at the last tick.
+    pub was_sprinting: bool,
+    /// This reload was told to end early already.
+    pub reload_cancelled: bool,
     pub muzzle_flash_until_ms: i64,
     pub muzzle_light_until_ms: i64,
     pub last_world_fov_deg: f32,
@@ -325,6 +329,8 @@ impl Default for ClientRenderState {
             putting_away_mounted: Vec::new(),
             put_away_until_ms: 0,
             pending_draw_gun: None,
+            was_sprinting: false,
+            reload_cancelled: false,
             is_aiming: false,
             muzzle_flash_until_ms: 0,
             muzzle_light_until_ms: 0,

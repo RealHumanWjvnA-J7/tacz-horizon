@@ -182,7 +182,7 @@ pub fn validate_shoot_alpha(
 }
 
 /// Consumes one round according to [`BoltType`] and `gun_data.reload.infinite`.
-fn consume_round(gun_data: &GunData, item: &mut GunItemState) -> ShootResult {
+pub(crate) fn consume_round(gun_data: &GunData, item: &mut GunItemState) -> ShootResult {
     let infinite = gun_data.reload.infinite;
     match gun_data.bolt {
         BoltType::OpenBolt => {
@@ -285,6 +285,7 @@ pub fn try_shoot(
         return consume;
     }
 
+    state.last_shoot_timestamp = state.shoot_timestamp;
     state.shoot_timestamp = now_ms;
     apply_shot_heat(now_ms, gun_data, item, state);
 

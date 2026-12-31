@@ -107,23 +107,22 @@ fn enforce_cap<T>(list: &mut Vec<T>, max: usize, mut on_evict: impl FnMut(T)) {
     }
 }
 
-/// Maps TaCZ sound keys to native Horizon/Minecraft sound events and pitch for `player_play_sound`.
-pub fn horizon_fallback_sound_event(sound_key: &str) -> (&'static str, f32) {
-    match sound_key {
+/// The game's own sound for the few keys every gun needs one for when its pack brings none. Any
+/// other missing sound is silent, as in TaCZ: the animations of the default pack alone name
+/// hundreds of sounds that are not in it.
+pub fn horizon_fallback_sound_event(sound_key: &str) -> Option<(&'static str, f32)> {
+    Some(match sound_key {
         "shoot" => ("minecraft:entity.firework_rocket.blast", 1.4),
         "silence" => ("minecraft:entity.firework_rocket.blast", 2.0),
-        "reload_empty" | "reload_tactical" => ("minecraft:item.crossbow.loading_end", 1.0),
         "dry_fire" => ("tacz:gun", 1.0),
         "target_block_hit" => ("tacz:target_block_hit", 1.0),
         "fire_select" => ("minecraft:ui.button.click", 1.5),
-        "draw" => ("minecraft:item.armor.equip_iron", 1.3),
-        "bolt" => ("minecraft:item.crossbow.loading_middle", 1.4),
         "head_hit" => ("minecraft:entity.experience_orb.pickup", 1.8),
         "flesh_hit" => ("minecraft:entity.arrow.hit", 1.1),
         "kill" => ("minecraft:entity.arrow.hit_player", 1.2),
         "melee_push" => ("minecraft:entity.player.attack.knockback", 1.0),
-        _ => ("minecraft:block.lever.click", 1.2),
-    }
+        _ => return None,
+    })
 }
 
 /// Tracks active and interruptible gunpack sound handles without external C/audio deps.
@@ -349,9 +348,10 @@ impl SoundPlayManager {
             return true;
         }
 
-        if let Some(h) = host {
+        if let Some(h) = host
+            && let Some((ev, fb_pitch)) = horizon_fallback_sound_event(sound_key)
+        {
             self.prune_and_cap(h, 0, sound_key);
-            let (ev, fb_pitch) = horizon_fallback_sound_event(sound_key);
             let play = build_play(ev, (final_pitch * fb_pitch).clamp(0.5, 2.0));
             if let Some(sref) = h.play_local_sound(&play, 0) {
                 self.active_handles.push(sref);
@@ -378,6 +378,14 @@ mod tests {
         assert_eq!(effective_sound_distance(16, -20), 4);
         assert!((effective_volume(1.0, false) - 0.8).abs() < 1e-6);
         assert!((effective_volume(1.0, true) - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_sound_the_pack_lacks_is_silent() {
+        for key in ["ump45_reload_magout", "tacz:m95/mag_drup_large_drum_dirt", "reload_empty"] {
+            assert_eq!(horizon_fallback_sound_event(key), None, "{key}");
+        }
+        assert!(horizon_fallback_sound_event("dry_fire").is_some());
     }
 
     #[test]

@@ -61,6 +61,8 @@ pub struct GunAnimationStateContext {
     pub tracks: Vec<TrackOut>,
     /// `(line, idx) -> (serial, last time)` for sound keyframe crossing detection.
     sound_marks: HashMap<(i64, i64), (i64, f32)>,
+    /// How far the server says the reload is, once it has told.
+    pub told_reload_state: Option<i32>,
     /// Indices of `context:popShellFrom` calls since the last drain.
     pub shell_events: Vec<i64>,
     /// Accumulated `context:adjustClientShootInterval(alpha)` deltas (ms) since last drain.
@@ -535,6 +537,18 @@ impl GunAnimationStateContext {
         } else {
             self.state = state;
         }
+        if let Some(told) = self.told_reload_state {
+            // The server runs the reload, by the gun's own script if it has one, and knows best.
+            // Its numbers have the empty reload first, the animation scripts' the tactical one.
+            self.env.reload_state = match told {
+                1 => 3,
+                2 => 4,
+                3 => 1,
+                4 => 2,
+                _ => 0,
+            };
+            return;
+        }
         self.env.reload_state = match self.state {
             GunAnimState::ReloadTactical => {
                 if self.reload_feed_s > 0.0 && self.reload_elapsed_s >= self.reload_feed_s {
@@ -742,8 +756,14 @@ impl GunAnimationStateContext {
         self.reload_feed_s = feed_s.max(0.0);
     }
 
+    /// Ends a reload that goes round by round after the one in hand. Other guns' scripts ignore it.
+    pub fn trigger_cancel_reload(&mut self) {
+        let _ = self.sm_trigger("cancel_reload");
+    }
+
     pub fn trigger_reload(&mut self, is_empty: bool) {
         self.hide_crosshair = false;
+        self.told_reload_state = self.told_reload_state.map(|_| if is_empty { 1 } else { 3 });
         self.reload_elapsed_s = 0.0;
         self.env.reload_state = if is_empty { 3 } else { 1 };
         if self.sm_trigger("reload") {

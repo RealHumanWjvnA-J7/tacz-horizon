@@ -179,7 +179,8 @@ impl BallisticsService {
             entity.pierce = spec.pierce.max(1);
             entity.armor_ignore_override = Some(spec.armor_ignore.clamp(0.0, 1.0));
             entity.head_shot_multiplier_override = Some(spec.head_shot_multiplier.max(0.0));
-            entity.shot_damage_multiplier = launch.shot_damage_multiplier.max(0.0);
+            entity.shot_damage_multiplier =
+                (launch.shot_damage_multiplier * spec.damage_multiplier).max(0.0);
             entity.effective_range = launch.effective_range_override;
             if let Some(extra) = entity.extra_damage.as_mut()
                 && !spec.damage_adjust.is_empty()
@@ -492,6 +493,8 @@ mod tests {
             spread: 0.0,
             is_silenced: false,
             has_silencer: false,
+            damage_multiplier: 1.0,
+            recoil_push: 0.0,
         };
 
         let launch = ShooterLaunchContext {
@@ -652,6 +655,8 @@ mod tests {
             effective_range: 50.0,
             is_silenced: false,
             has_silencer: false,
+            damage_multiplier: 1.0,
+            recoil_push: 0.0,
         };
         let launch = ShooterLaunchContext {
             owner_id: Some(1),

@@ -145,6 +145,15 @@ pub fn handle_client_click_input(
         .as_ref()
         .map(|s| s.fire_mode == FireMode::Auto)
         .unwrap_or(true);
+    // A burst gun may go on for as long as the trigger is held.
+    let is_auto = is_auto
+        || store.zip(item_state.as_ref()).is_some_and(|(st, it)| {
+            it.fire_mode == FireMode::Burst
+                && st
+                    .get_gun_data(&it.gun_id)
+                    .and_then(|g| g.burst_data)
+                    .is_some_and(|b| b.continuous_shoot)
+        });
     let has_charging = store
         .zip(item_state.as_ref())
         .and_then(|(st, it)| st.get_gun_data(&it.gun_id).map(|g| g.charging_for(it.fire_mode).is_some()))
