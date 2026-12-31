@@ -51,8 +51,6 @@ pub struct GunAnimationStateContext {
     pub fallback_clips: Option<BedrockAnimationFile>,
     /// Gun data `put_away_time`: the holster clip is cut off there (some clips are much longer).
     pub put_away_limit_s: Option<f32>,
-    /// The held gun's strike is a stock bash rather than a push.
-    pub melee_uses_stock: bool,
     /// Original TaCZ Lua state machine (`assets/<ns>/scripts/*_state_machine.lua`).
     pub sm: SmSlot,
     /// Per-frame inputs the scripts query (`context:getAmmoCount()` ...).
@@ -825,9 +823,9 @@ impl GunAnimationStateContext {
         }
     }
 
-    pub fn trigger_melee(&mut self) {
+    /// `input`: `bayonet_muzzle`, `bayonet_stock` or `bayonet_push`.
+    pub fn trigger_melee(&mut self, input: &str) {
         self.hide_crosshair = false;
-        let input = if self.melee_uses_stock { "bayonet_stock" } else { "bayonet_push" };
         if self.sm_trigger(input) {
             return;
         }

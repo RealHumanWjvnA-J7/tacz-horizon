@@ -16,15 +16,7 @@ pub const ID_C2S_ZOOM: &str = "tacz:c2s_zoom";
 pub const ID_C2S_CRAWL: &str = "tacz:c2s_crawl";
 pub const ID_C2S_UNLOAD: &str = "tacz:c2s_unload";
 
-pub const ID_S2C_GUN_FIRE: &str = "tacz:s2c_gun_fire";
-pub const ID_S2C_GUN_SHOOT: &str = "tacz:s2c_gun_shoot";
-pub const ID_S2C_GUN_FIRE_POST: &str = "tacz:s2c_gun_fire_post";
-pub const ID_S2C_GUN_RELOAD: &str = "tacz:s2c_gun_reload";
-pub const ID_S2C_GUN_FINISH_RELOAD: &str = "tacz:s2c_gun_finish_reload";
-pub const ID_S2C_GUN_DRAW: &str = "tacz:s2c_gun_draw";
-pub const ID_S2C_GUN_BOLT: &str = "tacz:s2c_gun_bolt";
-pub const ID_S2C_GUN_FIRE_SELECT: &str = "tacz:s2c_gun_fire_select";
-pub const ID_S2C_GUN_MELEE: &str = "tacz:s2c_gun_melee";
+pub const ID_S2C_GUN_STATE: &str = "tacz:s2c_gun_state";
 pub const ID_S2C_GUN_HURT: &str = "tacz:s2c_gun_hurt";
 pub const ID_S2C_GUN_KILL: &str = "tacz:s2c_gun_kill";
 pub const ID_S2C_BULLET_HIT_BLOCK: &str = "tacz:s2c_bullet_hit_block";
@@ -83,59 +75,20 @@ pub struct ClientMessageUnloadGun;
 
 // --- S2C Gun Events, Hits, and Audio Packets ---
 
-#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
-pub struct ServerMessageGunFire {
-    pub shooter_id: i32,
-    pub gun_id: String,
-    pub display_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
-pub struct ServerMessageGunShoot {
-    pub shooter_id: i32,
-    pub gun_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
-pub struct ServerMessageGunFirePost {
-    pub shooter_id: i32,
-    pub gun_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
-pub struct ServerMessageGunFinishReload {
-    pub shooter_id: i32,
-    pub gun_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
-pub struct ServerMessageGunReload {
-    pub shooter_id: i32,
-    pub gun_id: String,
-    pub is_empty: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
-pub struct ServerMessageGunDraw {
-    pub shooter_id: i32,
-    pub gun_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
-pub struct ServerMessageGunBolt {
-    pub shooter_id: i32,
-    pub gun_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
-pub struct ServerMessageGunFireSelect {
-    pub shooter_id: i32,
-    pub fire_mode: u8,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
-pub struct ServerMessageGunMelee {
-    pub shooter_id: i32,
+/// How the server says the player's own gun stands, whenever that changed in a tick. Times are what
+/// is left of them in milliseconds.
+#[derive(Clone, Debug, Default, PartialEq, PayloadCodec)]
+pub struct ServerMessageGunState {
+    pub shoot_ms: i32,
+    pub draw_ms: i32,
+    pub melee_ms: i32,
+    pub bolting: bool,
+    /// `ReloadState` as a number.
+    pub reload_state: u8,
+    pub aiming: bool,
+    pub sprint_s: f32,
+    /// Shots heard of, taken or not.
+    pub heard: i32,
 }
 
 #[derive(Clone, Debug, PartialEq, PayloadCodec)]
@@ -216,27 +169,15 @@ mod tests {
         assert_roundtrip(ClientMessagePlayerCrawl { is_crawl: true });
         assert_roundtrip(ClientMessageUnloadGun);
 
-        assert_roundtrip(ServerMessageGunFire {
-            shooter_id: 42,
-            gun_id: "tacz:ak47".into(),
-            display_id: "tacz:ak47_display".into(),
-        });
-        assert_roundtrip(ServerMessageGunShoot {
-            shooter_id: 42,
-            gun_id: "tacz:ak47".into(),
-        });
-        assert_roundtrip(ServerMessageGunFirePost {
-            shooter_id: 42,
-            gun_id: "tacz:ak47".into(),
-        });
-        assert_roundtrip(ServerMessageGunFinishReload {
-            shooter_id: 42,
-            gun_id: "tacz:ak47".into(),
-        });
-        assert_roundtrip(ServerMessageGunReload {
-            shooter_id: 42,
-            gun_id: "tacz:ak47".into(),
-            is_empty: true,
+        assert_roundtrip(ServerMessageGunState {
+            shoot_ms: 61,
+            draw_ms: 0,
+            melee_ms: 400,
+            bolting: true,
+            reload_state: 3,
+            aiming: true,
+            sprint_s: 0.15,
+            heard: 7,
         });
         assert_roundtrip(ServerMessageGunHurt {
             bullet_id: 100,

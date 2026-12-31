@@ -1,6 +1,7 @@
 //! Firearm finite state machine, persistent item state, shooter runtime state,
 //! attachment modifier cache, reload/bolt/aux actions, and client input interception.
 
+pub mod actions;
 pub mod attachment_cache;
 pub mod aux_actions;
 pub mod input;

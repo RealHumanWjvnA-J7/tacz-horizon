@@ -10,6 +10,7 @@ pub mod config;
 mod gore;
 pub mod gun_fsm;
 pub mod gunpack;
+pub mod local_player;
 pub mod network;
 pub mod registry;
 pub mod runtime;
@@ -23,7 +24,7 @@ mod net_handlers;
 #[cfg(test)]
 mod qa_tests;
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use mod_api::{
     ArmPose, ArmPoseTransformEvent, SetPlayerPoseEvent, BlocksEvent, CameraPoseEvent, CameraRollEvent, ClickInput,
@@ -44,7 +45,7 @@ use crate::client_render::storage_screen;
 use crate::client_render::hud::GUN_HUD_LAYER_ID;
 use crate::client_render::gui;
 use crate::gun_fsm::input::{
-    ClientGunInputState, handle_client_click_input, handle_interaction_key_mapping_triggered,
+    handle_client_click_input, handle_interaction_key_mapping_triggered,
     register_key_mappings,
 };
 use crate::gun_fsm::item_state::GunItemState;
@@ -110,7 +111,6 @@ pub struct TaczMod {
     pub(crate) attachment_item_key: OnceLock<ItemKey>,
     pub(crate) arm_pose_hold: OnceLock<CustomArmPose>,
     pub(crate) payloads: OnceLock<Arc<RegisteredPayloads>>,
-    pub(crate) client_input: Mutex<ClientGunInputState>,
     pub(crate) runtime: Arc<TaczRuntime>,
 }
 
@@ -662,27 +662,17 @@ impl Hooks for TaczMod {
         host: &mut dyn ClientHost,
         event: &mut ClientClickInputEvent,
     ) -> Option<ClickInput> {
-        let store = self.runtime.store.load_full();
-        let recoil_due = self.runtime.client_render.lock().ok()?.recoil.subtick_visual_offset();
-        let mut input = self.client_input.lock().ok()?;
-        input.recoil_due = recoil_due;
-        let prev_aim = input.is_aiming;
-        let out = handle_client_click_input(
-            host,
-            event,
-            self.gun_item_key.get().copied(),
-            Some(&store),
-            &mut input,
-            self.payloads.get().map(|p| p.as_ref()),
-        );
-        // Only propagate actual aim transitions so clears from Refit/reload/switch are not
-        // reverted on every click poll (P1-C1).
-        if input.is_aiming != prev_aim
-            && let Ok(mut cr) = self.runtime.client_render.lock()
-        {
-            cr.is_aiming = input.is_aiming;
-        }
-        out
+        let key = self.gun_item_key.get().copied();
+        let mut local = self.runtime.local.lock().ok()?;
+        handle_client_click_input(host, event, key, &mut local)
+    }
+
+    fn movement_input_v2(&self, _: &dyn ClientHost, event: &mut mod_api::MovementInputV2Event) {
+        self.on_movement_input(event);
+    }
+
+    fn render_frame_pre(&self, host: &mut dyn ClientHost, _: &mut mod_api::RenderFramePreEvent) {
+        self.local_frame(host);
     }
 
     fn interaction_key_mapping_triggered(

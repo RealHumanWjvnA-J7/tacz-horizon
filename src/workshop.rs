@@ -312,7 +312,7 @@ impl TaczRuntime {
         .map_or(data.rpm.max(1), |c| c.rpm.max(1));
         let allowed = self.shooters.lock().ok().is_some_and(|shooters| {
             let state = shooters.get(&player).cloned().unwrap_or_default();
-            can_unload_ammo(now_ms, rpm, is_alive, is_spectator, is_sprinting, data, &item, &state)
+            can_unload_ammo(now_ms, rpm, Some(&store), is_alive, is_spectator, is_sprinting, data, &item, &state)
         });
         if !allowed {
             return;
@@ -413,6 +413,7 @@ pub enum UnloadOutcome {
 pub fn can_unload_ammo(
     now_ms: i64,
     rpm: u32,
+    store: Option<&crate::gunpack::store::GunPackStore>,
     is_alive: bool,
     is_spectator: bool,
     is_sprinting: bool,
@@ -439,7 +440,7 @@ pub fn can_unload_ammo(
     }
     if crate::gun_fsm::shoot::get_draw_cooldown_ms(now_ms, gun_data, state) > 0
         || crate::gun_fsm::shoot::get_shoot_cooldown_ms_with_heat(now_ms, gun_data, rpm.max(1), item, state) > 0
-        || crate::gun_fsm::aux_actions::get_melee_cooldown_ms(now_ms, gun_data, state) > 0
+        || crate::gun_fsm::aux_actions::get_melee_cooldown_ms(now_ms, gun_data, item, store, state) > 0
     {
         return false;
     }
@@ -527,51 +528,51 @@ mod tests {
         let gun = closed_bolt_gun("magazine");
         let item = GunItemState::new_for_gun(ResourceId::parse("tacz:m4a1").unwrap(), &gun);
         let base = ShooterState::default();
-        assert!(can_unload_ammo(5_000, 600, true, false, false, &gun, &item, &base));
+        assert!(can_unload_ammo(5_000, 600, None, true, false, false, &gun, &item, &base));
         // Dead, spectator, sprinting.
-        assert!(!can_unload_ammo(5_000, 600, false, false, false, &gun, &item, &base));
-        assert!(!can_unload_ammo(5_000, 600, true, true, false, &gun, &item, &base));
-        assert!(!can_unload_ammo(5_000, 600, true, false, true, &gun, &item, &base));
+        assert!(!can_unload_ammo(5_000, 600, None, false, false, false, &gun, &item, &base));
+        assert!(!can_unload_ammo(5_000, 600, None, true, true, false, &gun, &item, &base));
+        assert!(!can_unload_ammo(5_000, 600, None, true, false, true, &gun, &item, &base));
         // Aiming / aiming_progress / sprint_time / reloading / bolting / melee prep.
         let mut st = base.clone();
         st.is_aiming = true;
-        assert!(!can_unload_ammo(5_000, 600, true, false, false, &gun, &item, &st));
+        assert!(!can_unload_ammo(5_000, 600, None, true, false, false, &gun, &item, &st));
         let mut st = base.clone();
         st.aiming_progress = 0.05;
-        assert!(!can_unload_ammo(5_000, 600, true, false, false, &gun, &item, &st));
+        assert!(!can_unload_ammo(5_000, 600, None, true, false, false, &gun, &item, &st));
         let mut st = base.clone();
         st.sprint_time_s = 0.05;
-        assert!(!can_unload_ammo(5_000, 600, true, false, false, &gun, &item, &st));
+        assert!(!can_unload_ammo(5_000, 600, None, true, false, false, &gun, &item, &st));
         let mut st = base.clone();
         st.reload_state = ReloadState::TacticalReloadFeeding;
-        assert!(!can_unload_ammo(5_000, 600, true, false, false, &gun, &item, &st));
+        assert!(!can_unload_ammo(5_000, 600, None, true, false, false, &gun, &item, &st));
         let mut st = base.clone();
         st.is_bolting = true;
-        assert!(!can_unload_ammo(5_000, 600, true, false, false, &gun, &item, &st));
+        assert!(!can_unload_ammo(5_000, 600, None, true, false, false, &gun, &item, &st));
         let mut st = base.clone();
         st.melee_prep_ticks = 0;
-        assert!(!can_unload_ammo(5_000, 600, true, false, false, &gun, &item, &st));
+        assert!(!can_unload_ammo(5_000, 600, None, true, false, false, &gun, &item, &st));
         // Shoot cooldown & melee cooldown.
         let mut st = base.clone();
         st.shoot_timestamp = 4_980;
-        assert!(!can_unload_ammo(5_000, 600, true, false, false, &gun, &item, &st));
+        assert!(!can_unload_ammo(5_000, 600, None, true, false, false, &gun, &item, &st));
         let mut st = base.clone();
         st.melee_timestamp = 4_500;
-        assert!(!can_unload_ammo(5_000, 600, true, false, false, &gun, &item, &st));
+        assert!(!can_unload_ammo(5_000, 600, None, true, false, false, &gun, &item, &st));
         // Inventory-fed, fuel, infinite, and scripted guns without `allow_ammo_unload` cannot unload (`CommonGunIndex.java:157-164`).
         let inv_gun = closed_bolt_gun("inventory");
-        assert!(!can_unload_ammo(5_000, 600, true, false, false, &inv_gun, &item, &base));
+        assert!(!can_unload_ammo(5_000, 600, None, true, false, false, &inv_gun, &item, &base));
         let fuel_gun = closed_bolt_gun("fuel");
-        assert!(!can_unload_ammo(5_000, 600, true, false, false, &fuel_gun, &item, &base));
+        assert!(!can_unload_ammo(5_000, 600, None, true, false, false, &fuel_gun, &item, &base));
         let mut inf_gun = gun.clone();
         inf_gun.reload.infinite = true;
-        assert!(!can_unload_ammo(5_000, 600, true, false, false, &inf_gun, &item, &base));
+        assert!(!can_unload_ammo(5_000, 600, None, true, false, false, &inf_gun, &item, &base));
         let mut scripted_gun = gun.clone();
         scripted_gun.script = Some(ResourceId::parse("tacz:custom_logic").unwrap());
         scripted_gun.allow_ammo_unload = false;
-        assert!(!can_unload_ammo(5_000, 600, true, false, false, &scripted_gun, &item, &base));
+        assert!(!can_unload_ammo(5_000, 600, None, true, false, false, &scripted_gun, &item, &base));
         scripted_gun.allow_ammo_unload = true;
-        assert!(can_unload_ammo(5_000, 600, true, false, false, &scripted_gun, &item, &base));
+        assert!(can_unload_ammo(5_000, 600, None, true, false, false, &scripted_gun, &item, &base));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use crate::gun_fsm::attachment_cache::AttachmentCacheProperty;
 use crate::gun_fsm::aux_actions::{
-    MeleeHitSpec, MeleeStartResult, heat_lerp_inaccuracy, tick_aim, tick_heat, tick_melee,
+    MeleeHitSpec, MeleeStartResult, blow_of, heat_lerp_inaccuracy, tick_aim, tick_heat, tick_melee,
     tick_sprint, try_aim, try_melee,
 };
 use crate::gun_fsm::item_state::GunItemState;
@@ -204,9 +204,11 @@ impl GunFsmService {
         gun_data: &GunData,
         store: Option<&GunPackStore>,
         item: &GunItemState,
+        creative: bool,
         state: &mut ShooterState,
     ) -> (ReloadStartResult, Vec<FsmOutput>) {
-        let max_ammo = effective_max_ammo(gun_data, item, store);
+        // Creative players may reload a full gun, as TaCZ lets them.
+        let max_ammo = if creative { u32::MAX } else { effective_max_ammo(gun_data, item, store) };
         let res = try_reload(
             now_ms,
             available_reserve_ammo,
@@ -294,16 +296,19 @@ impl GunFsmService {
         &self,
         now_ms: i64,
         gun_data: &GunData,
+        store: Option<&GunPackStore>,
         item: &GunItemState,
         state: &mut ShooterState,
     ) -> (MeleeStartResult, Vec<FsmOutput>) {
-        let res = try_melee(now_ms, gun_data, state);
+        let res = try_melee(now_ms, gun_data, item, store, state);
         if res == MeleeStartResult::Started {
             let out = vec![
                 FsmOutput::MeleeStarted,
                 FsmOutput::PlaySound {
                     gun_id: item.gun_id.clone(),
-                    sound_name: "melee_push".into(),
+                    sound_name: blow_of(gun_data, item, store)
+                        .map_or("melee_push", |b| b.kind.sound())
+                        .into(),
                     silenced: false,
                     distance_addend: 0,
                 },
@@ -397,7 +402,7 @@ impl GunFsmService {
         }
 
         // 6. Melee strike landing
-        if let Some(hit) = tick_melee(gun_data, state) {
+        if let Some(hit) = tick_melee(gun_data, item, store, state) {
             outputs.push(FsmOutput::MeleeHit(hit));
         }
 
@@ -524,7 +529,7 @@ mod tests {
         ));
 
         // Tactical reload (1 in barrel, 1 in mag -> needs 1).
-        let (rl_res, _) = svc.try_reload(1_400, 30, cache.rpm, &gun, None, &item, &mut state);
+        let (rl_res, _) = svc.try_reload(1_400, 30, cache.rpm, &gun, None, &item, false, &mut state);
         assert_eq!(rl_res, ReloadStartResult::StartedTactical);
 
         // Shooting blocked while reloading.

@@ -200,9 +200,8 @@ pub struct ClientRenderState {
     pub pending_draw_gun: Option<ResourceId>,
     pub is_aiming: bool,
     pub aim_sync: crate::gun_fsm::input::AimSync,
-    pub sprint_start: crate::gun_fsm::input::SprintStart,
-    /// This reload was told to end early already.
-    pub reload_cancelled: bool,
+    /// The gun in hand, as last seen.
+    pub hand: Option<crate::local_player::hooks::HandKey>,
     pub muzzle_flash_until_ms: i64,
     pub muzzle_light_until_ms: i64,
     pub last_world_fov_deg: f32,
@@ -241,12 +240,6 @@ pub struct ClientRenderState {
     pub storages: Vec<Option<std::sync::Arc<bench::Bench>>>,
     /// Pre-baked prop block and `target_minecart` models.
     pub props: Option<props::PropsCache>,
-    /// Timestamp (ms) when `switch_held_gun` last triggered `draw`, used to suppress redundant
-    /// `ServerMessageGunDraw` resets arriving a tick or two later.
-    pub last_draw_switch_ms: i64,
-    /// Set when `render_hand` switches weapons immediately before `client_tick_post` so the next
-    /// tick sends `ClientMessagePlayerDraw` and uploads the UV texture without re-triggering draw.
-    pub pending_draw_packet: bool,
     /// The gun each humanoid holds, whether they are left-handed, and when that was last seen
     /// (`get_arm_pose` tells, and says nothing of an empty hand).
     pub third_person_held: HashMap<u32, (crate::gun_fsm::item_state::GunItemState, bool, i64)>,
@@ -331,8 +324,7 @@ impl Default for ClientRenderState {
             putting_away_mounted: Vec::new(),
             put_away_until_ms: 0,
             pending_draw_gun: None,
-            sprint_start: Default::default(),
-            reload_cancelled: false,
+            hand: None,
             is_aiming: false,
             aim_sync: Default::default(),
             muzzle_flash_until_ms: 0,
@@ -364,8 +356,6 @@ impl Default for ClientRenderState {
             ammo_boxes: Vec::new(),
             storages: Vec::new(),
             props: None,
-            last_draw_switch_ms: 0,
-            pending_draw_packet: false,
             third_person_held: HashMap::new(),
             player_anims: HashMap::new(),
         }
@@ -658,6 +648,7 @@ impl ClientRenderState {
         self.pending_draw_gun = None;
         self.put_away_until_ms = 0;
         self.last_held_gun = None;
+        self.hand = None;
         self.is_aiming = false;
         self.muzzle_flash_until_ms = 0;
         self.muzzle_light_until_ms = 0;
@@ -693,8 +684,6 @@ impl ClientRenderState {
         self.bob_val = 0.0;
         self.bob_prev = 0.0;
         self.last_render_instant = None;
-        self.last_draw_switch_ms = 0;
-        self.pending_draw_packet = false;
         self.third_person_held.clear();
         self.remote_mounted_cache.clear();
         self.player_anims.clear();
@@ -711,11 +700,11 @@ impl ClientRenderState {
         self.pending_draw_gun = None;
         self.put_away_until_ms = 0;
         self.last_held_gun = None;
+        self.hand = None;
         self.is_aiming = false;
         self.muzzle_light_until_ms = 0;
         self.recoil.reset();
         self.sway.reset();
-        self.pending_draw_packet = false;
         self.fx.clear();
         self.world_fx.clear();
         self.hand_shells.clear();
@@ -975,7 +964,6 @@ impl ClientRenderState {
         // Immediately snapshot `draw` at t=0.0 so the very first render frame shows the draw pose
         // instead of flashing static `idle` for one or more frames before the next tick.
         let _ = self.anim_fsm.tick(0.0);
-        self.last_draw_switch_ms = now_millis();
         self.last_render_instant = Some(Instant::now());
         self.recoil.reset();
         self.sway.reset();
@@ -1004,13 +992,6 @@ impl ClientRenderState {
         if self.is_aiming && self.anim_fsm.is_inspecting() {
             self.anim_fsm.interrupt_inspect_for_aim();
             self.sound.stop_interruptible(host);
-        }
-        if let Some(gd) = self.last_held_gun.as_ref().and_then(|g| store.get_gun_data(g))
-            && ((gd.force_aim_exit_on_reload && self.anim_fsm.is_reloading())
-                || (gd.force_aim_exit_on_bolt
-                    && self.anim_fsm.state == anim_fsm::GunAnimState::Bolt))
-        {
-            self.is_aiming = false;
         }
         // Match TaCZ `LocalPlayerAim.aimProgressCalculate` (`f1`) +
         // `FirstPersonRenderGunEvent.java:118-119` (`f2 = AIMING_DYNAMICS.update(f1)`).

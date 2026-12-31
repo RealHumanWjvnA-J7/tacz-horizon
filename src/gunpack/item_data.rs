@@ -181,9 +181,9 @@ pub struct SilenceData {
 /// Melee modifier provided by a bayonet or muzzle attachment.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AttachmentMeleeData {
-    #[serde(default)]
+    #[serde(default = "one")]
     pub distance: f32,
-    #[serde(default)]
+    #[serde(default = "melee_angle")]
     pub range_angle: f32,
     #[serde(default)]
     pub cooldown: f32,
@@ -191,10 +191,32 @@ pub struct AttachmentMeleeData {
     pub damage: f32,
     #[serde(default)]
     pub knockback: f32,
-    #[serde(default)]
+    #[serde(default = "melee_prep")]
     pub prep: f32,
     #[serde(default)]
-    pub effects: Vec<serde_json::Value>,
+    pub effects: Vec<MeleeEffect>,
+}
+fn one() -> f32 {
+    1.0
+}
+fn melee_angle() -> f32 {
+    30.0
+}
+fn melee_prep() -> f32 {
+    0.1
+}
+/// What a blow leaves its victim with (`EffectData.java`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MeleeEffect {
+    #[serde(default)]
+    pub id: Option<ResourceId>,
+    /// In seconds.
+    #[serde(default)]
+    pub time: i32,
+    #[serde(default)]
+    pub amplifier: i32,
+    #[serde(default)]
+    pub hide_particles: bool,
 }
 
 /// Entry from `data/<ns>/data/attachments/<id>.json`.

@@ -22,10 +22,8 @@ use crate::client_render::sway::WeaponSwayOutput;
 use crate::client_render::player_anim::{Seen, Stance};
 use crate::client_render::third_person::{compute_third_person_arm_angles, render_third_person_gun};
 use crate::client_render::{gui, now_millis, storage_screen};
-use crate::gun_fsm::input::poll_client_keybinds;
 use crate::gun_fsm::item_state::GunItemState;
 use crate::gun_fsm::reload_bolt::effective_max_ammo;
-use crate::network::packets::ClientMessagePlayerDraw;
 use crate::{
     HORIZON_HAND_FOV_DEG, MOD_ID, TaczMod, ammo_box, config, hand_fov_scale, held_zoom,
     local_player_is_creative,
@@ -42,15 +40,8 @@ impl TaczMod {
             .load(std::sync::atomic::Ordering::Relaxed);
         let store = self.runtime.store.load_full();
         let Some(player) = host.local_player() else {
-            if let Ok(mut input) = self.client_input.lock() {
-                input.is_aiming = false;
-                input.attack_up_streak = 0;
-                input.attack_down = false;
-                input.charge_trigger_edge = false;
-                input.last_charge_gun = None;
-                input.charge_state.charge_progress = 0.0;
-                input.is_crawling = false;
-                input.use_up_streak = 0;
+            if let Ok(mut local) = self.runtime.local.lock() {
+                *local = Default::default();
             }
             if let Ok(mut hud) = self.runtime.hud_feedback.lock() {
                 hud.reset_session();
@@ -105,9 +96,8 @@ impl TaczMod {
             .and_then(|l| l.health(host))
             .is_some_and(|hp| hp <= 0.0)
         {
-            if let Ok(mut input) = self.client_input.lock() {
-                input.is_aiming = false;
-                input.attack_up_streak = 0;
+            if let Ok(mut local) = self.runtime.local.lock() {
+                local.reset();
             }
         if let Ok(mut cr) = self.runtime.client_render.lock() {
                 cr.clear_held_on_death(Some(host));
@@ -115,24 +105,9 @@ impl TaczMod {
             return;
         }
         if !host.playing() {
-            let was_aiming = if let Ok(mut input) = self.client_input.lock() {
-                let prev = input.is_aiming;
-                input.is_aiming = false;
-                input.attack_up_streak = 0;
-                input.use_up_streak = 0;
-                prev
-            } else {
-                false
-            };
-            if was_aiming && let Some(net) = self.payloads.get() {
-                let _ = net.c2s_aim.send(
-                    host,
-                    &crate::network::packets::ClientMessagePlayerAim { is_aim: false },
-                );
-            }
+            self.local_tick(host);
             let held = self.held_gun_item_state(host);
             if let Ok(mut cr) = self.runtime.client_render.lock() {
-                cr.is_aiming = false;
                 cr.last_render_instant = None;
                 // The gun still shows behind a screen: a part fitted there needs its texture now.
                 if let Some(item) = held {
@@ -172,169 +147,26 @@ impl TaczMod {
             }
         }
 
-        let inspect_pressed = if let Ok(mut input) = self.client_input.lock() {
-            poll_client_keybinds(
-                host,
-                self.gun_item_key.get().copied(),
-                &mut input,
-                self.payloads.get().map(|p| p.as_ref()),
-            )
-        } else {
-            false
-        };
-
-        // TaCZ `AutoReload`: one request per empty magazine (`P1-L2`).
-        let mag_empty = held
-            .as_ref()
-            .is_some_and(|item| item.ammo_count == 0 && !item.has_bullet_in_barrel);
-        if !config::AUTO_RELOAD.get() || !mag_empty {
-            if let Ok(mut input) = self.client_input.lock() {
-                input.auto_reload_sent = false;
-            }
-        } else if self.runtime.client_render.lock().is_ok_and(|cr| !cr.anim_fsm.is_reloading()) {
-            if let Ok(mut input) = self.client_input.lock()
-                && !std::mem::replace(&mut input.auto_reload_sent, true)
-            {
-                input.reload_wish.make(now_millis());
-            }
-        }
-
-        // A gun is reloaded once it is done with its last shot: cooled down, and pumped if it has to
-        // be. Asked for sooner, the wish waits.
-        if let Some(item) = held.as_ref() {
-            let manual = self.runtime.store.load_full().get_gun_data(&item.gun_id).is_some_and(|g| {
-                g.bolt == crate::gunpack::gun_data::BoltType::ManualAction
-            });
-            let unpumped = manual && !item.has_bullet_in_barrel && item.ammo_count > 0;
-            let bolting = self.runtime.remote_entity_data.lock().is_ok_and(|all| {
-                all.get(&(player.entity().id() as i32)).is_some_and(|d| d.bolting)
-            });
-            let (reloads, cooling) = self.runtime.client_render.lock().map_or((false, false), |cr| {
-                let env = &cr.anim_fsm.env;
-                let cool_ms = env.last_shoot_ms + env.shoot_interval_ms;
-                (cr.anim_fsm.is_reloading(), cool_ms > now_millis() as f64)
-            });
-            let ask = self.client_input.lock().ok().and_then(|mut input| {
-                if reloads {
-                    input.reload_wish.drop();
-                }
-                let ready = !unpumped && !bolting && !cooling;
-                input.reload_wish.due(now_millis(), ready).then_some(input.base_timestamp_ms)
-            });
-            if let (Some(base), Some(net)) = (ask, self.payloads.get()) {
-                let _ = net.c2s_reload.send(
-                    host,
-                    &crate::network::packets::ClientMessageReloadGun {
-                        timestamp: now_millis().saturating_sub(base),
-                    },
-                );
-            }
-        }
-
-        // TaCZ `tickAutoBolt`: pump and bolt guns cycle by themselves, trigger held or not.
-        if let Some(item) = held.as_ref()
-            && !item.has_bullet_in_barrel
-            && item.ammo_count > 0
-            && self.runtime.store.load_full().get_gun_data(&item.gun_id).is_some_and(|g| {
-                g.bolt == crate::gunpack::gun_data::BoltType::ManualAction
-            })
-            && self.runtime.client_render.lock().is_ok_and(|cr| !cr.anim_fsm.is_reloading())
-            && let Some(net) = self.payloads.get()
-        {
-            let _ = net.c2s_bolt.send(host, &crate::network::packets::ClientMessagePlayerBolt);
-        }
-
         let opened_refit = held.is_some()
             && host.consume_click(MOD_ID, crate::gun_fsm::input::KEY_REFIT)
-            && self.screen_keys().is_some();
+            && self.screen_keys().is_some()
+            && self.runtime.local.lock().is_ok_and(|l| !l.charging);
         if opened_refit {
-            if let Ok(mut input) = self.client_input.lock() {
-                input.is_aiming = false;
-            }
             if let Some(keys) = self.screen_keys()
                 && let Ok(mut cr) = self.runtime.client_render.lock()
             {
                 cr.anim_fsm.cancel_inspect();
                 cr.sound.stop_interruptible(Some(host));
-                cr.is_aiming = false;
                 gui::open(host, gui::Screen::Refit, &store, keys, &mut cr);
             }
         }
 
-        // Delayed-trigger / hammer-charge firing (e.g. `taurus500`, `rhino357`, `taurus943`).
-        let mut pulled = false;
-        let wants_aim = self.client_input.lock().is_ok_and(|i| i.is_aiming);
-        let (is_crawling_client, charging_active) = if let Ok(mut input) = self.client_input.lock() {
-            if let Some(item) = held.as_ref()
-                && let Some(gd) = store.get_gun_data(&item.gun_id)
-            {
-                if input.is_crawling && (!config::ENABLE_CRAWL.get() || !gd.can_crawl) {
-                    input.is_crawling = false;
-                    if let Some(net) = self.payloads.get() {
-                        let _ = net.c2s_crawl.send(
-                            host,
-                            &crate::network::packets::ClientMessagePlayerCrawl { is_crawl: false },
-                        );
-                    }
-                }
-                if input.last_charge_gun.as_ref() != Some(&item.gun_id) {
-                    input.last_charge_gun = Some(item.gun_id.clone());
-                    input.charge_state.charge_progress = 0.0;
-                    input.charge_trigger_edge = false;
-                }
-                pulled = std::mem::take(&mut input.trigger_pulled) || input.charge_trigger_edge;
-                let has_charging = gd.charging_for(item.fire_mode).is_some();
-                if has_charging {
-                    let now = now_millis();
-                    let interval_ms = (60_000.0 / gd.rpm.max(1) as f64).round() as i64;
-                    let on_cooldown = now.saturating_sub(input.last_charge_fire_ms) < interval_ms
-                        || self
-                            .runtime
-                            .client_render
-                            .lock()
-                            .is_ok_and(|cr| cr.anim_fsm.is_reloading());
-                    let (button_held, trigger_held) = input.take_charge_trigger(item.fire_mode);
-                    if crate::gun_fsm::shoot::tick_charging(
-                        trigger_held,
-                        on_cooldown,
-                        gd,
-                        item.fire_mode,
-                        &mut input.charge_state,
-                    ) && let Some(net) = self.payloads.get()
-                    {
-                        input.last_charge_fire_ms = now;
-                        input.charge_spent = true;
-                        let client_ts = now.saturating_sub(input.base_timestamp_ms);
-                        let [yaw, pitch] = crate::gun_fsm::input::look_now(host, input.recoil_due);
-                        let _ = net.c2s_shoot.send(
-                            host,
-                            &crate::network::packets::ClientMessagePlayerShoot {
-                                timestamp: client_ts,
-                                charge_progress: 1.0,
-                                yaw,
-                                pitch,
-                            },
-                        );
-                    }
-                    (
-                        input.is_crawling,
-                        button_held || input.charge_state.charge_progress > 0.0,
-                    )
-                } else {
-                    input.charge_state.charge_progress = 0.0;
-                    input.charge_trigger_edge = false;
-                    input.attack_down = false;
-                    (input.is_crawling, false)
-                }
-            } else {
-                input.last_charge_gun = None;
-                input.charge_state.charge_progress = 0.0;
-                input.charge_trigger_edge = false;
-                (input.is_crawling, false)
-            }
-        } else {
-            (false, false)
-        };
+        if let Ok(mut cr) = self.runtime.client_render.lock() {
+            cr.ensure_assets_loaded(&tacz_dir);
+            self.change_gun(host, &store, &mut cr, held.as_ref());
+        }
+        self.local_tick(host);
+        let is_crawling_client = self.runtime.local.lock().is_ok_and(|l| l.crawling);
 
         // Lying down there is only so far to look up and down.
         if is_crawling_client
@@ -347,95 +179,14 @@ impl TaczMod {
             }
         }
 
-        // The trigger, or a sprint, ends a reload that goes round by round after the one in hand.
-        let sprints = player.entity().is_sprinting(host).unwrap_or(false);
-        if let Ok(mut cr) = self.runtime.client_render.lock() {
-            let started = cr.sprint_start.begins(sprints);
-            if !cr.anim_fsm.is_reloading() {
-                cr.reload_cancelled = false;
-            } else if (pulled || started) && !cr.reload_cancelled {
-                cr.reload_cancelled = true;
-                cr.anim_fsm.trigger_cancel_reload();
-                if let Some(net) = self.payloads.get() {
-                    let _ = net
-                        .c2s_cancel_reload
-                        .send(host, &crate::network::packets::ClientMessageCancelReload);
-                }
-            }
-        }
-
         if let Ok(mut cr) = self.runtime.client_render.lock() {
             let cr = &mut *cr;
             cr.ensure_assets_loaded(&tacz_dir);
 
-            if cr.putting_away.is_some() {
-                cr.pending_draw_gun = held.as_ref().map(|h| h.gun_id.clone());
-                let put_away_done = now_millis() >= cr.put_away_until_ms
-                    || cr.anim_fsm.state != crate::client_render::anim_fsm::GunAnimState::PutAway
-                    || cr.anim_fsm.runner.finished;
-                if put_away_done {
-                    cr.putting_away = None;
-                    cr.putting_away_mounted.clear();
-                    cr.put_away_until_ms = 0;
-                    if let Some(next_gun) = cr.pending_draw_gun.take() {
-                        cr.switch_held_gun(Some(host), &store, &next_gun);
-                        cr.ensure_gun_uv_texture_uploaded(host, &store, &next_gun);
-                        if let Some(net) = self.payloads.get() {
-                            let _ = net.c2s_draw.send(host, &ClientMessagePlayerDraw { slot: 0 });
-                        }
-                    } else {
-                        cr.last_held_gun = None;
-                        cr.is_aiming = false;
-                        cr.anim_fsm.reset();
-                    }
-                }
-            } else if let Some(ref item) = held {
-                if cr.pending_draw_packet {
-                    cr.pending_draw_packet = false;
-                    cr.ensure_gun_uv_texture_uploaded(host, &store, &item.gun_id);
-                    if let Some(net) = self.payloads.get() {
-                        let _ = net.c2s_draw.send(host, &ClientMessagePlayerDraw { slot: 0 });
-                    }
-                } else if cr.last_held_gun.as_ref() != Some(&item.gun_id) {
-                    cr.anim_fsm.put_away_limit_s = cr
-                        .last_held_gun
-                        .as_ref()
-                        .and_then(|g| store.get_gun_data(g))
-                        .map(|g| g.put_away_time);
-                    cr.sound.stop_interruptible(Some(host));
-                    if let Some(old_gun) = cr.last_held_gun.clone()
-                        && cr.anim_fsm.trigger_put_away()
-                    {
-                        let disp = cr.assets.resolve_gun_display(&store, &old_gun).cloned();
-                        cr.sound.play_gun_sound(
-                            Some(host),
-                            &mut cr.assets,
-                            disp.as_deref(),
-                            "put_away",
-                            1.0,
-                            1.0,
-                            true,
-                        );
-                        let pa_s = cr.anim_fsm.put_away_limit_s.unwrap_or(0.4).max(0.05);
-                        cr.put_away_until_ms = now_millis() + (pa_s * 1000.0).round() as i64;
-                        cr.putting_away = Some((
-                            old_gun,
-                            cr.active_gun_uv_sprite.clone(),
-                            cr.last_held_ammo,
-                        ));
-                        cr.putting_away_mounted = cr.cached_mounted.clone();
-                        cr.pending_draw_gun = Some(item.gun_id.clone());
-                        cr.is_aiming = false;
-                    } else {
-                        cr.switch_held_gun(Some(host), &store, &item.gun_id);
-                        cr.ensure_gun_uv_texture_uploaded(host, &store, &item.gun_id);
-                        if let Some(net) = self.payloads.get() {
-                            let _ = net.c2s_draw.send(host, &ClientMessagePlayerDraw { slot: 0 });
-                        }
-                    }
-                } else {
-                    cr.ensure_gun_uv_texture_uploaded(host, &store, &item.gun_id);
-                }
+            if cr.putting_away.is_none()
+                && let Some(ref item) = held
+            {
+                cr.ensure_gun_uv_texture_uploaded(host, &store, &item.gun_id);
                 cr.last_held_ammo = item.ammo_count;
                 if cr.ui_atlas_sprite("crosshair/hit/hit_marker").is_none()
                     && !cr.uploaded_hud_textures.contains(HIT_MARKER_SPRITE_ID)
@@ -604,85 +355,6 @@ impl TaczMod {
                         }
                     }
                 }
-                if inspect_pressed
-                    && host.mod_screen().is_none()
-                    && !cr.is_aiming
-                    && cr.aim_progress < 0.99
-                    && cr.anim_fsm.can_start_inspect()
-                {
-                    if cr.aim_progress <= 0.005 {
-                        cr.aim_progress = 0.0;
-                        cr.ads_dynamics.snap_to(0.0);
-                        cr.anim_fsm.env.aim_progress = 0.0;
-                    }
-                    let is_empty = match store.get_gun_data(&item.gun_id).map(|g| g.bolt) {
-                        Some(crate::gunpack::gun_data::BoltType::OpenBolt) => item.ammo_count == 0,
-                        _ => !item.has_bullet_in_barrel && item.ammo_count == 0,
-                    };
-                    cr.anim_fsm.trigger_inspect(is_empty);
-                    let disp = cr.assets.resolve_gun_display(&store, &item.gun_id).cloned();
-                    let key = if is_empty { "inspect_empty" } else { "inspect" };
-                    cr.sound.play_gun_sound(
-                        Some(host),
-                        &mut cr.assets,
-                        disp.as_deref(),
-                        key,
-                        0.8,
-                        1.0,
-                        true,
-                    );
-                }
-            } else {
-                if cr.last_held_gun.is_some()
-                    && let Some(net) = self.payloads.get()
-                {
-                    if cr.anim_fsm.is_reloading() {
-                        let _ = net.c2s_cancel_reload.send(
-                            host,
-                            &crate::network::packets::ClientMessageCancelReload,
-                        );
-                    }
-                    if cr.is_aiming {
-                        let _ = net.c2s_aim.send(
-                            host,
-                            &crate::network::packets::ClientMessagePlayerAim { is_aim: false },
-                        );
-                    }
-                }
-                cr.anim_fsm.put_away_limit_s = cr
-                    .last_held_gun
-                    .as_ref()
-                    .and_then(|g| store.get_gun_data(g))
-                    .map(|g| g.put_away_time);
-                cr.sound.stop_interruptible(Some(host));
-                if let Some(old_gun) = cr.last_held_gun.clone()
-                    && cr.anim_fsm.trigger_put_away()
-                {
-                    let disp = cr.assets.resolve_gun_display(&store, &old_gun).cloned();
-                    cr.sound.play_gun_sound(
-                        Some(host),
-                        &mut cr.assets,
-                        disp.as_deref(),
-                        "put_away",
-                        1.0,
-                        1.0,
-                        true,
-                    );
-                    let pa_s = cr.anim_fsm.put_away_limit_s.unwrap_or(0.4).max(0.05);
-                    cr.put_away_until_ms = now_millis() + (pa_s * 1000.0).round() as i64;
-                    cr.putting_away = Some((
-                        old_gun,
-                        cr.active_gun_uv_sprite.clone(),
-                        cr.last_held_ammo,
-                    ));
-                    cr.putting_away_mounted = cr.cached_mounted.clone();
-                    cr.pending_draw_gun = None;
-                    cr.is_aiming = false;
-                } else {
-                    cr.last_held_gun = None;
-                    cr.is_aiming = false;
-                    cr.anim_fsm.reset();
-                }
             }
             if let Some(ref item) = held {
                 if let Some(gd) = store.get_gun_data(&item.gun_id) {
@@ -760,42 +432,18 @@ impl TaczMod {
                         .unwrap_or(false);
                     cr.anim_fsm.env.slide =
                         can_slide && !cr.is_aiming && on_ground && sprint_move && crouch_key;
-                    cr.anim_fsm.env.crawl = is_crawling_client;
-                    cr.anim_fsm.env.charging = charging_active;
                     cr.anim_fsm.env.input_jumping = host.is_key_down("key.keyboard.space");
-                    cr.anim_fsm.env.real_now_ms = now_millis() as f64;
                 }
             }
             cr.tick(Some(host), &store, now_millis());
-            let _shoot_interval_adj = std::mem::take(&mut cr.anim_fsm.shoot_interval_adjust_ms);
-            // The button is still held after a gun was drawn or a reload ended the aim: it comes up again.
-            if config::HOLD_TO_AIM.get()
-                && !cr.is_aiming
-                && held.is_some()
-                && cr.putting_away.is_none()
-                && cr.anim_fsm.state == crate::client_render::anim_fsm::GunAnimState::Idle
-                && wants_aim
-            {
-                cr.is_aiming = true;
-                if let Some(net) = self.payloads.get() {
-                    let _ = net.c2s_aim.send(
-                        host,
-                        &crate::network::packets::ClientMessagePlayerAim { is_aim: true },
-                    );
-                }
-            }
-            // What this player sees and what the server spreads their shots by must not drift apart:
-            // a gun drawn late, or a bolt, can end the server's aim alone.
-            let told = self.runtime.remote_entity_data.lock().is_ok_and(|all| {
-                all.get(&(player.entity().id() as i32)).is_some_and(|d| d.aiming)
-            });
-            if cr.aim_sync.differs(cr.is_aiming, told)
+            // What this player sees and what the server spreads their shots by must not drift apart.
+            let told = self.runtime.local.lock().is_ok_and(|l| l.told.aiming);
+            if held.is_some()
+                && cr.aim_sync.differs(cr.is_aiming, told)
                 && let Some(net) = self.payloads.get()
             {
-                let _ = net.c2s_aim.send(
-                    host,
-                    &crate::network::packets::ClientMessagePlayerAim { is_aim: cr.is_aiming },
-                );
+                let word = crate::network::packets::ClientMessagePlayerAim { is_aim: cr.is_aiming };
+                let _ = net.c2s_aim.send(host, &word);
             }
             // Apply real aim-moving camera recoil (1:1 with TaCZ `CameraSetupEvent.applyCameraRecoil`)
             // via `set_local_rotation` so both single-shot kick/recovery and sustained full-auto
@@ -834,6 +482,8 @@ impl TaczMod {
             cr.cached_arm_skin = None;
         }
 
+        let in_hand = self.held_gun_item_state(host);
+        self.change_gun(host, &store, &mut cr, in_hand.as_ref());
         // If a weapon is currently playing its `put_away` animation, keep rendering it until finished.
         if let Some((put_gun_id, put_sprite, put_ammo)) = cr.putting_away.clone() {
             if event.render.hand == Hand::Off {
@@ -968,35 +618,7 @@ impl TaczMod {
         if event.render.hand == Hand::Off {
             return Flow::Cancel;
         }
-        // Trigger `draw` immediately before the very first frame renders when switching onto a gun
-        // slot, avoiding any 1-frame..0.5s static `idle` flash before `client_tick_post` runs.
-        let mut switched_gun = false;
-        if cr.last_held_gun.as_ref() != Some(&item.gun_id) {
-            if let Some(gd) = store.get_gun_data(&item.gun_id) {
-                let max_ammo = effective_max_ammo(gd, &item, Some(&store));
-                cr.set_held_item_env(&item, max_ammo);
-                cr.anim_fsm.env.put_away_time = gd.put_away_time.max(0.0) as f64;
-            }
-            cr.switch_held_gun(Some(host), &store, &item.gun_id);
-            if let Some(gd) = store.get_gun_data(&item.gun_id) {
-                let has_reserve = host
-                    .local_player()
-                    .is_some_and(|p| {
-                        p.has_infinite_materials(host) == Some(true)
-                            || self.ammo_item_key.get().copied().is_some_and(|ammo_key| {
-                                let boxed = self.runtime.ammo_box_key.get().copied();
-                                p.inventory(host)
-                                    .unwrap_or_default()
-                                    .iter()
-                                    .any(|s| crate::ammo_box::rounds_in(s, ammo_key, boxed, &gd.ammo) > 0)
-                            })
-                    });
-                cr.sync_held_gun_env_from_store(&store, &item, has_reserve);
-            }
-            cr.pending_draw_packet = true;
-            cr.is_aiming = false;
-            switched_gun = true;
-        } else if host.playing() {
+        if host.playing() {
             cr.advance_render_frame(Some(host), &store);
         }
         // `f2` (spring) drives first-person gun transform, constraints, and sway;
@@ -1296,19 +918,7 @@ impl TaczMod {
                 let bb = cr.fx.billboards();
                 crate::client_render::first_person::draw_particles(event.draw, &bb, &cr.fx.defs, &cr.fx_sprites);
             }
-            drop(cr);
-            if switched_gun
-                && let Ok(mut input) = self.client_input.lock()
-            {
-                input.is_aiming = false;
-            }
             return Flow::Cancel;
-        }
-        drop(cr);
-        if switched_gun
-            && let Ok(mut input) = self.client_input.lock()
-        {
-            input.is_aiming = false;
         }
         // Model not available (yet): draw nothing rather than the vanilla placeholder icon.
         Flow::Cancel
@@ -1317,7 +927,7 @@ impl TaczMod {
     pub(crate) fn on_player_turn(&self, host: &dyn ClientHost, event: &mut PlayerTurnEvent) -> Flow {
         if let Some(item) = self.held_gun_item_state(host) {
             let store = self.runtime.store.load_full();
-            let crawling = self.client_input.lock().is_ok_and(|i| i.is_crawling);
+            let crawling = self.runtime.local.lock().is_ok_and(|l| l.crawling);
             if let Ok(cr) = self.runtime.client_render.lock() {
                 let ads = cr.aim_progress;
                 let zoom = held_zoom(&cr, &store, &item);
@@ -1445,7 +1055,7 @@ impl TaczMod {
         let now = now_millis();
         let id = event.player.id;
         let entity = event.player_ref.entity();
-        let crawling = self.client_input.lock().is_ok_and(|i| i.is_crawling);
+        let crawling = self.runtime.local.lock().is_ok_and(|l| l.crawling);
         let store = self.runtime.store.load_full();
         let told = self
             .runtime

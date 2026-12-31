@@ -75,3 +75,10 @@ Guns loaded round by round (the M870 and others): a trigger still held from the 
 stops the reload, only a new pull or a new sprint does. A spent pump or bolt gun is worked before it is
 loaded, trigger held or not, and a reload asked for too soon waits for that instead of being lost
 (`src/gun_fsm/input.rs`, `src/client_hooks.rs`). The assets are unchanged.
+
+9. Changes in 0.4.0 (2026-12-31)
+--------------------------------
+The gun handling is ported anew from TaCZ's `client.gameplay`, `client.input` and `entity.shooter`
+(`src/local_player/`, `src/gun_fsm/actions.rs`): the client acts at once, one action at a time behind
+TaCZ's state lock, and shots are timed by when they were fired. Blows with a gun follow
+`ModernKineticGunItem.doMelee`, with bayonets and stocks. The assets are unchanged.

@@ -5,6 +5,8 @@ use crate::gun_fsm::item_state::GunItemState;
 use crate::gun_fsm::shoot::get_draw_cooldown_ms;
 use crate::gun_fsm::shooter_state::ShooterState;
 use crate::gunpack::gun_data::GunData;
+use crate::gunpack::item_data::{AttachmentType, MeleeEffect};
+use crate::gunpack::store::GunPackStore;
 
 /// Base cooling rate in heat units per second (1.0 heat per 50 ms tick at `cooling_multiplier = 1.0`).
 pub const BASE_HEAT_COOLING_PER_SEC: f32 = 20.0;
@@ -18,13 +20,76 @@ pub enum MeleeStartResult {
     Blocked,
 }
 
-/// Parameters emitted when a melee strike's prep window completes and hits targets.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A gun's blow, with what is on its muzzle or else its stock, or else as the gun itself strikes.
+#[derive(Clone, Debug, PartialEq)]
 pub struct MeleeHitSpec {
+    /// The gun's reach and the bayonet's together.
     pub distance: f32,
     pub range_angle: f32,
     pub damage: f32,
     pub knockback: f32,
+    pub effects: Vec<MeleeEffect>,
+    /// Between two blows, in seconds.
+    pub cooldown: f32,
+    pub prep: f32,
+    pub kind: Strike,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strike {
+    Bayonet,
+    Stock,
+    Push,
+}
+impl Strike {
+    pub fn sound(self) -> &'static str {
+        match self {
+            Strike::Bayonet => "melee_bayonet",
+            Strike::Stock => "melee_stock",
+            Strike::Push => "melee_push",
+        }
+    }
+}
+
+/// The blow this gun strikes. None when it strikes none.
+pub fn blow_of(
+    gun: &GunData,
+    item: &GunItemState,
+    store: Option<&GunPackStore>,
+) -> Option<MeleeHitSpec> {
+    let own = gun.melee.clone().unwrap_or_default();
+    for (slot, kind) in [
+        (AttachmentType::Muzzle, Strike::Bayonet),
+        (AttachmentType::Stock, Strike::Stock),
+    ] {
+        let on = item.attachment(slot).and_then(|a| {
+            let store = store?;
+            let id = store.attachments_index.get(&a.attachment_id).map_or(&a.attachment_id, |i| &i.data);
+            store.attachments_data.get(id)?.melee.as_ref()
+        });
+        if let Some(m) = on {
+            return Some(MeleeHitSpec {
+                distance: own.distance + m.distance,
+                range_angle: m.range_angle,
+                damage: m.damage,
+                knockback: m.knockback,
+                effects: m.effects.clone(),
+                cooldown: own.cooldown + m.cooldown,
+                prep: m.prep,
+                kind,
+            });
+        }
+    }
+    let m = own.default.as_ref()?;
+    Some(MeleeHitSpec {
+        distance: own.distance + m.distance,
+        range_angle: m.range_angle,
+        damage: m.damage,
+        knockback: m.knockback,
+        effects: Vec::new(),
+        cooldown: own.cooldown + m.cooldown,
+        prep: m.prep,
+        kind: if m.animation_type == "melee_stock" { Strike::Stock } else { Strike::Push },
+    })
 }
 
 /// Returns the interpolated heat RPM multiplier (`GunItemDataAccessor.java:423-430`).
@@ -88,7 +153,6 @@ pub fn tick_aim(dt_s: f32, ads_time_s: f32, gun_data: &GunData, state: &mut Shoo
     };
     if state.is_aiming {
         state.aiming_progress = (state.aiming_progress + step).min(1.0);
-        state.sprint_time_s = 0.0;
     } else {
         state.aiming_progress = (state.aiming_progress - step).max(0.0);
     }
@@ -213,76 +277,56 @@ pub fn cool_in_inventory(dt_s: f32, gun_data: &GunData, item: &mut GunItemState)
     }
 }
 
-/// Remaining melee cooldown in ms matching `LivingEntityMelee.java:130-133` (-5 ms grace).
-#[inline]
-pub fn get_melee_cooldown_ms(now_ms: i64, gun_data: &GunData, state: &ShooterState) -> i64 {
-    let Some(melee) = gun_data.melee.as_ref() else {
-        return 0;
-    };
+/// What is left of the wait after a blow (`LivingEntityMelee.getMeleeCoolDown`).
+pub fn get_melee_cooldown_ms(
+    now_ms: i64,
+    gun_data: &GunData,
+    item: &GunItemState,
+    store: Option<&GunPackStore>,
+    state: &ShooterState,
+) -> i64 {
     if state.melee_timestamp < 0 {
         return 0;
     }
-    let extra_cooldown_s = melee.default.as_ref().map_or(0.0, |d| d.cooldown.max(0.0));
-    let total_ms = ((melee.cooldown.max(0.0) + extra_cooldown_s) * 1000.0).round() as i64 - 5;
-    (total_ms.max(0) - (now_ms - state.melee_timestamp).max(0)).max(0)
+    let total = blow_of(gun_data, item, store).map_or(0.0, |b| b.cooldown.max(0.0));
+    ((total * 1000.0) as i64 - (now_ms - state.melee_timestamp) - 5).max(0)
 }
 
-/// Attempts to start a firearm melee strike (stock bash / bayonet).
+/// Starts a blow. A reload doesn't stop one, and it doesn't lower the sights.
 pub fn try_melee(
     now_ms: i64,
     gun_data: &GunData,
+    item: &GunItemState,
+    store: Option<&GunPackStore>,
     state: &mut ShooterState,
 ) -> MeleeStartResult {
-    let Some(melee) = &gun_data.melee else {
+    let Some(blow) = blow_of(gun_data, item, store) else {
         return MeleeStartResult::NoMeleeConfig;
     };
-    // Match `LivingEntityMelee.java:37-41`: melee is allowed during reload (only blocked by draw/bolt/cooldown).
-    if state.is_bolting
-        || get_draw_cooldown_ms(now_ms, gun_data, state) > 0
-        || state.melee_prep_ticks > 0
-    {
+    if state.is_bolting || get_draw_cooldown_ms(now_ms, gun_data, state) > 0 {
         return MeleeStartResult::Blocked;
     }
-
-    if get_melee_cooldown_ms(now_ms, gun_data, state) > 0 {
+    if get_melee_cooldown_ms(now_ms, gun_data, item, store, state) > 0 {
         return MeleeStartResult::Cooldown;
     }
-
-    let prep_s = melee.default.as_ref().map_or(0.0, |d| d.prep.max(0.0));
     state.melee_timestamp = now_ms;
-    // Match `LivingEntityMelee.java:51, 59, 68`: `(int)Math.max(0, prep * 20)`.
-    // Melee does NOT cancel ADS (`LivingEntityMelee.java:36-77`).
-    state.melee_prep_ticks = (prep_s * 20.0).max(0.0) as i32;
+    state.melee_prep_ticks = (blow.prep * 20.0).max(0.0) as i32;
     MeleeStartResult::Started
 }
 
-/// Ticks pending melee prep countdown; returns `Some(MeleeHitSpec)` on the tick the strike lands.
-/// Matches `LivingEntityMelee.java:79-95`: decrements `> 0` and fires on the tick it is `0`.
-pub fn tick_melee(gun_data: &GunData, state: &mut ShooterState) -> Option<MeleeHitSpec> {
-    if state.melee_prep_ticks < 0 {
-        return None;
-    }
-    if state.melee_prep_ticks > 0 {
-        state.melee_prep_ticks -= 1;
+/// Counts down to the blow, and gives it in the tick it lands.
+pub fn tick_melee(
+    gun_data: &GunData,
+    item: &GunItemState,
+    store: Option<&GunPackStore>,
+    state: &mut ShooterState,
+) -> Option<MeleeHitSpec> {
+    if state.melee_prep_ticks != 0 {
+        state.melee_prep_ticks = (state.melee_prep_ticks - 1).max(-1);
         return None;
     }
     state.melee_prep_ticks = -1;
-    let melee = gun_data.melee.as_ref()?;
-    let (distance, range_angle, damage, knockback) = match &melee.default {
-        Some(d) => (
-            if d.distance > 0.0 { d.distance } else { melee.distance },
-            d.range_angle,
-            d.damage,
-            d.knockback,
-        ),
-        None => (melee.distance, 30.0, 2.0, 0.2),
-    };
-    Some(MeleeHitSpec {
-        distance,
-        range_angle,
-        damage,
-        knockback,
-    })
+    blow_of(gun_data, item, store)
 }
 
 #[cfg(test)]
@@ -292,7 +336,6 @@ mod tests {
     use crate::gun_fsm::shoot::{ShootResult, try_shoot};
     use crate::gunpack::ResourceId;
     use crate::gunpack::jsonc::from_jsonc_str;
-    use crate::gunpack::store::GunPackStore;
 
     #[test]
     fn heat_overheat_locks_shooting_and_cools_down() {
@@ -435,6 +478,7 @@ mod tests {
             }"#,
         )
         .unwrap();
+        let item = GunItemState::new_for_gun(ResourceId::parse("tacz:any").unwrap(), &gun);
         let mut state = ShooterState::default();
 
         tick_sprint(100, 0.15, true, &gun, &mut state);
@@ -450,16 +494,16 @@ mod tests {
 
         // Melee prep = 0.1s = 2 ticks (2->1->0->fire on tick 3 per `LivingEntityMelee.java:79-95`);
         // melee does NOT cancel ADS; additive cooldown = 0.6 + 0.6 = 1.2s (-5ms grace = 1195ms).
-        assert_eq!(try_melee(300, &gun, &mut state), MeleeStartResult::Started);
+        assert_eq!(try_melee(300, &gun, &item, None, &mut state), MeleeStartResult::Started);
         assert!(state.is_aiming);
-        assert_eq!(try_melee(400, &gun, &mut state), MeleeStartResult::Blocked);
-        assert_eq!(tick_melee(&gun, &mut state), None);
-        assert_eq!(tick_melee(&gun, &mut state), None);
-        let hit = tick_melee(&gun, &mut state).expect("melee hit expected on 2nd tick");
+        assert_eq!(try_melee(400, &gun, &item, None, &mut state), MeleeStartResult::Cooldown);
+        assert_eq!(tick_melee(&gun, &item, None, &mut state), None);
+        assert_eq!(tick_melee(&gun, &item, None, &mut state), None);
+        let hit = tick_melee(&gun, &item, None, &mut state).expect("melee hit expected on 2nd tick");
         assert!((hit.damage - 5.0).abs() < 1e-5);
-        assert!((hit.distance - 1.8).abs() < 1e-5);
-        assert_eq!(try_melee(1_490, &gun, &mut state), MeleeStartResult::Cooldown);
-        assert_eq!(try_melee(1_500, &gun, &mut state), MeleeStartResult::Started);
+        assert!((hit.distance - 3.3).abs() < 1e-5);
+        assert_eq!(try_melee(1_490, &gun, &item, None, &mut state), MeleeStartResult::Cooldown);
+        assert_eq!(try_melee(1_500, &gun, &item, None, &mut state), MeleeStartResult::Started);
     }
 
     #[test]

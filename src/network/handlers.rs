@@ -11,7 +11,7 @@ use super::packets::*;
 use super::sync_packets::*;
 
 /// Protocol version namespace passed to `r.payload_handlers().registrar(...)`.
-pub const NETWORK_PROTOCOL_VERSION: &str = "4";
+pub const NETWORK_PROTOCOL_VERSION: &str = "5";
 
 /// Typed send handles returned when TaCZ registers its network protocol in `Hooks::register`.
 pub struct RegisteredPayloads {
@@ -37,15 +37,6 @@ pub struct RegisteredPayloads {
     pub c2s_storage: ToServer<ClientMessageStorage>,
 
     // S2C handles
-    pub s2c_gun_fire: ToClient<ServerMessageGunFire>,
-    pub s2c_gun_shoot: ToClient<ServerMessageGunShoot>,
-    pub s2c_gun_fire_post: ToClient<ServerMessageGunFirePost>,
-    pub s2c_gun_reload: ToClient<ServerMessageGunReload>,
-    pub s2c_gun_finish_reload: ToClient<ServerMessageGunFinishReload>,
-    pub s2c_gun_draw: ToClient<ServerMessageGunDraw>,
-    pub s2c_gun_bolt: ToClient<ServerMessageGunBolt>,
-    pub s2c_gun_fire_select: ToClient<ServerMessageGunFireSelect>,
-    pub s2c_gun_melee: ToClient<ServerMessageGunMelee>,
     pub s2c_gun_hurt: ToClient<ServerMessageGunHurt>,
     pub s2c_gun_kill: ToClient<ServerMessageGunKill>,
     pub s2c_bullet_hit_block: ToClient<ServerMessageBulletHitBlock>,
@@ -57,6 +48,7 @@ pub struct RegisteredPayloads {
     pub s2c_gun_unload: ToClient<ServerMessageGunUnload>,
     pub s2c_level_up: ToClient<ServerMessageLevelUp>,
     pub s2c_swap_item: ToClient<ServerMessageSwapItem>,
+    pub s2c_gun_state: ToClient<ServerMessageGunState>,
     pub s2c_update_entity_data: ToClient<ServerMessageUpdateEntityData>,
     pub s2c_player_action: ToClient<ServerMessagePlayerAction>,
 
@@ -119,15 +111,6 @@ pub trait NetworkPacketDispatcher: Send + Sync + 'static {
     fn on_client_sync_base_timestamp(&self, host: &mut dyn ClientHost);
 
     // S2C client callbacks (default no-op for headless/server-only dispatchers)
-    fn on_s2c_gun_fire(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunFire) {}
-    fn on_s2c_gun_shoot(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunShoot) {}
-    fn on_s2c_gun_fire_post(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunFirePost) {}
-    fn on_s2c_gun_reload(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunReload) {}
-    fn on_s2c_gun_finish_reload(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunFinishReload) {}
-    fn on_s2c_gun_draw(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunDraw) {}
-    fn on_s2c_gun_bolt(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunBolt) {}
-    fn on_s2c_gun_fire_select(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunFireSelect) {}
-    fn on_s2c_gun_melee(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunMelee) {}
     fn on_s2c_gun_hurt(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunHurt) {}
     fn on_s2c_gun_kill(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunKill) {}
     fn on_s2c_bullet_hit_block(&self, _host: &mut dyn ClientHost, _msg: ServerMessageBulletHitBlock) {}
@@ -136,6 +119,7 @@ pub trait NetworkPacketDispatcher: Send + Sync + 'static {
     fn on_s2c_gun_unload(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunUnload) {}
     fn on_s2c_level_up(&self, _host: &mut dyn ClientHost, _msg: ServerMessageLevelUp) {}
     fn on_s2c_swap_item(&self, _host: &mut dyn ClientHost, _msg: ServerMessageSwapItem) {}
+    fn on_s2c_gun_state(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunState) {}
     fn on_s2c_update_entity_data(&self, _host: &mut dyn ClientHost, _msg: ServerMessageUpdateEntityData) {}
     fn on_s2c_player_action(&self, _host: &mut dyn ClientHost, _msg: ServerMessagePlayerAction) {}
 }
@@ -416,78 +400,6 @@ pub fn register_payloads_with_dispatcher(
         },
     );
 
-    let d_s2c_fire = dispatcher.clone();
-    let s2c_gun_fire = reg.play_to_client_typed(
-        PayloadId(ID_S2C_GUN_FIRE.into()),
-        move |pkt: ServerMessageGunFire, ctx: &mut dyn IPayloadContext| {
-            if let Some(d) = &d_s2c_fire
-                && let Ok(host) = ctx.client_host()
-            {
-                d.on_s2c_gun_fire(host, pkt);
-            }
-            Ok(())
-        },
-    );
-    let d_s2c_reload = dispatcher.clone();
-    let s2c_gun_reload = reg.play_to_client_typed(
-        PayloadId(ID_S2C_GUN_RELOAD.into()),
-        move |pkt: ServerMessageGunReload, ctx: &mut dyn IPayloadContext| {
-            if let Some(d) = &d_s2c_reload
-                && let Ok(host) = ctx.client_host()
-            {
-                d.on_s2c_gun_reload(host, pkt);
-            }
-            Ok(())
-        },
-    );
-    let d_s2c_draw = dispatcher.clone();
-    let s2c_gun_draw = reg.play_to_client_typed(
-        PayloadId(ID_S2C_GUN_DRAW.into()),
-        move |pkt: ServerMessageGunDraw, ctx: &mut dyn IPayloadContext| {
-            if let Some(d) = &d_s2c_draw
-                && let Ok(host) = ctx.client_host()
-            {
-                d.on_s2c_gun_draw(host, pkt);
-            }
-            Ok(())
-        },
-    );
-    let d_s2c_bolt = dispatcher.clone();
-    let s2c_gun_bolt = reg.play_to_client_typed(
-        PayloadId(ID_S2C_GUN_BOLT.into()),
-        move |pkt: ServerMessageGunBolt, ctx: &mut dyn IPayloadContext| {
-            if let Some(d) = &d_s2c_bolt
-                && let Ok(host) = ctx.client_host()
-            {
-                d.on_s2c_gun_bolt(host, pkt);
-            }
-            Ok(())
-        },
-    );
-    let d_s2c_fire_select = dispatcher.clone();
-    let s2c_gun_fire_select = reg.play_to_client_typed(
-        PayloadId(ID_S2C_GUN_FIRE_SELECT.into()),
-        move |pkt: ServerMessageGunFireSelect, ctx: &mut dyn IPayloadContext| {
-            if let Some(d) = &d_s2c_fire_select
-                && let Ok(host) = ctx.client_host()
-            {
-                d.on_s2c_gun_fire_select(host, pkt);
-            }
-            Ok(())
-        },
-    );
-    let d_s2c_melee = dispatcher.clone();
-    let s2c_gun_melee = reg.play_to_client_typed(
-        PayloadId(ID_S2C_GUN_MELEE.into()),
-        move |pkt: ServerMessageGunMelee, ctx: &mut dyn IPayloadContext| {
-            if let Some(d) = &d_s2c_melee
-                && let Ok(host) = ctx.client_host()
-            {
-                d.on_s2c_gun_melee(host, pkt);
-            }
-            Ok(())
-        },
-    );
     let d_s2c_hurt = dispatcher.clone();
     let s2c_gun_hurt = reg.play_to_client_typed(
         PayloadId(ID_S2C_GUN_HURT.into()),
@@ -596,6 +508,18 @@ pub fn register_payloads_with_dispatcher(
             Ok(())
         },
     );
+    let d_gun_state = dispatcher.clone();
+    let s2c_gun_state = reg.play_to_client_typed(
+        PayloadId(ID_S2C_GUN_STATE.into()),
+        move |pkt: ServerMessageGunState, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d_gun_state
+                && let Ok(host) = ctx.client_host()
+            {
+                d.on_s2c_gun_state(host, pkt);
+            }
+            Ok(())
+        },
+    );
     let d_s2c_entity_data = dispatcher.clone();
     let s2c_update_entity_data = reg.play_to_client_typed(
         PayloadId(ID_S2C_UPDATE_ENTITY_DATA.into()),
@@ -616,42 +540,6 @@ pub fn register_payloads_with_dispatcher(
                 && let Ok(host) = ctx.client_host()
             {
                 d.on_s2c_player_action(host, pkt);
-            }
-            Ok(())
-        },
-    );
-    let d_s2c_gun_shoot = dispatcher.clone();
-    let s2c_gun_shoot = reg.play_to_client_typed(
-        PayloadId(ID_S2C_GUN_SHOOT.into()),
-        move |pkt: ServerMessageGunShoot, ctx: &mut dyn IPayloadContext| {
-            if let Some(d) = &d_s2c_gun_shoot
-                && let Ok(host) = ctx.client_host()
-            {
-                d.on_s2c_gun_shoot(host, pkt);
-            }
-            Ok(())
-        },
-    );
-    let d_s2c_fire_post = dispatcher.clone();
-    let s2c_gun_fire_post = reg.play_to_client_typed(
-        PayloadId(ID_S2C_GUN_FIRE_POST.into()),
-        move |pkt: ServerMessageGunFirePost, ctx: &mut dyn IPayloadContext| {
-            if let Some(d) = &d_s2c_fire_post
-                && let Ok(host) = ctx.client_host()
-            {
-                d.on_s2c_gun_fire_post(host, pkt);
-            }
-            Ok(())
-        },
-    );
-    let d_s2c_finish_reload = dispatcher.clone();
-    let s2c_gun_finish_reload = reg.play_to_client_typed(
-        PayloadId(ID_S2C_GUN_FINISH_RELOAD.into()),
-        move |pkt: ServerMessageGunFinishReload, ctx: &mut dyn IPayloadContext| {
-            if let Some(d) = &d_s2c_finish_reload
-                && let Ok(host) = ctx.client_host()
-            {
-                d.on_s2c_gun_finish_reload(host, pkt);
             }
             Ok(())
         },
@@ -702,15 +590,6 @@ pub fn register_payloads_with_dispatcher(
         c2s_laser_color,
         c2s_craft,
         c2s_storage,
-        s2c_gun_fire,
-        s2c_gun_shoot,
-        s2c_gun_fire_post,
-        s2c_gun_reload,
-        s2c_gun_finish_reload,
-        s2c_gun_draw,
-        s2c_gun_bolt,
-        s2c_gun_fire_select,
-        s2c_gun_melee,
         s2c_gun_hurt,
         s2c_gun_kill,
         s2c_bullet_hit_block,
@@ -722,6 +601,7 @@ pub fn register_payloads_with_dispatcher(
         s2c_gun_unload,
         s2c_level_up,
         s2c_swap_item,
+        s2c_gun_state,
         s2c_update_entity_data,
         s2c_player_action,
         bidi_sync_base_timestamp,

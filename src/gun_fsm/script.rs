@@ -817,8 +817,9 @@ impl GunScripts {
         if may != ShootResult::Success {
             return Some((may, Vec::new()));
         }
+        let shot_ms = state.base_timestamp + client_ts;
         let before = (state.last_shoot_timestamp, state.shoot_timestamp);
-        (state.last_shoot_timestamp, state.shoot_timestamp) = (state.shoot_timestamp, now);
+        (state.last_shoot_timestamp, state.shoot_timestamp) = (state.shoot_timestamp, shot_ms);
         let mut out = Vec::new();
         let told = self.shoot(input, item, state, &mut out)?;
         (state.last_shoot_timestamp, state.shoot_timestamp) = before;
@@ -851,7 +852,7 @@ impl GunScripts {
             out.extend(fired);
         }
         if told.shots.is_empty() {
-            (state.last_shoot_timestamp, state.shoot_timestamp) = (before.1, now);
+            (state.last_shoot_timestamp, state.shoot_timestamp) = (before.1, shot_ms);
         }
         state.shoot_timestamp += told.shoot_adjust_ms;
         Some((ShootResult::Success, out))
@@ -1081,7 +1082,7 @@ mod tests {
                 let mut item = item.clone();
                 let mut now = 20_000;
                 let (r, _) =
-                    fsm.try_reload(now, reserve, cache.rpm, g, Some(&store), &item, &mut state);
+                    fsm.try_reload(now, reserve, cache.rpm, g, Some(&store), &item, false, &mut state);
                 assert!(
                     matches!(
                         r,
@@ -1224,7 +1225,7 @@ mod tests {
                 cr.anim_fsm.tick(0.016);
             });
             let at = |now, reserve| ScriptInput { max_ammo: max, ..input(now, reserve, g, &cache) };
-            let (_, out) = fsm.try_reload(now, reserve, cache.rpm, g, Some(&store), &item, &mut state);
+            let (_, out) = fsm.try_reload(now, reserve, cache.rpm, g, Some(&store), &item, false, &mut state);
             let empty = out.contains(&FsmOutput::ReloadStarted { is_empty: true });
             assert_eq!(empty, !chambered);
             let mut more = Vec::new();
@@ -1258,7 +1259,7 @@ mod tests {
         let cache = AttachmentCacheProperty::recompute(g, &item, &store, None).unwrap();
         let mut state = ShooterState::default();
         state.reset_for_draw(0, 0.0);
-        let (r, _) = fsm.try_reload(20_000, 50, cache.rpm, g, Some(&store), &item, &mut state);
+        let (r, _) = fsm.try_reload(20_000, 50, cache.rpm, g, Some(&store), &item, false, &mut state);
         assert_eq!(r, ReloadStartResult::Blocked);
         fsm.try_bolt(20_000, cache.rpm, 50, g, &item, &mut state);
         assert!(state.is_bolting);

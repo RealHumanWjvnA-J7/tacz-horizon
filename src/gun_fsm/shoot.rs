@@ -270,12 +270,14 @@ pub fn try_shoot(
         return ShootResult::Overheated;
     }
 
+    // A shot is timed by when it left, not by when word of it came: words come a tick at a time.
+    let shot_ms = state.base_timestamp + client_ts;
     let rpm = cache.rpm.max(1);
     if item.fire_mode == FireMode::Unknown {
         return ShootResult::UnknownFireMode;
     }
     if crate::config::SERVER_SHOOT_COOLDOWN_CHECK.get()
-        && get_shoot_cooldown_ms_with_heat(now_ms, gun_data, rpm, item, state) > 0
+        && get_shoot_cooldown_ms_with_heat(shot_ms, gun_data, rpm, item, state) > 0
     {
         return ShootResult::Cooldown;
     }
@@ -286,7 +288,7 @@ pub fn try_shoot(
     }
 
     state.last_shoot_timestamp = state.shoot_timestamp;
-    state.shoot_timestamp = now_ms;
+    state.shoot_timestamp = shot_ms;
     apply_shot_heat(now_ms, gun_data, item, state);
 
     // Queue remaining shots if in Burst mode (`BurstData.java:9` default count = 3).
