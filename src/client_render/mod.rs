@@ -23,6 +23,7 @@ pub mod molang;
 pub mod mounted;
 pub mod particles;
 pub mod pip_scope;
+pub mod player_anim;
 pub mod props;
 pub mod rangefinder;
 pub mod recoil;
@@ -246,11 +247,11 @@ pub struct ClientRenderState {
     /// Set when `render_hand` switches weapons immediately before `client_tick_post` so the next
     /// tick sends `ClientMessagePlayerDraw` and uploads the UV texture without re-triggering draw.
     pub pending_draw_packet: bool,
-    /// Last seen held gun + main-arm-left flag per humanoid entity id (populated by `get_arm_pose`
-    /// so `render_player_post` can render guns for both the local player and remote players).
-    pub third_person_held: HashMap<u32, (crate::gun_fsm::item_state::GunItemState, bool)>,
-    /// Last seen local player third-person head yaw (rad) relative to body, for `arm_pose_transform`.
-    pub last_tp_head_yaw_rad: f32,
+    /// The gun each humanoid holds, whether they are left-handed, and when that was last seen
+    /// (`get_arm_pose` tells, and says nothing of an empty hand).
+    pub third_person_held: HashMap<u32, (crate::gun_fsm::item_state::GunItemState, bool, i64)>,
+    /// How each player in sight moves with their gun.
+    pub player_anims: HashMap<u32, player_anim::PlayerAnimator>,
 }
 
 impl Default for ClientRenderState {
@@ -365,7 +366,7 @@ impl Default for ClientRenderState {
             last_draw_switch_ms: 0,
             pending_draw_packet: false,
             third_person_held: HashMap::new(),
-            last_tp_head_yaw_rad: 0.0,
+            player_anims: HashMap::new(),
         }
     }
 }
@@ -695,7 +696,7 @@ impl ClientRenderState {
         self.pending_draw_packet = false;
         self.third_person_held.clear();
         self.remote_mounted_cache.clear();
-        self.last_tp_head_yaw_rad = 0.0;
+        self.player_anims.clear();
         pip_scope::reset_all();
     }
 

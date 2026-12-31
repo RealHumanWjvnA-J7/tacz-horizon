@@ -21,6 +21,7 @@ pub const ID_S2C_GUN_UNLOAD: &str = "tacz:s2c_gun_unload";
 pub const ID_S2C_LEVEL_UP: &str = "tacz:s2c_level_up";
 pub const ID_S2C_SWAP_ITEM: &str = "tacz:s2c_swap_item";
 pub const ID_S2C_UPDATE_ENTITY_DATA: &str = "tacz:s2c_update_entity_data";
+pub const ID_S2C_PLAYER_ACTION: &str = "tacz:s2c_player_action";
 
 // --- C2S Attachments & Workbench Crafting ---
 
@@ -127,6 +128,16 @@ pub struct ServerMessageUpdateEntityData {
     pub reload_state: i32,
     pub bolting: bool,
     pub crawling: bool,
+    /// How they stand and move (`player_anim::Stance` as bits): a client only knows its own.
+    pub stance: u8,
+}
+
+/// Something a player did once, for everyone who sees them.
+#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
+pub struct ServerMessagePlayerAction {
+    pub entity_id: i32,
+    /// `player_anim::Action` as a number.
+    pub action: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
@@ -245,10 +256,16 @@ mod tests {
             reload_state: 3,
             bolting: false,
             crawling: true,
+            stance: 0b101,
         };
         assert_eq!(
             decode_payload::<ServerMessageUpdateEntityData>(&encode_payload(&ent, 1024).unwrap()).unwrap(),
             ent
+        );
+        let did = ServerMessagePlayerAction { entity_id: 42, action: 4 };
+        assert_eq!(
+            decode_payload::<ServerMessagePlayerAction>(&encode_payload(&did, 1024).unwrap()).unwrap(),
+            did
         );
         let unload = ServerMessageGunUnload { entity_id: 7, gun_id: "tacz:ak47".into() };
         assert_eq!(

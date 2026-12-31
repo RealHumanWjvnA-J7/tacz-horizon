@@ -24,6 +24,7 @@ use crate::ballistics::raycast::{
 };
 use crate::ballistics::{BallisticsService, BulletImpactOutcome, ShooterLaunchContext};
 use crate::client_render::ClientRenderState;
+use crate::client_render::player_anim::{Action, Stance};
 use crate::client_render::sound::{effective_sound_distance, effective_volume};
 use crate::gun_fsm::attachment_cache::AttachmentCacheProperty;
 use crate::gun_fsm::item_state::{GunItemState, read_ammo_id_from_stack, write_ammo_id_to_stack};
@@ -107,10 +108,31 @@ pub struct RemoteEntityData {
     pub reload_state: i32,
     pub bolting: bool,
     pub crawling: bool,
+    pub stance: Stance,
 }
 impl RemoteEntityData {
     pub fn reloading(&self) -> bool {
         self.reload_state != 0
+    }
+}
+
+/// How a player stands and moves, by the server's word.
+fn stance_of(host: &dyn ServerHost, player: PlayerRef, crawling: bool, on_ground: bool) -> Stance {
+    let entity = player.entity();
+    let living = host.living(entity);
+    let flat = crawling || entity.pose(host) == Some("swimming");
+    Stance {
+        sprinting: entity.is_sprinting(host).unwrap_or(false),
+        crouching: entity.is_crouching(host).unwrap_or(false),
+        flat,
+        swimming: flat && !crawling && entity.is_in_water(host).unwrap_or(false),
+        flying: !on_ground && player.abilities(host).is_some_and(|a| a.flying),
+        busy: living.is_some_and(|l| {
+            l.is_climbing(host) == Some(true)
+                || l.is_gliding(host) == Some(true)
+                || l.is_sleeping(host) == Some(true)
+        }),
+        riding: entity.is_passenger(host).unwrap_or(false),
     }
 }
 
@@ -146,6 +168,8 @@ pub struct TaczRuntime {
     player_entity_key: OnceLock<Option<mod_api::EntityTypeKey>>,
     pub target_carts: Mutex<Vec<crate::props::TrackedCart>>,
     pub remote_entity_data: Mutex<HashMap<i32, RemoteEntityData>>,
+    /// What players did that their pose hasn't shown yet: who, what and when.
+    pub player_actions: Mutex<Vec<(i32, Action, i64)>>,
     /// What each player's own state was when it was last told, and at which tick.
     told_entity_data: Mutex<HashMap<PlayerRef, (RemoteEntityData, i64)>>,
     next_cart_id: std::sync::atomic::AtomicI64,
@@ -489,6 +513,7 @@ impl TaczRuntime {
             let _ = l.set_hand_item(host, Hand::Main, Some(stack));
         }
         let shooter_id = player.entity().id() as i32;
+        self.tell_actions(host, player, &remaining);
         for out in remaining {
             match out {
                 FsmOutput::SpawnBullet(spec) => {
@@ -1034,13 +1059,15 @@ impl TaczRuntime {
                     reload_state: state.reload_state as i32,
                     bolting: state.is_bolting,
                     crawling: state.is_crawling,
+                    stance: Stance::default(),
                 };
                 ((plan, was_crawling, shown), out)
             });
             let (speed_plan, was_crawling, shown) = tick_res
                 .unwrap_or_else(|| (SpeedModifierPlan::cleared(), false, RemoteEntityData::default()));
             let is_crawling = shown.crawling;
-            self.tell_entity_data(host, player, shown, now);
+            let stance = stance_of(host, player, is_crawling, on_ground);
+            self.tell_entity_data(host, player, RemoteEntityData { stance, ..shown }, now);
             if is_crawling {
                 let _ = entity.set_swimming(host, true);
             } else if was_crawling && !entity.is_in_water(host).unwrap_or(false) {
@@ -1053,6 +1080,35 @@ impl TaczRuntime {
         self.tick_bullets(host);
     }
 
+    /// Shows a shot, a reload, a blow or a drawn gun to everyone near, the player's own client
+    /// included.
+    fn tell_actions(&self, host: &mut dyn ServerHost, player: PlayerRef, outputs: &[FsmOutput]) {
+        let mut told = None;
+        for out in outputs {
+            let action = match out {
+                FsmOutput::SpawnBullet(_) => Action::Fire,
+                FsmOutput::ReloadStarted { .. } => Action::Reload,
+                FsmOutput::MeleeStarted => Action::Melee((self.next_rand() * 3.0) as u8),
+                FsmOutput::DrawStarted { .. } => Action::Draw,
+                _ => continue,
+            };
+            // A shotgun's pellets are one shot.
+            if told.replace(action) == Some(action) {
+                continue;
+            }
+            let entity = player.entity();
+            if let Some(net) = self.payloads.get()
+                && let (Some(level), Some(at)) = (entity.level(host), entity.position(host))
+            {
+                let msg = crate::network::sync_packets::ServerMessagePlayerAction {
+                    entity_id: entity.id() as i32,
+                    action: action.to_code(),
+                };
+                let _ = net.s2c_player_action.send_near(host, level, at, 96.0, None, &msg);
+            }
+        }
+    }
+
     /// Tells a player's own client, and everyone near, how they hold their gun: when it changes, and
     /// now and then for who came near since.
     fn tell_entity_data(
@@ -1063,8 +1119,8 @@ impl TaczRuntime {
         now: i64,
     ) {
         let same = |a: &RemoteEntityData, b: &RemoteEntityData| {
-            (a.aiming, a.reload_state, a.bolting, a.crawling)
-                == (b.aiming, b.reload_state, b.bolting, b.crawling)
+            (a.aiming, a.reload_state, a.bolting, a.crawling, a.stance)
+                == (b.aiming, b.reload_state, b.bolting, b.crawling, b.stance)
                 && (a.aiming_progress >= 1.0) == (b.aiming_progress >= 1.0)
         };
         {
@@ -1089,6 +1145,7 @@ impl TaczRuntime {
             reload_state: shown.reload_state,
             bolting: shown.bolting,
             crawling: shown.crawling,
+            stance: shown.stance.to_bits(),
         };
         let entity = player.entity();
         if let (Some(level), Some(at)) = (entity.level(host), entity.position(host)) {
@@ -2953,8 +3010,24 @@ impl NetworkPacketDispatcher for TaczRuntime {
                     reload_state: msg.reload_state,
                     bolting: msg.bolting,
                     crawling: msg.crawling,
+                    stance: Stance::from_bits(msg.stance),
                 },
             );
+        }
+    }
+
+    fn on_s2c_player_action(
+        &self,
+        _host: &mut dyn ClientHost,
+        msg: crate::network::sync_packets::ServerMessagePlayerAction,
+    ) {
+        let now = now_millis();
+        if let Some(action) = Action::from_code(msg.action)
+            && let Ok(mut all) = self.player_actions.lock()
+        {
+            // No clip is longer; nobody may be there to show them.
+            all.retain(|(_, _, at)| now - at < 4_000);
+            all.push((msg.entity_id, action, now));
         }
     }
 

@@ -10,81 +10,14 @@ use super::mounted::{Mounted, bone_override, mount_bone};
 /// Vanilla `PlayerRenderer` uniform body scale (`0.9375 = 15/16`).
 pub const PLAYER_MODEL_SCALE: f32 = 0.9375;
 
-/// Third-person firearm stance selected for a player holding a TaCZ gun.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ThirdPersonGunPose {
-    /// Two-handed hipfire hold.
-    Hold,
-    /// Two-handed aiming down sights (raised to eye line, tracking pitch/head yaw).
-    Aim,
-    /// Reloading posture (gun tilted slightly inward, offhand reaching toward magazine).
-    Reload,
-}
-
-/// Computes `(right_arm, left_arm)` absolute `HumanoidModel` rotations `[x_rot, y_rot, z_rot]` in
-/// radians for a player holding a firearm in third person.
-///
-/// Mirrors vanilla `HumanoidModel` / TaCZ `ThirdPersonManager` conventions:
-/// - `x_rot = -PI/2` raises an arm horizontally forward; adding `pitch_rad` aims up/down.
-/// - For the right arm, negative `y_rot` swings inward across the chest; for the left arm,
-///   positive `y_rot` swings inward across the chest.
-/// - When `main_arm_left` is `true`, the poses are mirrored across the sagittal plane.
-pub fn compute_third_person_arm_angles(
-    head_yaw_rad: f32,
-    pitch_rad: f32,
-    pose: ThirdPersonGunPose,
-    is_pistol: bool,
-    main_arm_left: bool,
-    reload_phase: f32,
-) -> ([f32; 3], [f32; 3]) {
-    let head_yaw = head_yaw_rad.clamp(-0.9, 0.9);
-    let pitch = pitch_rad.clamp(-1.2, 1.2);
-
-    // Base right-handed poses (main = right, support = left).
-    let (main, off) = match pose {
-        ThirdPersonGunPose::Hold => {
-            if is_pistol {
-                (
-                    [-1.38 + pitch * 0.85, -0.18 + head_yaw * 0.85, 0.0],
-                    [-1.34 + pitch * 0.85, 0.44 + head_yaw * 0.85, 0.0],
-                )
-            } else {
-                (
-                    [-1.42 + pitch * 0.85, -0.22 + head_yaw * 0.85, 0.0],
-                    [-1.35 + pitch * 0.85, 0.58 + head_yaw * 0.85, 0.0],
-                )
-            }
-        }
-        ThirdPersonGunPose::Aim => {
-            if is_pistol {
-                (
-                    [-1.54 + pitch, -0.12 + head_yaw, 0.0],
-                    [-1.50 + pitch, 0.42 + head_yaw, 0.0],
-                )
-            } else {
-                (
-                    [-1.55 + pitch, -0.14 + head_yaw, 0.0],
-                    [-1.45 + pitch, 0.62 + head_yaw, 0.0],
-                )
-            }
-        }
-        ThirdPersonGunPose::Reload => {
-            // Smooth cycle lowering and raising the support arm toward the magazine well.
-            let mag_dip = (reload_phase * std::f32::consts::TAU).sin() * 0.35;
-            (
-                [-1.22 + pitch * 0.35, -0.45 + head_yaw * 0.4, -0.25],
-                [-0.75 + mag_dip + pitch * 0.25, 0.52 + head_yaw * 0.4, 0.12],
-            )
-        }
-    };
-
+/// Where a humanoid that isn't a player holds its arms with a gun in hand: `(right, left)`
+/// rotations of `ThirdPersonManager`'s hold, looking straight ahead. Players are posed by
+/// [`super::player_anim`].
+pub fn compute_third_person_arm_angles(main_arm_left: bool) -> ([f32; 3], [f32; 3]) {
     if main_arm_left {
-        // Mirror across sagittal plane: swap main/off and invert Y/Z rotations.
-        let right = [off[0], -off[1], -off[2]];
-        let left = [main[0], -main[1], -main[2]];
-        (right, left)
+        ([-1.4, -0.8, 0.0], [-1.4, 0.3, 0.0])
     } else {
-        (main, off)
+        ([-1.4, -0.3, 0.0], [-1.4, 0.8, 0.0])
     }
 }
 
@@ -231,15 +164,10 @@ pub fn render_third_person_gun(
     // Anchor at the `thirdperson_hand` bone pivot (or a reasonable grip fallback).
     let hand_anchor = model.thirdperson_hand.unwrap_or([0.0, 0.38, 0.34]);
 
-    // Hand offset from shoulder pivot along the hanging arm in `draw` space (+X left, +Y up, +Z fwd).
-    // Vanilla right arm cube sits at x=[-3..1], y=[-2..10], z=[-2..2] in texels -> center x=-1, fist y=+9.5;
-    // shifting +1.2 texels along arm +Z lifts the gun slightly into the grip when the arm is raised forward.
-    let hand_x = if main_arm_left { 1.0 / 16.0 } else { -1.0 / 16.0 };
-    let hand_offset = [
-        hand_x * PLAYER_MODEL_SCALE,
-        (-9.5 / 16.0) * PLAYER_MODEL_SCALE,
-        (1.2 / 16.0) * PLAYER_MODEL_SCALE,
-    ];
+    // From the shoulder to the grip: the item layer turns onto the arm and moves (1, 2, -10) model
+    // pixels (`ItemInHandLayer.renderArmWithItem`), which is where the gun's hand locator goes.
+    let hand_x = if main_arm_left { 1.0 } else { -1.0 };
+    let hand_offset = [hand_x, -10.0, 2.0].map(|v| v / 16.0 * PLAYER_MODEL_SCALE);
 
     draw.push();
 
@@ -273,6 +201,13 @@ pub fn render_third_person_gun(
         sy * PLAYER_MODEL_SCALE,
         sz * PLAYER_MODEL_SCALE,
     ]);
+    // Back from how the locator is turned: the minigun hangs from its handle.
+    if let Some(at) = model.bones.iter().find(|b| b.name.eq_ignore_ascii_case("thirdperson_hand")) {
+        let [rx, ry, rz] = at.bind_rotation;
+        draw.rotate_about([1.0, 0.0, 0.0], rx, [0.0; 3]);
+        draw.rotate_about([0.0, 1.0, 0.0], ry, [0.0; 3]);
+        draw.rotate_about([0.0, 0.0, 1.0], -rz, [0.0; 3]);
+    }
     draw.translate([-hand_anchor[0], -hand_anchor[1], -hand_anchor[2]]);
 
     for &root_idx in &model.root_bones {
@@ -321,68 +256,6 @@ pub fn render_gun_on_body(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn arm_poses_raise_both_arms_and_differentiate_hold_aim_reload() {
-        let (r_hold, l_hold) = compute_third_person_arm_angles(
-            0.0,
-            0.0,
-            ThirdPersonGunPose::Hold,
-            false,
-            false,
-            0.0,
-        );
-        let (r_aim, l_aim) = compute_third_person_arm_angles(
-            0.0,
-            0.0,
-            ThirdPersonGunPose::Aim,
-            false,
-            false,
-            0.0,
-        );
-        let (r_rel, l_rel) = compute_third_person_arm_angles(
-            0.0,
-            0.0,
-            ThirdPersonGunPose::Reload,
-            false,
-            false,
-            0.25,
-        );
-
-        // Both arms are raised forward (negative x_rot).
-        assert!(r_hold[0] < -1.0 && l_hold[0] < -1.0);
-        // Right arm turns inward (-y_rot), left arm turns inward (+y_rot).
-        assert!(r_hold[1] < 0.0 && l_hold[1] > 0.0);
-        // Aiming raises arms closer to horizontal (-PI/2) than hipfire hold.
-        assert!(r_aim[0] < r_hold[0] && l_aim[0] < l_hold[0]);
-        // Reload tilts main arm and moves offhand distinctly.
-        assert!(r_rel[2].abs() > 0.1);
-        assert!((l_rel[0] - l_hold[0]).abs() > 0.2);
-    }
-
-    #[test]
-    fn arm_poses_mirror_cleanly_for_left_handed_players() {
-        let (r_rh, l_rh) = compute_third_person_arm_angles(
-            0.0,
-            -0.2,
-            ThirdPersonGunPose::Aim,
-            false,
-            false,
-            0.0,
-        );
-        let (r_lh, l_lh) = compute_third_person_arm_angles(
-            0.0,
-            -0.2,
-            ThirdPersonGunPose::Aim,
-            false,
-            true,
-            0.0,
-        );
-        assert!((r_lh[0] - l_rh[0]).abs() < 1e-6);
-        assert!((l_lh[0] - r_rh[0]).abs() < 1e-6);
-        assert!((r_lh[1] + l_rh[1]).abs() < 1e-6);
-        assert!((l_lh[1] + r_rh[1]).abs() < 1e-6);
-    }
 
     #[test]
     fn humanoid_shoulder_pivot_maps_right_arm_to_negative_x_and_shoulder_height() {
@@ -487,5 +360,83 @@ mod tests {
             }
         }
         assert!(tried > 60, "{tried} places");
+    }
+
+    /// Held as the packs' animations pose the arms, a gun is in its owner's hand and near the other.
+    #[test]
+    fn the_real_guns_are_in_the_hands_of_whoever_holds_them() {
+        use crate::client_render::player_anim::{PlayerAnimator, Seen, Stance};
+        use mod_api::{PartPose, PlayerBodyPose};
+        let Some(dir) = crate::gunpack::installer::ref_tacz_dir() else {
+            return;
+        };
+        let mut assets = crate::client_render::display_data::ClientAssetStore::default();
+        assets.load_from_dir(&dir);
+        if assets.player_clips.is_empty() {
+            return;
+        }
+        let rest = |part: HumanoidPart| {
+            let mut p = PartPose::ZERO;
+            (p.x, p.y) = match part {
+                HumanoidPart::RightArm => (-5.0, 2.0),
+                HumanoidPart::LeftArm => (5.0, 2.0),
+                HumanoidPart::RightLeg => (-1.9, 12.0),
+                HumanoidPart::LeftLeg => (1.9, 12.0),
+                _ => (0.0, 0.0),
+            };
+            p
+        };
+        let start = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let mut tried = 0;
+        for (id, disp) in assets.gun_displays.clone() {
+            let model = disp.model.as_ref().and_then(|m| assets.read_geo_json(m));
+            let Some(model) = model.and_then(|t| {
+                let geo = crate::client_render::bedrock_geo::parse_bedrock_geo(&t).ok()?;
+                Some(crate::client_render::bedrock_geo::bake_model(&geo))
+            }) else {
+                continue;
+            };
+            let gun = assets.held_as(&disp);
+            for (aims, left_handed) in [(false, false), (true, false), (true, true)] {
+                let seen = Seen {
+                    age: 5.0,
+                    partial: 0.5,
+                    head_yaw: 30.0,
+                    pitch: -10.0,
+                    walk_speed: 0.0,
+                    stance: Stance::default(),
+                    aims,
+                    left_handed,
+                };
+                let mut body = PlayerBodyPose::new(rest, rest);
+                PlayerAnimator::default().pose(Some(&gun), &seen, None, &mut body);
+                let parts = PosedParts::new(|part| {
+                    let p = body.get(part)?;
+                    Some(([p.x, p.y, p.z, p.x_rot, p.y_rot, p.z_rot, 1.0, 1.0, 1.0], true))
+                })
+                .unwrap();
+                let mut t = Tracker { at: vec![start], seen: Vec::new() };
+                let scale = disp.transform.scale.thirdperson;
+                render_third_person_gun(&mut t, &model, None, scale, &parts, left_handed, 30, false, &[]);
+                assert_eq!(t.at.len(), 1);
+                for (part, reach) in [(HumanoidPart::RightArm, 0.45), (HumanoidPart::LeftArm, 0.45)] {
+                    let p = parts.get(part).unwrap().pose;
+                    let mut hand = Tracker { at: vec![start], seen: Vec::new() };
+                    hand.translate(humanoid_pivot_to_player_draw(p.x, p.y, p.z));
+                    hand.rotate_about([0.0, 0.0, 1.0], -p.z_rot.to_degrees(), [0.0; 3]);
+                    hand.rotate_about([0.0, 1.0, 0.0], -p.y_rot.to_degrees(), [0.0; 3]);
+                    hand.rotate_about([1.0, 0.0, 0.0], p.x_rot.to_degrees(), [0.0; 3]);
+                    let fist = Tracker::apply(hand.at.last().unwrap(), [0.0, -0.6, 0.0]);
+                    let nearest = t
+                        .seen
+                        .iter()
+                        .map(|v| (0..3).map(|i| (v[i] - fist[i]).powi(2)).sum::<f32>().sqrt())
+                        .fold(f32::MAX, f32::min);
+                    assert!(nearest < reach, "{id} {aims} {left_handed} {part:?}: {nearest}");
+                }
+                tried += 1;
+            }
+        }
+        assert!(tried > 150, "{tried}");
     }
 }

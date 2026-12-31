@@ -230,6 +230,15 @@ pub struct GunDisplay {
     pub slot: Option<ResourceId>,
     #[serde(default)]
     pub ammo_count_style: AmmoCountStyle,
+    /// How a player holds it, seen from outside: a `player_animator/` file...
+    #[serde(default)]
+    pub player_animator_3rd: Option<ResourceId>,
+    /// ...or, where the packs have no such file, the name of a built-in pose.
+    #[serde(default)]
+    pub third_person_animation: Option<String>,
+    /// Whether the arms holding it don't follow the look up and down.
+    #[serde(default, rename = "3rd_fixed_hand")]
+    pub third_person_fixed_hand: bool,
     #[serde(default)]
     pub animation: Option<ResourceId>,
     #[serde(default)]
@@ -655,6 +664,8 @@ pub struct DecodedSound {
 pub struct ClientAssetStore {
     pub gun_displays: HashMap<ResourceId, std::sync::Arc<GunDisplay>>,
     ads_presets: HashMap<ResourceId, super::ads::Style>,
+    /// How players move with a gun in hand, by `player_animator/` file.
+    pub player_clips: HashMap<ResourceId, std::sync::Arc<super::player_anim::ClipSet>>,
     pub ammo_displays: HashMap<ResourceId, AmmoDisplay>,
     pub attachment_displays: HashMap<ResourceId, AttachmentDisplay>,
     /// Raw `assets/<ns>/scripts/*.lua` animation state machine sources.
@@ -675,7 +686,7 @@ pub struct ClientAssetStore {
 }
 
 fn needs_eager_bytes(rel_slash: &str) -> bool {
-    if rel_slash.starts_with("ads_presets/") {
+    if rel_slash.starts_with("ads_presets/") || rel_slash.starts_with("player_animator/") {
         return true;
     }
     (rel_slash.starts_with("display/") && rel_slash.ends_with(".json"))
@@ -702,6 +713,7 @@ impl ClientAssetStore {
     pub fn load_from_dir(&mut self, tacz_dir: &Path) {
         self.gun_displays.clear();
         self.ads_presets.clear();
+        self.player_clips.clear();
         self.ammo_displays.clear();
         self.attachment_displays.clear();
         self.scripts.clear();
@@ -954,6 +966,20 @@ impl ClientAssetStore {
             }
             return;
         }
+        if let Some(sub) = rel_slash.strip_prefix("player_animator/").and_then(|s| s.strip_suffix(".json")) {
+            if let Some(bytes) = eager_bytes
+                && let Ok(text) = std::str::from_utf8(bytes)
+                && let Ok(id) = ResourceId::new(ns, sub)
+            {
+                let clips = super::player_anim::parse_clips(text);
+                if clips.is_empty() {
+                    log::warn!("[TaCZ] No player animation could be read from {id}");
+                } else {
+                    self.player_clips.insert(id, std::sync::Arc::new(clips));
+                }
+            }
+            return;
+        }
         if let Some(sub) = rel_slash.strip_prefix("display/ammo/").and_then(|s| s.strip_suffix(".json")) {
             if let Some(bytes) = eager_bytes
                 && let Ok(text) = std::str::from_utf8(bytes)
@@ -1037,6 +1063,26 @@ impl ClientAssetStore {
             .or_else(legacy)
             .unwrap_or_default();
         display.map_or(preset, |d| d.ads.or(preset))
+    }
+
+    /// How a player is posed who holds the gun.
+    pub fn held_from_outside(
+        &self,
+        store: &GunPackStore,
+        gun: &ResourceId,
+    ) -> Option<super::player_anim::HeldGun> {
+        self.resolve_gun_display(store, gun).map(|display| self.held_as(display))
+    }
+
+    pub(super) fn held_as(&self, display: &GunDisplay) -> super::player_anim::HeldGun {
+        // Most guns name no file and are held like a rifle.
+        let rifle = || ResourceId::new("tacz", "rifle_default.player_animation").ok();
+        let file = display.player_animator_3rd.clone().or_else(rifle);
+        super::player_anim::HeldGun {
+            clips: file.and_then(|id| self.player_clips.get(&id).cloned()),
+            built_in: display.third_person_animation.clone().unwrap_or_default(),
+            fixed_hand: display.third_person_fixed_hand,
+        }
     }
 
     /// Resolves a gun's display config using [`GunPackStore`] (`GunIndex.display`),

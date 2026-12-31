@@ -9,11 +9,11 @@
 
 > **This is a repinned copy.** It is [sivorytks/tacz-horizon](https://github.com/sivorytks/tacz-horizon) 0.1.1 moved to
 > Horizon Nightly 2026-12-30 (`66610a2`, Minecraft 26.4.1), with
-> many fixes and missing features added (0.2.0). The assets are unchanged; [NOTICE](NOTICE) lists every change, and
+> many fixes and missing features added (0.2.0, 0.3.0). The assets are unchanged; [NOTICE](NOTICE) lists every change, and
 > [docs/PORT_STATUS.md](docs/PORT_STATUS.md) what is still missing. It only runs on that exact build. All credit goes to sivorytks and to the TaCZ team.
 >
 > **Это копия** порта [sivorytks/tacz-horizon](https://github.com/sivorytks/tacz-horizon) 0.1.1 для Horizon Nightly
-> 2026-12-30 (`66610a2`). Добавлены недостающие механики (0.2.0), см. [NOTICE](NOTICE); ассеты не изменены.
+> 2026-12-30 (`66610a2`). Добавлены недостающие механики (0.2.0, 0.3.0), см. [NOTICE](NOTICE); ассеты не изменены.
 
 ---
 

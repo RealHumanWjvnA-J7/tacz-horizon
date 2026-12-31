@@ -3,9 +3,9 @@
 use mod_api::{
     ArmPose, ArmPoseTransformEvent, CameraPoseEvent, CameraRollEvent, ClientHost,
     ComputeFovEvent, Flow, GetArmPoseEvent, GuiLayerDrawEvent,
-    GuiLayerPreEvent, Hand, HostSide, Identifier, ItemStack, PlayerTurnEvent, RenderHandEvent,
+    GuiLayerPreEvent, Hand, HostSide, Identifier, ItemStack, PlayerTurnEvent, PosedParts, RenderHandEvent,
     RenderLevelStage, RenderLevelStageEvent, RenderPlayerPostEvent, RightClickBlockEvent,
-    ScreenMouseButtonPressedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, Text,
+    ScreenMouseButtonPressedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, SetPlayerPoseEvent, Text,
 };
 
 use crate::client_render::camera::{compute_gun_fov, zoom_sensitivity};
@@ -19,9 +19,8 @@ use crate::client_render::hud::{
     draw_gun_hud, draw_kill_amount, fire_mode_sprite_id,
 };
 use crate::client_render::sway::WeaponSwayOutput;
-use crate::client_render::third_person::{
-    ThirdPersonGunPose, compute_third_person_arm_angles, render_third_person_gun,
-};
+use crate::client_render::player_anim::{Seen, Stance};
+use crate::client_render::third_person::{compute_third_person_arm_angles, render_third_person_gun};
 use crate::client_render::{gui, now_millis, storage_screen};
 use crate::gun_fsm::input::poll_client_keybinds;
 use crate::gun_fsm::item_state::GunItemState;
@@ -1367,100 +1366,97 @@ impl TaczMod {
         }
     }
 
-    pub(crate) fn on_get_arm_pose(
-        &self,
-        host: &dyn ClientHost,
-        event: &mut GetArmPoseEvent<'_>,
-    ) -> Option<ArmPose> {
+    pub(crate) fn on_get_arm_pose(&self, event: &mut GetArmPoseEvent<'_>) -> Option<ArmPose> {
         let gun_key = *self.gun_item_key.get()?;
         if event.hand != Hand::Main || event.stack.item() != gun_key {
             return None;
         }
         let item = GunItemState::read_from_stack(event.stack)?;
-        let is_local = host
-            .local_player()
-            .is_some_and(|p| p.entity().id() == event.entity_id);
-        let (is_aiming, is_reloading) = if let Ok(mut cr) = self.runtime.client_render.lock() {
-            cr.third_person_held
-                .insert(event.entity_id, (item, event.humanoid.main_arm_left));
-            if is_local {
-                (cr.is_aiming || cr.aim_progress > 0.35, cr.anim_fsm.is_reloading())
-            } else {
-                // Someone else's, as the server tells it.
-                self.runtime
-                    .remote_entity_data
-                    .lock()
-                    .ok()
-                    .and_then(|all| all.get(&(event.entity_id as i32)).copied())
-                    .map_or((false, false), |d| (d.aiming, d.reloading()))
-            }
-        } else {
-            (false, false)
-        };
-        let pose = if is_reloading {
-            self.arm_pose_reload.get().copied()
-        } else if is_aiming {
-            self.arm_pose_aim.get().copied()
-        } else {
-            self.arm_pose_hold.get().copied()
-        };
-        pose.map(ArmPose::Custom)
+        let mut cr = self.runtime.client_render.lock().ok()?;
+        let held = (item, event.humanoid.main_arm_left, now_millis());
+        cr.third_person_held.insert(event.entity_id, held);
+        // Players are posed in `set_player_pose`, which knows where they look; this is for others.
+        let is_player = cr.player_anims.contains_key(&event.entity_id);
+        self.arm_pose_hold.get().copied().filter(|_| !is_player).map(ArmPose::Custom)
     }
 
-    pub(crate) fn on_arm_pose_transform(
-        &self,
-        host: &dyn ClientHost,
-        event: &mut ArmPoseTransformEvent<'_>,
-    ) {
-        let pose_kind = if Some(event.pose) == self.arm_pose_reload.get().copied() {
-            ThirdPersonGunPose::Reload
-        } else if Some(event.pose) == self.arm_pose_aim.get().copied() {
-            ThirdPersonGunPose::Aim
-        } else if Some(event.pose) == self.arm_pose_hold.get().copied() {
-            ThirdPersonGunPose::Hold
-        } else {
+    pub(crate) fn on_arm_pose_transform(&self, event: &mut ArmPoseTransformEvent<'_>) {
+        if Some(event.pose) != self.arm_pose_hold.get().copied() {
             return;
-        };
-
-        let store = self.runtime.store.load_full();
-        let is_pistol = event
-            .humanoid
-            .main_hand
-            .and_then(GunItemState::read_from_stack)
-            .map(|st| {
-                let cid = store
-                    .normalize_gun_id(&st.gun_id)
-                    .unwrap_or(st.gun_id);
-                store
-                    .guns_index
-                    .get(&cid)
-                    .is_some_and(|idx| idx.gun_type.eq_ignore_ascii_case("pistol"))
-            })
-            .unwrap_or(false);
-
-        let pitch_rad = host
-            .local_player()
-            .and_then(|p| p.entity().rotation(host))
-            .map(|rot| rot[1].to_radians())
-            .unwrap_or(0.0);
-
-        let (head_yaw_rad, reload_phase) = self
-            .runtime
-            .client_render
-            .lock()
-            .map(|cr| (cr.last_tp_head_yaw_rad, (cr.elapsed_s * 1.2).fract()))
-            .unwrap_or((0.0, 0.0));
-
-        let (right, left) = compute_third_person_arm_angles(
-            head_yaw_rad,
-            pitch_rad,
-            pose_kind,
-            is_pistol,
-            event.humanoid.main_arm_left,
-            reload_phase,
-        );
+        }
+        let (right, left) = compute_third_person_arm_angles(event.humanoid.main_arm_left);
         event.angles.right = right;
         event.angles.left = left;
+    }
+
+    /// Poses a player who holds a gun, by the pack's animations or the built-in poses.
+    pub(crate) fn on_set_player_pose(&self, host: &dyn ClientHost, event: &mut SetPlayerPoseEvent<'_>) {
+        let now = now_millis();
+        let id = event.player.id;
+        let entity = event.player_ref.entity();
+        let crawling = self.client_input.lock().is_ok_and(|i| i.is_crawling);
+        let store = self.runtime.store.load_full();
+        let told = self
+            .runtime
+            .remote_entity_data
+            .lock()
+            .ok()
+            .and_then(|all| all.get(&(id as i32)).copied())
+            .unwrap_or_default();
+        let mut actions = Vec::new();
+        if let Ok(mut all) = self.runtime.player_actions.lock() {
+            all.retain(|&(who, action, at)| {
+                let theirs = who == id as i32;
+                if theirs {
+                    actions.push((action, ((now - at) / 50).max(0) as i32));
+                }
+                !theirs
+            });
+        }
+        let Ok(mut cr) = self.runtime.client_render.lock() else {
+            return;
+        };
+        let cr = &mut *cr;
+        let known = cr.third_person_held.get(&id).filter(|(_, _, at)| now - at < 500);
+        let left_handed = known.is_some_and(|(_, left, _)| *left);
+        let gun_id = if event.who.local {
+            self.held_gun_item_state(host).map(|s| s.gun_id)
+        } else {
+            known.map(|(s, _, _)| s.gun_id.clone())
+        };
+        let gun = gun_id.and_then(|gun| cr.assets.held_from_outside(&store, &gun));
+        let (stance, aims) = if event.who.local {
+            let flat = entity.pose(host) == Some("swimming");
+            let stance = Stance {
+                sprinting: entity.is_sprinting(host).unwrap_or(false),
+                crouching: entity.is_crouching(host).unwrap_or(false),
+                flat,
+                swimming: flat && !crawling && entity.is_in_water(host).unwrap_or(false),
+                flying: host.local_is_flying() && !host.local_is_on_ground(),
+                busy: host.local_is_fall_flying()
+                    || host.living(entity).is_some_and(|l| {
+                        l.is_climbing(host) == Some(true) || l.is_sleeping(host) == Some(true)
+                    }),
+                riding: entity.is_passenger(host).unwrap_or(false),
+            };
+            (stance, cr.is_aiming)
+        } else {
+            (told.stance, told.aiming)
+        };
+        let seen = Seen {
+            age: event.player.age,
+            partial: event.player.partial,
+            head_yaw: event.player.head_yaw,
+            pitch: event.player.pitch,
+            walk_speed: event.player.walk_speed,
+            stance,
+            aims,
+            left_handed,
+        };
+        cr.player_anims.retain(|_, a| now - a.seen_ms < 10_000);
+        let animator = cr.player_anims.entry(id).or_default();
+        animator.seen_ms = now;
+        animator.pose(gun.as_ref(), &seen, actions, event.pose);
     }
 
     /// The guns a player isn't holding: in the other hand, and those of their hotbar, which only
@@ -1548,14 +1544,30 @@ impl TaczMod {
         let Some(parts) = event.parts else {
             return;
         };
+        // The parts are where they are in the model; a swimming or crawling player's model lies down.
+        let laid = self.runtime.client_render.lock().ok().and_then(|cr| {
+            cr.player_anims.get(&event.player.id)?.laid_down(event.player.partial)
+        });
+        event.draw.push();
+        if let Some((degrees, moved)) = laid {
+            event.draw.rotate_about([1.0, 0.0, 0.0], degrees, [0.0; 3]);
+            event.draw.translate(moved);
+        }
         self.render_guns_on_body(host, event);
+        self.render_gun_in_hand(host, event, parts);
+        event.draw.pop();
+    }
+
+    fn render_gun_in_hand(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut RenderPlayerPostEvent<'_>,
+        parts: &PosedParts,
+    ) {
         let store = self.runtime.store.load_full();
         let Ok(mut cr) = self.runtime.client_render.lock() else {
             return;
         };
-        if event.who.local {
-            cr.last_tp_head_yaw_rad = event.player.head_yaw.to_radians();
-        }
         let (item, main_arm_left) = if event.who.local {
             let Some(st) = self.held_gun_item_state(host) else {
                 cr.third_person_held.remove(&event.player.id);
@@ -1564,10 +1576,11 @@ impl TaczMod {
             let left = cr
                 .third_person_held
                 .get(&event.player.id)
-                .map(|(_, l)| *l)
-                .unwrap_or(false);
+                .is_some_and(|(_, l, _)| *l);
             (st, left)
-        } else if let Some((st, left)) = cr.third_person_held.get(&event.player.id).cloned() {
+        } else if let Some((st, left, at)) = cr.third_person_held.get(&event.player.id).cloned()
+            && now_millis() - at < 500
+        {
             (st, left)
         } else {
             return;

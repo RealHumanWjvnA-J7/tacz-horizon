@@ -26,7 +26,7 @@ mod qa_tests;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use mod_api::{
-    ArmPose, ArmPoseTransformEvent, BlocksEvent, CameraPoseEvent, CameraRollEvent, ClickInput,
+    ArmPose, ArmPoseTransformEvent, SetPlayerPoseEvent, BlocksEvent, CameraPoseEvent, CameraRollEvent, ClickInput,
     ClientClickInputEvent, ClientHost, ClientResourcesReloadedEvent, ClientSetupEvent,
     ClientTickPostEvent, ComputeFovEvent, CustomArmPose, Flow, GetArmPoseEvent, GuiLayer,
     GuiLayerDrawEvent, GuiLayerPlacement, GuiLayerPreEvent, Hand, Hooks, Identifier,
@@ -109,8 +109,6 @@ pub struct TaczMod {
     pub(crate) ammo_item_key: OnceLock<ItemKey>,
     pub(crate) attachment_item_key: OnceLock<ItemKey>,
     pub(crate) arm_pose_hold: OnceLock<CustomArmPose>,
-    pub(crate) arm_pose_aim: OnceLock<CustomArmPose>,
-    pub(crate) arm_pose_reload: OnceLock<CustomArmPose>,
     pub(crate) payloads: OnceLock<Arc<RegisteredPayloads>>,
     pub(crate) client_input: Mutex<ClientGunInputState>,
     pub(crate) runtime: Arc<TaczRuntime>,
@@ -433,12 +431,6 @@ impl Hooks for TaczMod {
         let _ = self
             .arm_pose_hold
             .set(r.register_arm_pose("tacz:gun_hold", true, true));
-        let _ = self
-            .arm_pose_aim
-            .set(r.register_arm_pose("tacz:gun_aim", true, true));
-        let _ = self
-            .arm_pose_reload
-            .set(r.register_arm_pose("tacz:gun_reload", true, true));
         register_key_mappings(r);
         config::register(r);
         workshop::register_materials(r);
@@ -754,12 +746,16 @@ impl Hooks for TaczMod {
         self.on_compute_fov(host, event);
     }
 
-    fn get_arm_pose(&self, host: &dyn ClientHost, event: &mut GetArmPoseEvent<'_>) -> Option<ArmPose> {
-        self.on_get_arm_pose(host, event)
+    fn get_arm_pose(&self, _: &dyn ClientHost, event: &mut GetArmPoseEvent<'_>) -> Option<ArmPose> {
+        self.on_get_arm_pose(event)
     }
 
-    fn arm_pose_transform(&self, host: &dyn ClientHost, event: &mut ArmPoseTransformEvent<'_>) {
-        self.on_arm_pose_transform(host, event);
+    fn arm_pose_transform(&self, _: &dyn ClientHost, event: &mut ArmPoseTransformEvent<'_>) {
+        self.on_arm_pose_transform(event);
+    }
+
+    fn set_player_pose(&self, host: &dyn ClientHost, event: &mut SetPlayerPoseEvent<'_>) {
+        self.on_set_player_pose(host, event);
     }
 
     fn render_player_post(&self, host: &dyn ClientHost, event: &mut RenderPlayerPostEvent<'_>) {

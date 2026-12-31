@@ -11,7 +11,7 @@ use super::packets::*;
 use super::sync_packets::*;
 
 /// Protocol version namespace passed to `r.payload_handlers().registrar(...)`.
-pub const NETWORK_PROTOCOL_VERSION: &str = "2";
+pub const NETWORK_PROTOCOL_VERSION: &str = "3";
 
 /// Typed send handles returned when TaCZ registers its network protocol in `Hooks::register`.
 pub struct RegisteredPayloads {
@@ -58,6 +58,7 @@ pub struct RegisteredPayloads {
     pub s2c_level_up: ToClient<ServerMessageLevelUp>,
     pub s2c_swap_item: ToClient<ServerMessageSwapItem>,
     pub s2c_update_entity_data: ToClient<ServerMessageUpdateEntityData>,
+    pub s2c_player_action: ToClient<ServerMessagePlayerAction>,
 
     // Bidirectional handles
     pub bidi_sync_base_timestamp: (ToServer<SyncBaseTimestamp>, ToClient<SyncBaseTimestamp>),
@@ -136,6 +137,7 @@ pub trait NetworkPacketDispatcher: Send + Sync + 'static {
     fn on_s2c_level_up(&self, _host: &mut dyn ClientHost, _msg: ServerMessageLevelUp) {}
     fn on_s2c_swap_item(&self, _host: &mut dyn ClientHost, _msg: ServerMessageSwapItem) {}
     fn on_s2c_update_entity_data(&self, _host: &mut dyn ClientHost, _msg: ServerMessageUpdateEntityData) {}
+    fn on_s2c_player_action(&self, _host: &mut dyn ClientHost, _msg: ServerMessagePlayerAction) {}
 }
 
 fn noop_handler<T>(_packet: T, _ctx: &mut dyn IPayloadContext) -> Result<(), String> {
@@ -606,6 +608,18 @@ pub fn register_payloads_with_dispatcher(
             Ok(())
         },
     );
+    let d_s2c_action = dispatcher.clone();
+    let s2c_player_action = reg.play_to_client_typed(
+        PayloadId(ID_S2C_PLAYER_ACTION.into()),
+        move |pkt: ServerMessagePlayerAction, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d_s2c_action
+                && let Ok(host) = ctx.client_host()
+            {
+                d.on_s2c_player_action(host, pkt);
+            }
+            Ok(())
+        },
+    );
     let d_s2c_gun_shoot = dispatcher.clone();
     let s2c_gun_shoot = reg.play_to_client_typed(
         PayloadId(ID_S2C_GUN_SHOOT.into()),
@@ -709,6 +723,7 @@ pub fn register_payloads_with_dispatcher(
         s2c_level_up,
         s2c_swap_item,
         s2c_update_entity_data,
+        s2c_player_action,
         bidi_sync_base_timestamp,
     }
 }

@@ -11,12 +11,12 @@ Point `TACZ_PACK_DIR` and `TACZ_REF_DIR` at a folder with the unpacked `tacz_def
   their own scripts where they have one.
 - All 70 animation scripts take every input in every state of ammunition without an error.
 - Every gun's place on the body is on the body.
+- All the pack's third-person animations play in every stance and action, and every gun is in its owner's hands.
 
 ## Missing
 
 | | |
 |---|---|
-| Third-person animation sets | `third_person_animation` and `player_animator_3rd`: the port has three poses of its own (hold, aim, reload) |
 | Interaction hints | The "press to interact" overlay and its block and entity lists |
 | Gun scripts | `calcSpread`, `unload_ammo`, `modifyProperty` hooks, `getNbt` and `getEntityUtil`. The default pack uses none |
 | Loot | Packs' loot injectors (the default pack has one: a Taurus 943 in the bonus chest) |

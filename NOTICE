@@ -51,3 +51,13 @@ recoil push; view limits while crawling; the packs' aiming curves (`src/client_r
 guns shown on the body; muzzle device flash offsets; TaCZ's damage types (`data/`); a bridge to
 Voxel Gore (`src/gore.rs`). Fixed: Lua errors were hidden, and sounds missing from a pack played a
 lever click. Commands answer in English. The assets are unchanged.
+
+6. Changes in 0.3.0 (2026-12-31)
+--------------------------------
+Added: the packs' third-person player animations and TaCZ's built-in gun poses
+(`src/client_render/player_anim.rs`), written anew after TaCZ's `compat/playeranimator` and the
+behaviour of the Player Animator library by KosmX (MIT), neither of which is needed or bundled; how
+players stand, and their shots, reloads and blows, are sent to those near them. Where TaCZ differs: a
+reload or a blow takes over from a shot's animation, and left-handed players hold guns mirrored. Fixed:
+other players' arms followed your own look, the minigun hung wrongly in the hand, a gun put away could
+stay in another player's hand, guns floated beside crawling players. The assets are unchanged.
