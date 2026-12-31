@@ -1214,6 +1214,8 @@ impl TaczRuntime {
                 continue;
             };
             let (a, c) = bullet.current_segment();
+            let round_damage = bullet.base_damage * bullet.shot_damage_multiplier;
+            let blast_radius = bullet.explosion.filter(|e| e.explode).map(|e| e.radius);
             b.age_ticks = b.age_ticks.saturating_add(1);
             if b.age_ticks >= 2
                 && let Some(tr) = b.trail
@@ -1401,6 +1403,14 @@ impl TaczRuntime {
             });
             if let Some(center) = exploded {
                 explosion_effects(host, b.level, center);
+                crate::gore::burst(host, b.level, center, blast_radius.unwrap_or(3.0));
+            } else {
+                // As far as it got: a wall stops it for what lies behind too.
+                let end = outcomes.iter().find_map(|o| match o {
+                    BulletImpactOutcome::HitBlock { hit_pos, .. } => Some(*hit_pos),
+                    _ => None,
+                });
+                crate::gore::flew(host, b.level, a, end.unwrap_or(c), round_damage);
             }
             for outcome in outcomes {
                 match outcome {
@@ -1845,6 +1855,12 @@ impl DamageTargetBackend for Damage<'_, '_> {
                     1,
                 );
             }
+        }
+    }
+    fn round_meets(&mut self, target_id: i64, at: [f64; 3], velocity: [f64; 3]) {
+        if let Some(e) = self.shared.entity(target_id) {
+            let mut h = self.shared.host.borrow_mut();
+            crate::gore::meets(&mut **h, e.id(), at, velocity);
         }
     }
     fn hurt_entity(

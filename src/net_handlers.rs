@@ -93,7 +93,7 @@ pub(crate) fn format_pack_list(store: &GunPackStore) -> String {
         && store.ammo_index.is_empty()
         && store.attachments_index.is_empty()
     {
-        return "[TaCZ] Ганпаки не загружены.".to_owned();
+        return "[TaCZ] No gun packs are loaded.".to_owned();
     }
     let mut packs: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
     for id in store.guns_index.keys() {
@@ -106,9 +106,9 @@ pub(crate) fn format_pack_list(store: &GunPackStore) -> String {
         packs.entry(id.namespace().to_owned()).or_default().2 += 1;
     }
     let mut lines = Vec::with_capacity(packs.len() + 1);
-    lines.push(format!("[TaCZ] Загружено паков: {} (рецептов: {})", packs.len(), store.recipes.len()));
+    lines.push(format!("[TaCZ] Packs loaded: {} (recipes: {})", packs.len(), store.recipes.len()));
     for (ns, (guns, ammo, att)) in packs {
-        lines.push(format!("  - {ns}: стволов={guns}, патронов={ammo}, обвесов={att}"));
+        lines.push(format!("  - {ns}: guns={guns}, ammo={ammo}, attachments={att}"));
     }
     lines.join("\n")
 }
@@ -150,16 +150,16 @@ fn mutate_held_gun(
     f: impl FnOnce(&mut GunItemState) -> String,
 ) -> String {
     let Some(player) = source_player(source) else {
-        return "[TaCZ] Команда доступна только игроку.".to_owned();
+        return "[TaCZ] Only a player can use this command.".to_owned();
     };
     let Some(living) = host.living(player.entity()) else {
-        return "[TaCZ] Сущность игрока недоступна.".to_owned();
+        return "[TaCZ] The player isn't available.".to_owned();
     };
     let Some(mut stack) = living.hand_item(host, Hand::Main) else {
-        return "[TaCZ] В основной руке нет предмета.".to_owned();
+        return "[TaCZ] Your main hand is empty.".to_owned();
     };
     let Some(mut state) = GunItemState::read_from_stack(&stack) else {
-        return "[TaCZ] В основной руке должно быть оружие TaCZ.".to_owned();
+        return "[TaCZ] Hold a TaCZ gun in your main hand.".to_owned();
     };
     let msg = f(&mut state);
     let store = runtime.store.load_full();
@@ -198,15 +198,15 @@ pub(crate) fn handle_mod_command(
                 });
                 if started {
                     format!(
-                        "[TaCZ] Запущена автоматическая установка tacz_default_gun в '{}'. Ганпак подгрузится автоматически через несколько секунд (для принудительного обновления: /tacz reload и F3+T).",
+                        "[TaCZ] Installing tacz_default_gun into '{}'. It loads by itself in a few seconds (to force it: /tacz reload and F3+T).",
                         tacz_dir.display(),
                     )
                 } else {
-                    "[TaCZ] Установка стандартного ганпака уже выполняется в фоне...".to_owned()
+                    "[TaCZ] The default gun pack is already being installed...".to_owned()
                 }
             } else {
                 format!(
-                    "[TaCZ] Загружено стволов: {} из '{}'.",
+                    "[TaCZ] Guns loaded: {} from '{}'.",
                     store.guns_index.len(),
                     tacz_dir.display(),
                 )
@@ -216,7 +216,7 @@ pub(crate) fn handle_mod_command(
             let guns = runtime.reload_gunpacks(&tacz_dir);
             let store = runtime.store.load_full();
             format!(
-                "[TaCZ] Перезагружено из '{}': стволов={}, патронов={}, обвесов={}, рецептов={}.",
+                "[TaCZ] Reloaded from '{}': guns={}, ammo={}, attachments={}, recipes={}.",
                 tacz_dir.display(),
                 guns,
                 store.ammo_index.len(),
@@ -233,9 +233,9 @@ pub(crate) fn handle_mod_command(
             mutate_held_gun(runtime, host, event.source, |state| {
                 state.attachment_lock = enabled;
                 format!(
-                    "[TaCZ] Блокировка обвесов для {}: {}.",
+                    "[TaCZ] Attachment lock of {}: {}.",
                     state.gun_id,
-                    if enabled { "ВКЛ" } else { "ВЫКЛ" }
+                    if enabled { "ON" } else { "OFF" }
                 )
             })
         }
@@ -247,7 +247,7 @@ pub(crate) fn handle_mod_command(
                     state.max_dummy_ammo = amount;
                 }
                 format!(
-                    "[TaCZ] Фиктивный резерв патронов для {} установлен: {amount}.",
+                    "[TaCZ] Virtual ammo reserve of {} set to {amount}.",
                     state.gun_id
                 )
             })
@@ -257,7 +257,7 @@ pub(crate) fn handle_mod_command(
             mutate_held_gun(runtime, host, event.source, |state| {
                 state.hide_tooltip_part = mask;
                 format!(
-                    "[TaCZ] Маска скрытия тултипа для {} установлена: 0x{mask:X} ({mask}).",
+                    "[TaCZ] Hidden tooltip parts of {} set to 0x{mask:X} ({mask}).",
                     state.gun_id
                 )
             })
@@ -275,14 +275,14 @@ pub(crate) fn handle_mod_command(
                 }
                 (Some(k), None) => match config::find_flag(k) {
                     Some(f) => format!("[TaCZ Config] {} = {}", f.key, f.get()),
-                    None => format!("[TaCZ Config] Неизвестный ключ '{k}'."),
+                    None => format!("[TaCZ Config] Unknown key '{k}'."),
                 },
                 (Some(k), Some(v)) => match config::set_flag_by_key(k, v) {
                     Some(canonical) => format!(
                         "[TaCZ Config] {canonical} -> {}",
                         if v { "enabled" } else { "disabled" }
                     ),
-                    None => format!("[TaCZ Config] Неизвестный ключ '{k}'."),
+                    None => format!("[TaCZ Config] Unknown key '{k}'."),
                 },
             }
         }
@@ -311,22 +311,22 @@ pub(crate) fn handle_mod_command(
                 return Flow::Cancel;
             };
             let Some(mut stack) = living.hand_item(host, Hand::Main) else {
-                let _ = host.commands().feedback(Text::literal("[TaCZ] В основной руке нет предмета."));
+                let _ = host.commands().feedback(Text::literal("[TaCZ] Your main hand is empty."));
                 return Flow::Cancel;
             };
             match convert_legacy_stack(Some(&*host), &mut stack) {
                 Some(desc) => {
                     let _ = living.set_hand_item(host, Hand::Main, Some(stack));
-                    format!("[TaCZ] Конвертирован предмет: {desc}.")
+                    format!("[TaCZ] Converted: {desc}.")
                 }
-                None => "[TaCZ] Предмет уже в актуальном формате 1.21.1 или не является устаревшим TaCZ-предметом.".to_owned(),
+                None => "[TaCZ] This item is up to date, or isn't an old TaCZ item.".to_owned(),
             }
         }
         "universal_convert" => {
             let mode = arg_word(event, "mode").unwrap_or("convert");
             let check_only = mode.eq_ignore_ascii_case("check");
             let Some(player) = source_player(event.source) else {
-                let _ = host.commands().feedback(Text::literal("[TaCZ] Команда доступна только игроку."));
+                let _ = host.commands().feedback(Text::literal("[TaCZ] Only a player can use this command."));
                 return Flow::Cancel;
             };
             let slots = player.inventory_slots(host).unwrap_or_default();
@@ -340,26 +340,26 @@ pub(crate) fn handle_mod_command(
                 }
             }
             if check_only {
-                format!("[TaCZ UniversalConvert] Проверка завершена: найдено устаревших предметов: {converted}.")
+                format!("[TaCZ UniversalConvert] Checked: {converted} old items found.")
             } else {
-                format!("[TaCZ UniversalConvert] Конвертировано предметов в инвентаре: {converted}.")
+                format!("[TaCZ UniversalConvert] Items converted in the inventory: {converted}.")
             }
         }
         "overwrite" => {
             if !has_op_level_2(event.source) {
-                "[TaCZ] Недостаточно прав (требуется OP 2+).".to_owned()
+                "[TaCZ] You need operator level 2 for this.".to_owned()
             } else {
                 let enable = arg_bool(event, "enable").unwrap_or(false);
                 config::set_flag_by_key("overwrite_pack", enable);
                 format!(
-                    "[TaCZ] Перезапись данных ганпаков (overwrite): {}.",
-                    if enable { "ВКЛ" } else { "ВЫКЛ" }
+                    "[TaCZ] Overwriting of gun pack data: {}.",
+                    if enable { "ON" } else { "OFF" }
                 )
             }
         }
         "pegboard_stress" => {
             if !has_op_level_2(event.source) {
-                "[TaCZ] Недостаточно прав (требуется OP 2+).".to_owned()
+                "[TaCZ] You need operator level 2 for this.".to_owned()
             } else {
                 let count = arg_int(event, "count").unwrap_or(1).clamp(1, 64) as usize;
                 let mode = arg_word(event, "mode").unwrap_or("different");
@@ -367,7 +367,7 @@ pub(crate) fn handle_mod_command(
                 let store = runtime.store.load_full();
                 let gun_ids: Vec<String> = store.guns_index.keys().map(ToString::to_string).collect();
                 if gun_ids.is_empty() {
-                    "[TaCZ PegboardStress] Нет загруженных стволов для теста.".to_owned()
+                    "[TaCZ PegboardStress] No guns are loaded to test with.".to_owned()
                 } else {
                     let base_pos = arg_pos(event, "pos").unwrap_or([
                         event.command.position[0].floor() as i32,
@@ -406,7 +406,7 @@ pub(crate) fn handle_mod_command(
                         }
                     }
                     format!(
-                        "[TaCZ PegboardStress] Размещено стоек: {placed}/{count} (mode={}, origin={:?}).",
+                        "[TaCZ PegboardStress] Pegboards placed: {placed}/{count} (mode={}, origin={:?}).",
                         if same { "same" } else { "different" },
                         base_pos
                     )
@@ -461,7 +461,7 @@ mod tests {
     fn format_pack_list_groups_by_namespace_and_debug_formats_state() {
         let mut store = GunPackStore::default();
         let empty = format_pack_list(&store);
-        assert!(empty.contains("не загружены"));
+        assert!(empty.contains("No gun packs"));
 
         let ak = ResourceId::parse("tacz:ak47").unwrap();
         let ak_data = ResourceId::parse("tacz:ak47_data").unwrap();
@@ -479,7 +479,7 @@ mod tests {
             },
         );
         let listed = format_pack_list(&store);
-        assert!(listed.contains("tacz: стволов=1"));
+        assert!(listed.contains("tacz: guns=1"));
 
         let mut state = GunItemState {
             gun_id: ak,

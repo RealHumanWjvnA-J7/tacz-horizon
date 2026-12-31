@@ -19,7 +19,8 @@ use super::{GunPackError, ResourceId};
 pub const DEFAULT_MC_VERSION: &str = "1.21.1";
 
 /// Asset subdirectories recognized directly under `<gamedir>/tacz/` for raw manual extractions.
-pub const RAW_ASSET_SUBDIRS: [&str; 10] = [
+pub const RAW_ASSET_SUBDIRS: [&str; 11] = [
+    "ads_presets",
     "animations",
     "display",
     "geo_models",

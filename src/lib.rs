@@ -7,6 +7,7 @@
 pub mod ballistics;
 pub mod client_render;
 pub mod config;
+mod gore;
 pub mod gun_fsm;
 pub mod gunpack;
 pub mod network;

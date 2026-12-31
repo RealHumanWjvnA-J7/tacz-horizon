@@ -44,6 +44,10 @@ pub struct Mounted {
     pub aim_fov: Option<f32>,
     /// How far the gun is lowered at the hip, in blocks.
     pub hip_drop: f32,
+    /// How much further out this muzzle device has the flash, in blocks, and whether the gun's own
+    /// muzzle shows with it.
+    pub flash_out: f32,
+    pub shows_muzzle: bool,
     /// Whether aiming looks through a thermal screen.
     pub thermal: bool,
     /// Active magnifying lens (`(local_center, local_half_size)`) if this attachment's current
@@ -100,8 +104,10 @@ pub fn bone_override(name: &str, mounted: &[Mounted]) -> Option<bool> {
             return Some(false);
         }
     }
-    if has(AttachmentType::Muzzle) && is("muzzle_default") {
-        return Some(false);
+    if is("muzzle_default")
+        && let Some(device) = mounted.iter().find(|m| m.kind == AttachmentType::Muzzle)
+    {
+        return Some(device.shows_muzzle);
     }
     if has(AttachmentType::Grip) {
         if is("handguard_tactical") || is("handguard_tac") {
@@ -284,6 +290,9 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
         let hip_drop = display_of(cr, store, &stack.attachment_id)
             .filter(|_| kind == AttachmentType::Scope)
             .map_or(0.0, |d| d.idle_scope_height_adjust / 16.0);
+        let (flash_out, shows_muzzle) = display_of(cr, store, &stack.attachment_id)
+            .filter(|_| kind == AttachmentType::Muzzle)
+            .map_or((0.0, false), |d| (d.muzzle_flash_offset / 16.0, d.show_muzzle));
         let thermal = lens_params.is_thermal();
         let adapter = display_of(cr, store, &stack.attachment_id).and_then(|d| d.adapter.clone());
         let adapter_y_offset = if kind == AttachmentType::Scope {
@@ -297,6 +306,8 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
             beam,
             aim_fov,
             hip_drop,
+            flash_out,
+            shows_muzzle,
             thermal,
             lens_shade,
             lens_params,
@@ -385,6 +396,8 @@ mod tests {
             beam: None,
             aim_fov: None,
             hip_drop: 0.0,
+            flash_out: 0.0,
+            shows_muzzle: false,
             thermal: false,
             lens_shade: None,
             lens_params: Default::default(),

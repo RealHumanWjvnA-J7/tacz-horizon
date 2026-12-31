@@ -356,7 +356,9 @@ fn draw_bone_recursive(
     }
 
     if is_muzzle {
-        muzzle_out.muzzle = Some(draw.m.point(pivot_blk));
+        let out: f32 = mounted.iter().map(|m| m.flash_out).sum();
+        let [x, y, z] = pivot_blk;
+        muzzle_out.muzzle = Some(draw.m.point([x, y, z - out]));
     }
     if let Some(sidx) = shell_idx {
         let p = draw.m.point(pivot_blk);
@@ -787,6 +789,7 @@ pub fn render_first_person_gun(
     arm_skin: Option<(&str, bool)>,
     flash_tex: Option<(&str, f32)>,
     fov_scale: f32,
+    style: &super::ads::Style,
     mounted: &[Mounted],
     refit: Option<crate::client_render::gui::RefitCamera>,
     text_show: Option<&std::collections::HashMap<String, crate::client_render::display_data::TextShowEntry>>,
@@ -815,8 +818,11 @@ pub fn render_first_person_gun(
 
     let hip_drop: f32 = mounted.iter().map(|m| m.hip_drop).sum();
     // Quaternion SLERP for view rotations (`MathUtil.applyMatrixLerp` in `FirstPersonRenderGunEvent.java:204,218-219`).
-    let view_pos = lerp3(idle_pos, iron_pos, ads);
-    let view_rot = slerp_euler_zyx_deg(idle_rot, iron_rot, ads);
+    // Each axis goes its own way there, by the gun's `ads_path`.
+    let (way, turn) = style.way(ads);
+    let view_pos: [f32; 3] =
+        std::array::from_fn(|i| idle_pos[i] + (iron_pos[i] - idle_pos[i]) * way[i]);
+    let view_rot = slerp_euler_zyx_deg(idle_rot, iron_rot, turn);
     // The refit screen looks at the gun from the model's own cameras.
     let refit_w = refit.as_ref().map_or(0.0, |c| c.weight.clamp(0.0, 1.0));
     let (view_pos, view_rot) = match refit {
@@ -833,7 +839,7 @@ pub fn render_first_person_gun(
         None => (view_pos, view_rot),
     };
     // Match `FirstPersonRenderGunEvent.java:220-221`: apply `hip_drop * (1 - ads)` AFTER refit lerp.
-    let view_pos = [view_pos[0], view_pos[1] + hip_drop * (1.0 - ads), view_pos[2]];
+    let view_pos = [view_pos[0], view_pos[1] + hip_drop * (1.0 - way[1]), view_pos[2]];
 
     let live_motion = 1.0 - refit_w;
     // Match `AnimateGeoItemRenderer.java:131-165`: `camera` bone only binds rotation (never position).

@@ -296,6 +296,9 @@ pub trait DamageTargetBackend {
     /// Ignites `target_id` for `ticks` ticks when incendiary ammo hits (`EntityKineticBullet.java:406`).
     fn ignite_entity(&mut self, target_id: i64, ticks: u32);
 
+    /// A round is about to hurt `target_id`: where it meets it, and how it flies.
+    fn round_meets(&mut self, _target_id: i64, _at: [f64; 3], _velocity: [f64; 3]) {}
+
     /// Deals `amount` of `damage_type` to `target_id`, returning `true` if accepted.
     fn hurt_entity(
         &mut self,

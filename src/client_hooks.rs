@@ -90,7 +90,7 @@ impl TaczMod {
         };
         if show_hint {
             let msg = format!(
-                "[TaCZ] Папка ганпаков '{}' пуста. Выполните `/tacz download_default` для автоматической загрузки стандартного ганпака TaCZ или поместите свой .zip в эту папку.",
+                "[TaCZ] The gun pack folder '{}' is empty. Run `/tacz download_default` to download the default pack, or put one there.",
                 tacz_dir.display()
             );
             let _ = host.chat_line(Text::literal(msg));
@@ -822,6 +822,7 @@ impl TaczMod {
                     cr_ref.cached_arm_skin.as_ref().map(|(s, slim)| (s.as_str(), *slim)),
                     None,
                     fov_s,
+                    &crate::client_render::ads::Style::default(),
                     &cr_ref.putting_away_mounted,
                     None,
                     None,
@@ -1031,9 +1032,10 @@ impl TaczMod {
         }
         let aim_fov = cr.cached_mounted.iter().find_map(|m| m.aim_fov);
         let fov_ads = if refit.is_some() { 0.0 } else { ads_linear };
+        let style = cr.assets.ads_style(gun_disp.as_deref());
         let fov_scale = hand_fov_scale(
             gun_disp.as_ref().map(|d| (d.model_fov, aim_fov.unwrap_or(d.zoom_model_fov))),
-            fov_ads,
+            style.model_fov(fov_ads),
         );
         if let Some(baked) = cr.get_or_bake_gun_model(&store, &item.gun_id).cloned() {
             cr.anim_fsm.bind_model(&baked);
@@ -1065,6 +1067,7 @@ impl TaczMod {
                 arm_skin,
                 flash_tex,
                 fov_scale,
+                &style,
                 &cr_ref.cached_mounted,
                 refit,
                 gun_disp.as_ref().map(|d| &d.text_show),
@@ -1347,10 +1350,19 @@ impl TaczMod {
             cr.last_world_fov_deg = event.degrees;
         } else {
             crate::client_render::pip_scope::clear_camera_request();
-            let target_fov = compute_gun_fov(event.degrees, zoom, ads);
+            let style = {
+                let disp = cr
+                    .last_held_gun
+                    .as_ref()
+                    .and_then(|id| cr.assets.resolve_gun_display(&store, id));
+                cr.assets.ads_style(disp.map(|d| d.as_ref()))
+            };
+            let target_fov = compute_gun_fov(event.degrees, zoom, ads, &style);
             let dt = cr.last_dt.clamp(0.001, 0.05);
             let smoothed = cr.world_fov_dynamics.update(dt, target_fov);
-            event.degrees = if smoothed.is_finite() { smoothed.clamp(1.0, 179.0) } else { target_fov };
+            event.degrees = if !style.world_smooth() {
+                target_fov
+            } else if smoothed.is_finite() { smoothed.clamp(1.0, 179.0) } else { target_fov };
             cr.last_world_fov_deg = event.degrees;
         }
     }
@@ -1451,10 +1463,92 @@ impl TaczMod {
         event.angles.left = left;
     }
 
+    /// The guns a player isn't holding: in the other hand, and those of their hotbar, which only
+    /// their own client knows.
+    fn render_guns_on_body(&self, host: &dyn ClientHost, event: &mut RenderPlayerPostEvent<'_>) {
+        let Some(gun_key) = self.gun_item_key.get().copied() else {
+            return;
+        };
+        let id = event.player.id;
+        let mut guns: Vec<(Option<usize>, ItemStack)> = Vec::new();
+        let off = host
+            .entity(id)
+            .and_then(|e| host.living(e))
+            .and_then(|l| l.hand_item(host, Hand::Off));
+        guns.extend(off.map(|s| (None, s)));
+        if event.who.local
+            && let Some(player) = host.local_player()
+        {
+            let held = player.selected_slot(host);
+            let slots = player.inventory_slots(host).unwrap_or_default();
+            guns.extend(
+                slots
+                    .into_iter()
+                    .map(|(slot, s)| (slot as usize, s))
+                    .filter(|(slot, _)| *slot < 9 && Some(*slot) != held)
+                    .map(|(slot, s)| (Some(slot), s)),
+            );
+        }
+        guns.retain(|(_, s)| s.item() == gun_key);
+        if guns.is_empty() {
+            return;
+        }
+        let store = self.runtime.store.load_full();
+        let Ok(mut cr) = self.runtime.client_render.lock() else {
+            return;
+        };
+        for (slot, stack) in guns {
+            let Some(item) = GunItemState::read_from_stack(&stack) else {
+                continue;
+            };
+            let Some((place, fixed)) = cr
+                .assets
+                .resolve_gun_display(&store, &item.gun_id)
+                .and_then(|d| {
+                    let place = match slot {
+                        Some(n) => *d.hotbar_show.get(&n.to_string())?,
+                        None => d.offhand_show.unwrap_or_default(),
+                    };
+                    Some((place, d.transform.scale.fixed))
+                })
+            else {
+                continue;
+            };
+            let Some(sprite) = cr.resolve_remote_gun_sprite(&store, &item.gun_id) else {
+                continue;
+            };
+            let Some(model) = cr.get_or_bake_gun_model(&store, &item.gun_id).cloned() else {
+                continue;
+            };
+            // Kept beside the held guns' own, under a number no entity has.
+            let key = id | (slot.map_or(1, |n| n as u32 + 2)) << 27;
+            let made = cr.uploaded_textures_gen;
+            let known = cr
+                .remote_mounted_cache
+                .get(&key)
+                .is_some_and(|(k, _)| crate::client_render::mounted_key_matches(k, &item, made));
+            if !known {
+                let built = crate::client_render::mounted::mounted_on(&mut cr, &store, &item);
+                let of = crate::client_render::make_mounted_key(&item, made);
+                cr.remote_mounted_cache.insert(key, (of, built));
+            }
+            crate::client_render::third_person::render_gun_on_body(
+                event.draw,
+                &model,
+                &sprite,
+                &place,
+                fixed,
+                item.ammo_count,
+                &cr.remote_mounted_cache[&key].1,
+            );
+        }
+    }
+
     pub(crate) fn on_render_player_post(&self, host: &dyn ClientHost, event: &mut RenderPlayerPostEvent<'_>) {
         let Some(parts) = event.parts else {
             return;
         };
+        self.render_guns_on_body(host, event);
         let store = self.runtime.store.load_full();
         let Ok(mut cr) = self.runtime.client_render.lock() else {
             return;

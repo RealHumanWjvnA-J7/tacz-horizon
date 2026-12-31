@@ -118,6 +118,101 @@ fn every_reference_gun_state_machine_runs() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// Every action a player has, on every gun, in every stage of ammunition: no script may fail.
+#[test]
+fn every_reference_gun_survives_every_action() {
+    let Some(dir) = crate::gunpack::installer::ref_tacz_dir() else {
+        return;
+    };
+    let store = GunPackStore::load_from_dir(&dir, &Version::parse("1.21.1").unwrap()).unwrap();
+    let mut assets = ClientAssetStore::default();
+    assets.load_from_dir(&dir);
+    let scripts = load_scripts(&dir);
+    let mut failures = std::collections::BTreeSet::new();
+    for gun_id in store.guns_index.keys() {
+        let Some(disp) = assets.resolve_gun_display(&store, gun_id).cloned() else { continue };
+        let entry = disp
+            .state_machine
+            .clone()
+            .unwrap_or_else(|| ResourceId::parse("tacz:default_state_machine").unwrap());
+        let lengths =
+            clip_lengths(&mut assets, disp.animation.as_ref(), disp.use_default_animation.as_deref());
+        let params = disp.state_machine_param.clone().unwrap_or_default();
+        for (ammo, barrel, mode, scope) in
+            [(0, false, 1, false), (3, true, 0, true), (30, true, 2, false), (1, false, 1, true)]
+        {
+            let env = |ammo: i64, stage: i64, aim: f64| SmEnv {
+                fire_mode: mode,
+                ammo,
+                max_ammo: 30,
+                bullet_in_barrel: barrel,
+                has_ammo_to_consume: true,
+                put_away_time: 0.5,
+                on_ground: true,
+                aiming: aim > 0.0,
+                aim_progress: aim,
+                reload_state: stage,
+                mag_ext: i64::from(scope),
+                now_ms: 100_000.0,
+                last_shoot_ms: 99_950.0,
+                shoot_interval_ms: 100.0,
+                attachments: if scope {
+                    vec![("SCOPE".into(), "tacz:sight_uh1".into())]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            };
+            let first = env(ammo, 0, 0.0);
+            let mut sm = match AnimSm::new(&scripts, &entry, lengths.clone(), &params, &first) {
+                Ok(sm) => sm,
+                Err(e) => {
+                    failures.insert(format!("{gun_id}: load: {e}"));
+                    continue;
+                }
+            };
+            for (input, frames, stage, aim) in [
+                ("draw", 40, 0, 0.0),
+                ("idle", 5, 0, 0.0),
+                ("shoot", 6, 0, 0.0),
+                ("shoot", 6, 0, 1.0),
+                ("bolt", 30, 0, 0.0),
+                ("walk", 10, 0, 0.0),
+                ("run", 10, 0, 0.0),
+                ("idle", 5, 0, 0.0),
+                ("reload", 150, if ammo == 0 { 3 } else { 1 }, 0.0),
+                ("cancel_reload", 60, if ammo == 0 { 4 } else { 2 }, 0.0),
+                ("idle", 20, 0, 0.0),
+                ("inspect", 60, 0, 0.0),
+                ("fire_select", 10, 0, 0.0),
+                ("bayonet_muzzle", 20, 0, 0.0),
+                ("bayonet_stock", 20, 0, 0.0),
+                ("bayonet_push", 20, 0, 0.0),
+                ("put_away", 20, 0, 0.0),
+            ] {
+                let mut have = ammo;
+                sm.set_env(&env(have, stage, aim));
+                if let Err(e) = sm.trigger(input) {
+                    failures.insert(format!("{gun_id}: {input}: {e}"));
+                }
+                for f in 0..frames {
+                    // Rounds go in one by one meanwhile.
+                    if input == "reload" && f % 20 == 19 {
+                        have += 1;
+                        sm.set_env(&env(have, stage, aim));
+                    }
+                    if let Err(e) = sm.update(1.0 / 30.0) {
+                        failures.insert(format!("{gun_id}: during {input}: {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let all: Vec<_> = failures.into_iter().collect();
+    assert!(all.is_empty(), "{} failures:\n{}", all.len(), all.join("\n"));
+}
+
 #[test]
 fn debug_one_gun() {
     let Some(dir) = crate::gunpack::installer::ref_tacz_dir() else {

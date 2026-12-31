@@ -53,14 +53,13 @@ pub fn magnification_to_fov(base_fov_deg: f32, magnification: f32) -> f32 {
 
 /// Computes the interpolated world FOV while aiming with a firearm, matching TaCZ
 /// `CameraSetupEvent.applyScopeMagnification` (`getFovProgress` uses `Easing.easeInExpo`).
-pub fn compute_gun_fov(base_fov_deg: f32, zoom: f32, ads_progress: f32) -> f32 {
+pub fn compute_gun_fov(base_fov_deg: f32, zoom: f32, ads_progress: f32, style: &super::ads::Style) -> f32 {
     let ads = ads_progress.clamp(0.0, 1.0);
     if ads <= 0.001 || zoom <= 1.001 {
         return base_fov_deg;
     }
-    let eased = ease_in_expo(ads);
-    let mag = 1.0 + (zoom.max(1.0) - 1.0) * eased;
-    magnification_to_fov(base_fov_deg, mag)
+    let mag = 1.0 + (zoom.max(1.0) - 1.0) * style.world_fov(ads);
+    magnification_to_fov(base_fov_deg, mag.max(0.1))
 }
 
 /// Default `ZoomConfig.SCREEN_DISTANCE_COEFFICIENT` (MDV133).
@@ -166,10 +165,10 @@ mod tests {
         assert_eq!(ease_in_expo(0.0), 0.0);
         assert_eq!(ease_in_expo(1.0), 1.0);
         assert!((ease_in_expo(0.5) - 2f32.powf(-5.0)).abs() < 1e-6);
-        let fov_half = compute_gun_fov(70.0, 4.0, 0.5);
+        let fov_half = compute_gun_fov(70.0, 4.0, 0.5, &Default::default());
         // With easeInExpo(0.5)=0.03125, FOV stays close to hipfire early in the transition.
         assert!(fov_half > 64.0 && fov_half < 70.0, "expected easeInExpo FOV > 64, got {fov_half}");
-        let fov_full = compute_gun_fov(70.0, 4.0, 1.0);
+        let fov_full = compute_gun_fov(70.0, 4.0, 1.0, &Default::default());
         assert!((fov_full - magnification_to_fov(70.0, 4.0)).abs() < 1e-4);
     }
 }

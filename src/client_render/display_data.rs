@@ -213,6 +213,11 @@ pub struct GunAmmoDisplay {
 /// Entry from `assets/<ns>/display/guns/<id>.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GunDisplay {
+    /// The way it comes up to the eye: a preset's name, or curves of its own.
+    #[serde(default)]
+    pub ads_preset: Option<ResourceId>,
+    #[serde(flatten)]
+    pub ads: super::ads::Style,
     #[serde(default)]
     pub model: Option<ResourceId>,
     #[serde(default)]
@@ -252,6 +257,11 @@ pub struct GunDisplay {
     /// The simpler model and its texture.
     #[serde(default)]
     pub lod: Option<LodDisplay>,
+    /// Where it hangs on its owner while in the other hand, and in the hotbar by its slot.
+    #[serde(default)]
+    pub offhand_show: Option<BodyPlace>,
+    #[serde(default)]
+    pub hotbar_show: HashMap<String, BodyPlace>,
     #[serde(default)]
     pub text_show: HashMap<String, TextShowEntry>,
     #[serde(default, deserialize_with = "lenient_sounds")]
@@ -300,6 +310,24 @@ impl RangefinderConfig {
         };
         let hex = raw.trim().trim_start_matches('#').trim_start_matches("0x").trim_start_matches("0X");
         0xFF00_0000 | (u32::from_str_radix(hex, 16).unwrap_or(0xFFFFFF) & 0xFFFFFF)
+    }
+}
+
+/// A place on the player's body (`LayerGunShow.java`): texels from the feet, degrees, and a size.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BodyPlace {
+    pub pos: [f32; 3],
+    pub rotate: [f32; 3],
+    pub scale: [f32; 3],
+}
+impl Default for BodyPlace {
+    fn default() -> Self {
+        Self {
+            pos: [-2.0, 20.0, 4.0],
+            rotate: [0.0, 0.0, -30.0],
+            scale: [0.6; 3],
+        }
     }
 }
 
@@ -491,6 +519,12 @@ impl Default for LaserConfig {
 /// Entry from `assets/<ns>/display/attachments/<id>.json`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AttachmentDisplay {
+    /// How much further out a muzzle device has its flash, in texels.
+    #[serde(default)]
+    pub muzzle_flash_offset: f32,
+    /// Off, the gun's own muzzle is hidden under the device.
+    #[serde(default)]
+    pub show_muzzle: bool,
     #[serde(default)]
     pub model: Option<ResourceId>,
     #[serde(default)]
@@ -620,6 +654,7 @@ pub struct DecodedSound {
 #[derive(Default)]
 pub struct ClientAssetStore {
     pub gun_displays: HashMap<ResourceId, std::sync::Arc<GunDisplay>>,
+    ads_presets: HashMap<ResourceId, super::ads::Style>,
     pub ammo_displays: HashMap<ResourceId, AmmoDisplay>,
     pub attachment_displays: HashMap<ResourceId, AttachmentDisplay>,
     /// Raw `assets/<ns>/scripts/*.lua` animation state machine sources.
@@ -640,6 +675,9 @@ pub struct ClientAssetStore {
 }
 
 fn needs_eager_bytes(rel_slash: &str) -> bool {
+    if rel_slash.starts_with("ads_presets/") {
+        return true;
+    }
     (rel_slash.starts_with("display/") && rel_slash.ends_with(".json"))
         || (rel_slash.starts_with("particle_definitions/")
             && rel_slash.ends_with(".particle.json"))
@@ -663,6 +701,7 @@ impl ClientAssetStore {
     /// `tacz/custom/<pack>/`), and `.zip` archives (with overlays) in unified override order.
     pub fn load_from_dir(&mut self, tacz_dir: &Path) {
         self.gun_displays.clear();
+        self.ads_presets.clear();
         self.ammo_displays.clear();
         self.attachment_displays.clear();
         self.scripts.clear();
@@ -905,6 +944,16 @@ impl ClientAssetStore {
             }
             return;
         }
+        if let Some(sub) = rel_slash.strip_prefix("ads_presets/").and_then(|s| s.strip_suffix(".json")) {
+            if let Some(bytes) = eager_bytes
+                && let Ok(text) = std::str::from_utf8(bytes)
+                && let Ok(style) = from_jsonc_str::<super::ads::Style>(text)
+                && let Ok(id) = ResourceId::new(ns, sub)
+            {
+                self.ads_presets.insert(id, style);
+            }
+            return;
+        }
         if let Some(sub) = rel_slash.strip_prefix("display/ammo/").and_then(|s| s.strip_suffix(".json")) {
             if let Some(bytes) = eager_bytes
                 && let Ok(text) = std::str::from_utf8(bytes)
@@ -974,6 +1023,20 @@ impl ClientAssetStore {
                 self.sound_sources.insert(id, source);
             }
         }
+    }
+
+    /// How `display`'s gun comes up to the eye: by its own curves, else by its preset's, else by
+    /// `tacz:legacy`.
+    pub fn ads_style(&self, display: Option<&GunDisplay>) -> super::ads::Style {
+        let legacy = || {
+            let id = ResourceId::new("tacz", "legacy").ok()?;
+            self.ads_presets.get(&id).copied()
+        };
+        let preset = display
+            .and_then(|d| self.ads_presets.get(d.ads_preset.as_ref()?).copied())
+            .or_else(legacy)
+            .unwrap_or_default();
+        display.map_or(preset, |d| d.ads.or(preset))
     }
 
     /// Resolves a gun's display config using [`GunPackStore`] (`GunIndex.display`),

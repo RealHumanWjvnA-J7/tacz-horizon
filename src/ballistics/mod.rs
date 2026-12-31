@@ -277,6 +277,11 @@ impl BallisticsService {
                 is_void_damage: false,
             });
 
+            damage_backend.round_meets(
+                ent_hit.entity_id,
+                ent_hit.hit_pos,
+                std::array::from_fn(|i| seg_end[i] - seg_start[i]),
+            );
             let report = apply_two_phase_bullet_damage(
                 damage_backend,
                 ent_hit.entity_id,

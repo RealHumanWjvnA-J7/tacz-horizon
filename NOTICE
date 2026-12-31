@@ -42,3 +42,12 @@ Horizon's launcher. The source code in `src/` and the assets are unchanged.
 Revolvers (rhino357, taurus500, taurus943) fire: `src/gun_fsm/input.rs` and `src/client_hooks.rs`
 count the attack button as held when any of a tick's readings had it down, and a charged semi gun
 fires once a pull. The assets are unchanged.
+
+5. Changes in 0.2.0 (2026-12-31)
+--------------------------------
+Added: the gun packs' own server scripts (`src/gun_fsm/script.rs`); players' aiming, reload stage,
+bolt and crawling sent to clients; interrupting a round-by-round reload; continuous burst fire;
+recoil push; view limits while crawling; the packs' aiming curves (`src/client_render/ads.rs`);
+guns shown on the body; muzzle device flash offsets; TaCZ's damage types (`data/`); a bridge to
+Voxel Gore (`src/gore.rs`). Fixed: Lua errors were hidden, and sounds missing from a pack played a
+lever click. Commands answer in English. The assets are unchanged.

@@ -282,6 +282,42 @@ pub fn render_third_person_gun(
     draw.pop();
 }
 
+/// Renders a gun hung on its owner's body, by the model's `fixed` locator
+/// (`HumanoidOffhandRender.renderGunItem`).
+pub fn render_gun_on_body(
+    draw: &mut dyn BlockEntityDrawContext,
+    model: &BakedGeoModel,
+    sprite: &str,
+    place: &super::display_data::BodyPlace,
+    fixed_scale: [f32; 3],
+    ammo_count: u32,
+    mounted: &[Mounted],
+) {
+    draw.push();
+    let [px, py, pz] = place.pos;
+    draw.translate(humanoid_pivot_to_player_draw(-px, 24.0 - py, pz));
+    // The layer draws in the player model's own frame, which is upside down and faces back.
+    draw.rotate_about([0.0, 1.0, 0.0], 180.0, [0.0; 3]);
+    draw.scale(place.scale.map(|s| s * PLAYER_MODEL_SCALE));
+    let [rx, ry, rz] = place.rotate;
+    draw.rotate_about([0.0, 0.0, 1.0], rz, [0.0; 3]);
+    draw.rotate_about([0.0, 1.0, 0.0], ry, [0.0; 3]);
+    draw.rotate_about([1.0, 0.0, 0.0], rx, [0.0; 3]);
+    draw.scale(fixed_scale);
+    if let Some(at) = model.bones.iter().find(|b| b.name.eq_ignore_ascii_case("fixed")) {
+        // Back from where the locator stands and how it is turned.
+        let [bx, by, bz] = at.bind_rotation;
+        draw.rotate_about([1.0, 0.0, 0.0], bx, [0.0; 3]);
+        draw.rotate_about([0.0, 1.0, 0.0], by, [0.0; 3]);
+        draw.rotate_about([0.0, 0.0, 1.0], -bz, [0.0; 3]);
+        draw.translate(to_horizon_pos(at.pivot).map(|v| -v));
+    }
+    for &root in &model.root_bones {
+        draw_tp_bone_recursive(draw, model, root, sprite, ammo_count, false, mounted);
+    }
+    draw.pop();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +390,102 @@ mod tests {
         assert!(p[0] < -0.25 && p[0] > -0.35, "right arm must sit on -X side: {p:?}");
         assert!(p[1] > 1.25 && p[1] < 1.40, "shoulder height near 1.29 blocks: {p:?}");
         assert!(p[2].abs() < 1e-6);
+    }
+
+    /// Follows where a draw context has been moved to, and notes each part's corners.
+    struct Tracker {
+        at: Vec<[[f32; 4]; 3]>,
+        seen: Vec<[f32; 3]>,
+    }
+    impl Tracker {
+        fn apply(m: &[[f32; 4]; 3], v: [f32; 3]) -> [f32; 3] {
+            std::array::from_fn(|r| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2] + m[r][3])
+        }
+        fn then(&mut self, o: [[f32; 4]; 3]) {
+            let m = self.at.last_mut().unwrap();
+            let col = |c: usize| [o[0][c], o[1][c], o[2][c]];
+            let zero = Self::apply(m, [0.0; 3]);
+            let mut n = [[0.0; 4]; 3];
+            for c in 0..4 {
+                let v = Self::apply(m, col(c));
+                for r in 0..3 {
+                    n[r][c] = if c < 3 { v[r] - zero[r] } else { v[r] };
+                }
+            }
+            *m = n;
+        }
+    }
+    impl BlockEntityDrawContext for Tracker {
+        fn push(&mut self) {
+            self.at.push(*self.at.last().unwrap());
+        }
+        fn pop(&mut self) {
+            self.at.pop();
+        }
+        fn translate(&mut self, [x, y, z]: [f32; 3]) {
+            self.then([[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, y], [0.0, 0.0, 1.0, z]]);
+        }
+        fn rotate_about(&mut self, axis: [f32; 3], degrees: f32, p: [f32; 3]) {
+            let (s, c) = degrees.to_radians().sin_cos();
+            let a = (0..3).find(|&i| axis[i] != 0.0).unwrap();
+            let (b, d) = ((a + 1) % 3, (a + 2) % 3);
+            let mut m = [[0.0; 4]; 3];
+            m[a][a] = 1.0;
+            (m[b][b], m[b][d], m[d][b], m[d][d]) = (c, -s, s, c);
+            for r in 0..3 {
+                m[r][3] = p[r] - (0..3).map(|k| m[r][k] * p[k]).sum::<f32>();
+            }
+            self.then(m);
+        }
+        fn scale(&mut self, [x, y, z]: [f32; 3]) {
+            self.then([[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, z, 0.0]]);
+        }
+        fn light(&self) -> u32 {
+            0
+        }
+        fn set_light(&mut self, _: u32) {}
+        fn quad(&mut self, _: &str, _: [[f32; 3]; 4], _: [f32; 4], _: u32) -> bool {
+            true
+        }
+        fn model_part(&mut self, part: &mod_api::ModelPart, _: &str, _: u32) -> bool {
+            let m = *self.at.last().unwrap();
+            for v in part.polygons.iter().flat_map(|p| &p.vertices) {
+                self.seen.push(Self::apply(&m, v.pos.map(|x| x / 16.0)));
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn the_real_guns_hang_on_the_body_and_not_beside_it() {
+        let Some(dir) = crate::gunpack::installer::ref_tacz_dir() else {
+            return;
+        };
+        let mut assets = crate::client_render::display_data::ClientAssetStore::default();
+        assets.load_from_dir(&dir);
+        let mut tried = 0;
+        for (id, disp) in assets.gun_displays.clone() {
+            let model = disp.model.as_ref().and_then(|m| assets.read_geo_json(m));
+            let Some(model) = model.and_then(|t| {
+                let geo = crate::client_render::bedrock_geo::parse_bedrock_geo(&t).ok()?;
+                Some(crate::client_render::bedrock_geo::bake_model(&geo))
+            }) else {
+                continue;
+            };
+            for place in disp.hotbar_show.values().chain(&disp.offhand_show) {
+                let start = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+                let mut t = Tracker { at: vec![start], seen: Vec::new() };
+                let fixed = disp.transform.scale.fixed;
+                render_gun_on_body(&mut t, &model, "gun", place, fixed, 0, &[]);
+                assert_eq!(t.at.len(), 1);
+                let n = t.seen.len() as f32;
+                let mid: [f32; 3] =
+                    std::array::from_fn(|a| t.seen.iter().map(|v| v[a]).sum::<f32>() / n);
+                let far = (mid[0].powi(2) + mid[2].powi(2)).sqrt();
+                assert!(far < 0.75 && (0.4..1.9).contains(&mid[1]), "{id}: around {mid:?}");
+                tried += 1;
+            }
+        }
+        assert!(tried > 60, "{tried} places");
     }
 }

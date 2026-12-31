@@ -1,6 +1,7 @@
 //! Module D (`client_render`): Bedrock Geo models, animations, 1st-person render,
 //! recoil/FOV, world effects, `GunHudOverlay`, sound manager, PiP scope, and workbench GUI.
 
+pub mod ads;
 pub mod anim_fsm;
 pub mod anim_sm;
 pub mod animation;
