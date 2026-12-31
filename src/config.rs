@@ -112,6 +112,9 @@ pub static ARMOR_IGNORE_MULTIPLIER: Number =
     Number::new("armor_ignore_base_multiplier", 1.0, 0.0, 5.0, 0.1, GUN);
 pub static BULLET_SPEED: Number = Number::new("global_speed_modifier", 2.0, 0.1, 20.0, 0.1, AMMO);
 
+/// How far shots from the hip stray: 1 is the packs' own spread, 0 none. Aimed shots don't change.
+pub static HIP_SPREAD: Number = Number::new("hip_fire_spread", 1.0, 0.0, 2.0, 0.1, GUN);
+
 const FLAGS: [&Flag; 24] = [
     &HOLD_TO_AIM, &AUTO_RELOAD, &GUN_HUD, &KILL_AMOUNT_ENABLE, &MUZZLE_SMOKE, &BULLET_TRACER,
     &HIT_PARTICLES, &CREATIVE_CONSUMES_AMMO, &AUTO_DOWNLOAD_DEFAULT_PACK, &ENABLE_CRAWL,
@@ -120,15 +123,25 @@ const FLAGS: [&Flag; 24] = [
     &IGNORE_TEAM_FRIENDLY_FIRE, &DEBUG_MODE, &OVERWRITE_PACK, &DEFAULT_TABLE_LIMIT,
     &SERVER_SHOOT_NETWORK_CHECK, &SERVER_SHOOT_COOLDOWN_CHECK,
 ];
-const NUMBERS: [&Number; 7] = [
+const NUMBERS: [&Number; 8] = [
     &HIT_MARKER_START, &CROSSHAIR_TYPE, &KILL_AMOUNT_DURATION_SECOND, &DAMAGE_MULTIPLIER,
-    &HEADSHOT_MULTIPLIER, &ARMOR_IGNORE_MULTIPLIER, &BULLET_SPEED,
+    &HEADSHOT_MULTIPLIER, &ARMOR_IGNORE_MULTIPLIER, &BULLET_SPEED, &HIP_SPREAD,
 ];
 
 pub fn register(r: &mut dyn Registrar) {
-    let label = |key: &str| format!("tacz.config.{key}");
+    // The language files are TaCZ's and stay as they are, so an option of this port's own shows its
+    // plain name: a key without a translation is shown as it stands.
+    let label = |key: &str| match key {
+        "hip_fire_spread" => "Hip-fire spread".to_owned(),
+        _ => format!("tacz.config.{key}"),
+    };
     let mut add = |spec: SettingSpec, key: &str, category: &str| {
-        let tooltip = format!("tacz.config.{key}.desc");
+        let tooltip = match key {
+            "hip_fire_spread" => {
+                "How far shots stray when you aren't aiming: 1 is TaCZ's own, 0 is none".to_owned()
+            }
+            _ => format!("tacz.config.{key}.desc"),
+        };
         match r.register_setting(spec.tooltip(tooltip)) {
             Ok(()) => {
                 let _ = r.categorize_setting(key, category);

@@ -245,6 +245,7 @@ impl TaczMod {
 
         // Delayed-trigger / hammer-charge firing (e.g. `taurus500`, `rhino357`, `taurus943`).
         let mut pulled = false;
+        let wants_aim = self.client_input.lock().is_ok_and(|i| i.is_aiming);
         let (is_crawling_client, charging_active) = if let Ok(mut input) = self.client_input.lock() {
             if let Some(item) = held.as_ref()
                 && let Some(gd) = store.get_gun_data(&item.gun_id)
@@ -286,11 +287,14 @@ impl TaczMod {
                         input.last_charge_fire_ms = now;
                         input.charge_spent = true;
                         let client_ts = now.saturating_sub(input.base_timestamp_ms);
+                        let [yaw, pitch] = crate::gun_fsm::input::look_now(host, input.recoil_due);
                         let _ = net.c2s_shoot.send(
                             host,
                             &crate::network::packets::ClientMessagePlayerShoot {
                                 timestamp: client_ts,
                                 charge_progress: 1.0,
+                                yaw,
+                                pitch,
                             },
                         );
                     }
@@ -746,6 +750,35 @@ impl TaczMod {
             }
             cr.tick(Some(host), &store, now_millis());
             let _shoot_interval_adj = std::mem::take(&mut cr.anim_fsm.shoot_interval_adjust_ms);
+            // The button is still held after a gun was drawn or a reload ended the aim: it comes up again.
+            if config::HOLD_TO_AIM.get()
+                && !cr.is_aiming
+                && held.is_some()
+                && cr.putting_away.is_none()
+                && cr.anim_fsm.state == crate::client_render::anim_fsm::GunAnimState::Idle
+                && wants_aim
+            {
+                cr.is_aiming = true;
+                if let Some(net) = self.payloads.get() {
+                    let _ = net.c2s_aim.send(
+                        host,
+                        &crate::network::packets::ClientMessagePlayerAim { is_aim: true },
+                    );
+                }
+            }
+            // What this player sees and what the server spreads their shots by must not drift apart:
+            // a gun drawn late, or a bolt, can end the server's aim alone.
+            let told = self.runtime.remote_entity_data.lock().is_ok_and(|all| {
+                all.get(&(player.entity().id() as i32)).is_some_and(|d| d.aiming)
+            });
+            if cr.aim_sync.differs(cr.is_aiming, told)
+                && let Some(net) = self.payloads.get()
+            {
+                let _ = net.c2s_aim.send(
+                    host,
+                    &crate::network::packets::ClientMessagePlayerAim { is_aim: cr.is_aiming },
+                );
+            }
             // Apply real aim-moving camera recoil (1:1 with TaCZ `CameraSetupEvent.applyCameraRecoil`)
             // via `set_local_rotation` so both single-shot kick/recovery and sustained full-auto
             // climb move the actual player look angles smoothly without Distortion Effects scaling.

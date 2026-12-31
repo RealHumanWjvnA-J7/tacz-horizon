@@ -199,6 +199,7 @@ pub struct ClientRenderState {
     pub put_away_until_ms: i64,
     pub pending_draw_gun: Option<ResourceId>,
     pub is_aiming: bool,
+    pub aim_sync: crate::gun_fsm::input::AimSync,
     /// The player sprinted at the last tick.
     pub was_sprinting: bool,
     /// This reload was told to end early already.
@@ -334,6 +335,7 @@ impl Default for ClientRenderState {
             was_sprinting: false,
             reload_cancelled: false,
             is_aiming: false,
+            aim_sync: Default::default(),
             muzzle_flash_until_ms: 0,
             muzzle_light_until_ms: 0,
             last_world_fov_deg: 70.0,

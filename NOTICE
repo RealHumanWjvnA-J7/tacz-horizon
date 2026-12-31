@@ -61,3 +61,10 @@ players stand, and their shots, reloads and blows, are sent to those near them. 
 reload or a blow takes over from a shot's animation, and left-handed players hold guns mirrored. Fixed:
 other players' arms followed your own look, the minigun hung wrongly in the hand, a gun put away could
 stay in another player's hand, guns floated beside crawling players. The assets are unchanged.
+
+7. Changes in 0.3.1 (2026-12-31)
+--------------------------------
+Shots go where the crosshair is: each carries the look it was fired with (`src/network/packets.rs`),
+where the server used to take the last one it had heard of; bullets no longer drift with their
+shooter's own movement and start at the eye; an aim the server lost is told again. Added: a "Hip-fire
+spread" option. The assets are unchanged.

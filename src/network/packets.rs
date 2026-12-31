@@ -38,6 +38,9 @@ pub const ID_BIDI_SYNC_BASE_TIMESTAMP: &str = "tacz:sync_base_timestamp";
 pub struct ClientMessagePlayerShoot {
     pub timestamp: i64,
     pub charge_progress: f32,
+    /// Where the shooter looked as they fired. The game tells the server of a turn only after this.
+    pub yaw: f32,
+    pub pitch: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
@@ -199,6 +202,8 @@ mod tests {
         assert_roundtrip(ClientMessagePlayerShoot {
             timestamp: 123_456,
             charge_progress: 0.75,
+            yaw: -170.5,
+            pitch: 12.25,
         });
         assert_roundtrip(ClientMessageReloadGun { timestamp: 987_654 });
         assert_roundtrip(ClientMessageCancelReload);

@@ -35,6 +35,8 @@ pub struct BulletSpawnSpec {
     pub pierce: u32,
     /// TaCZ inaccuracy of the shooter's current stance.
     pub spread: f32,
+    /// Fired down the sights.
+    pub aimed: bool,
     pub damage_adjust: Vec<crate::gunpack::gun_data::DistanceDamagePair>,
     pub effective_range: f32,
     pub is_silenced: bool,
@@ -439,6 +441,7 @@ pub(crate) fn build_shot_outputs(
         head_shot_multiplier: cache.head_shot_multiplier,
         pierce: cache.pierce,
         spread,
+        aimed: state.aiming_progress >= 1.0,
         damage_adjust: cache.damage_adjust.clone(),
         effective_range: cache.effective_range,
         is_silenced: cache.use_silence_sound,

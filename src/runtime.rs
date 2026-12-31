@@ -168,6 +168,8 @@ pub struct TaczRuntime {
     player_entity_key: OnceLock<Option<mod_api::EntityTypeKey>>,
     pub target_carts: Mutex<Vec<crate::props::TrackedCart>>,
     pub remote_entity_data: Mutex<HashMap<i32, RemoteEntityData>>,
+    /// Where whoever is shooting this moment looks, by their own word.
+    shot_looks: Mutex<HashMap<PlayerRef, [f32; 2]>>,
     /// What players did that their pose hasn't shown yet: who, what and when.
     pub player_actions: Mutex<Vec<(i32, Action, i64)>>,
     /// What each player's own state was when it was last told, and at which tick.
@@ -697,7 +699,8 @@ impl TaczRuntime {
             return;
         };
         let pos = entity.position(host).unwrap_or([0.0; 3]);
-        let rot = entity.rotation(host).unwrap_or([0.0, 0.0]);
+        let look = self.shot_looks.lock().ok().and_then(|l| l.get(&player).copied());
+        let rot = look.or_else(|| entity.rotation(host)).unwrap_or([0.0, 0.0]);
         if spec.recoil_push > 0.0 && entity.is_passenger(host) != Some(true) {
             let [yaw, pitch] = rot.map(|v| f64::from(v).to_radians());
             let back = -spec.recoil_push;
@@ -711,13 +714,6 @@ impl TaczRuntime {
             );
         }
         let eye = entity.eye_height(host).unwrap_or(1.62);
-        let vel = entity.velocity(host).unwrap_or([0.0; 3]);
-        let old_pos = self
-            .last_positions
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&player).copied())
-            .unwrap_or(pos);
         let root_vehicle_id = entity.root_vehicle(host).map(|v| v.id() as i64);
         let count = spec.bullet_amount.max(1);
         let interval = gun_data.bullet.tracer_count_interval;
@@ -736,7 +732,8 @@ impl TaczRuntime {
         } else {
             vec![false; count as usize]
         };
-        let deviation = crate::ballistics::bullet::INACCURACY_SCALE * spec.spread as f64;
+        let spread = spec.spread * if spec.aimed { 1.0 } else { crate::config::HIP_SPREAD.get() };
+        let deviation = crate::ballistics::bullet::INACCURACY_SCALE * spread as f64;
         let samples = (0..count)
             .map(|_| {
                 std::array::from_fn(|_| deviation * (self.next_rand() - self.next_rand()))
@@ -745,12 +742,16 @@ impl TaczRuntime {
         let launch = ShooterLaunchContext {
             owner_id: Some(OWNER_ENTITY_ID),
             root_vehicle_id,
-            old_pos,
+            // From the eye itself, not from half a tick behind it: the crosshair is there.
+            old_pos: pos,
             pos,
             eye_height: eye,
             pitch_deg: rot[1],
             yaw_deg: rot[0],
-            shooter_vel: vel,
+            // In the game TaCZ was made for, the server keeps next to no velocity for a player, so
+            // bullets go where they look. Here it knows how they move, and strafing or falling
+            // would bend every shot.
+            shooter_vel: [0.0; 3],
             on_ground: entity.on_ground(host).unwrap_or(true),
             spread_samples: samples,
             shot_damage_multiplier: crate::config::DAMAGE_MULTIPLIER.get(),
@@ -2187,7 +2188,16 @@ impl ExplosionWorldBackend for Explosion<'_, '_> {
 
 impl NetworkPacketDispatcher for TaczRuntime {
     fn on_c2s_shoot(&self, host: &mut dyn ServerHost, player: PlayerRef, msg: ClientMessagePlayerShoot) {
+        if msg.yaw.is_finite()
+            && msg.pitch.is_finite()
+            && let Ok(mut looks) = self.shot_looks.lock()
+        {
+            looks.insert(player, [msg.yaw, msg.pitch.clamp(-90.0, 90.0)]);
+        }
         self.on_shoot(host, player, msg.timestamp, msg.charge_progress);
+        if let Ok(mut looks) = self.shot_looks.lock() {
+            looks.remove(&player);
+        }
     }
 
     fn on_c2s_reload(&self, host: &mut dyn ServerHost, player: PlayerRef, _msg: ClientMessageReloadGun) {

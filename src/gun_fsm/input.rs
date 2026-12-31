@@ -40,6 +40,8 @@ pub const KEY_UNLOAD: &str = "unload";
 pub struct ClientGunInputState {
     pub base_timestamp_ms: i64,
     pub is_aiming: bool,
+    /// Pitch and yaw of recoil that the view already shows and the player isn't turned by yet.
+    pub recoil_due: (f32, f32),
     pub is_crawling: bool,
     pub attack_up_streak: u32,
     /// The attack button was down in any reading since the last client tick.
@@ -123,6 +125,31 @@ impl ClientGunInputState {
     }
 }
 
+/// Notices when the server has gone on for a while with another aim than the client shows.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AimSync {
+    ticks: u8,
+}
+impl AimSync {
+    /// Once a tick. True when it is time to tell the server again; that takes longer than an answer
+    /// to the first word does on a slow connection.
+    pub fn differs(&mut self, shown: bool, told: bool) -> bool {
+        self.ticks = if shown == told { 0 } else { self.ticks + 1 };
+        let again = self.ticks >= 8;
+        if again {
+            self.ticks = 0;
+        }
+        again
+    }
+}
+
+/// The yaw and pitch at the middle of this player's screen.
+pub fn look_now(host: &dyn ClientHost, recoil_due: (f32, f32)) -> [f32; 2] {
+    let player = host.local_player();
+    let [yaw, pitch] = player.and_then(|p| p.entity().rotation(host)).unwrap_or_default();
+    [yaw + recoil_due.1, (pitch + recoil_due.0).clamp(-90.0, 90.0)]
+}
+
 /// Intercepts vanilla attack/use clicks when holding a firearm, suppressing vanilla
 /// block digging / item use and dispatching C2S shoot & aim packets.
 pub fn handle_client_click_input(
@@ -196,11 +223,14 @@ pub fn handle_client_click_input(
         if trigger_shoot {
             input_state.last_auto_send_ms = now;
             let client_ts = now.saturating_sub(input_state.base_timestamp_ms);
+            let [yaw, pitch] = look_now(host, input_state.recoil_due);
             let _ = net.c2s_shoot.send(
                 host,
                 &ClientMessagePlayerShoot {
                     timestamp: client_ts,
                     charge_progress: 0.0,
+                    yaw,
+                    pitch,
                 },
             );
         }
@@ -329,6 +359,16 @@ pub fn poll_client_keybinds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_aim_is_told_again() {
+        let mut sync = AimSync::default();
+        assert!((0..7).all(|_| !sync.differs(true, false)));
+        assert!(sync.differs(true, false));
+        assert!((0..7).all(|_| !sync.differs(true, false)));
+        assert!(!sync.differs(true, true) && !sync.differs(true, false));
+    }
+
     use crate::gun_fsm::shoot::tick_charging;
     use crate::gunpack::gun_data::GunData;
 

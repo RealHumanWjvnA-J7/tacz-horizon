@@ -663,7 +663,9 @@ impl Hooks for TaczMod {
         event: &mut ClientClickInputEvent,
     ) -> Option<ClickInput> {
         let store = self.runtime.store.load_full();
+        let recoil_due = self.runtime.client_render.lock().ok()?.recoil.subtick_visual_offset();
         let mut input = self.client_input.lock().ok()?;
+        input.recoil_due = recoil_due;
         let prev_aim = input.is_aiming;
         let out = handle_client_click_input(
             host,
