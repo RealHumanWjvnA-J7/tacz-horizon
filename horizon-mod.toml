@@ -1,18 +1,18 @@
 id = "tacz"
 name = "Timeless and Classics Zero (Horizon Port)"
-version = "0.1.1"
+version = "0.1.2"
 description = "Unofficial native Horizon port of Timeless and Classics Zero (TaCZ 1.2.0)."
 authors = ["sivorytks", "Claude", "Gemini"]
 license = "GPL-3.0-only AND CC-BY-NC-ND-4.0"
-credits = "Unofficial native Horizon port of Timeless and Classics Zero (TaCZ) by MCModderAnchor (https://github.com/MCModderAnchor/TACZ). Code: GPL-3.0-only; bundled upstream TaCZ artwork/assets: CC BY-NC-ND 4.0 (see NOTICE). Ported by sivorytks with AI assistance from Claude (Anthropic) and Gemini (Google). Not affiliated with TaCZ."
+credits = "Unofficial native Horizon port of Timeless and Classics Zero (TaCZ) by MCModderAnchor (https://github.com/MCModderAnchor/TACZ). Code: GPL-3.0-only; bundled upstream TaCZ artwork/assets: CC BY-NC-ND 4.0 (see NOTICE). Ported by sivorytks with AI assistance from Claude (Anthropic) and Gemini (Google). 0.1.2 is a modified version: repinned to Horizon Nightly 2026-12-30 (66610a2) on 2026-12-31, with no change to the code or the assets. Not affiliated with TaCZ."
 api = "0.2"
 side = "both"
 capabilities = ["registries"]
 
-# Pinned to Horizon Nightly 2026-12-20 (sdk-c666da0ce8ba97d5542e9d321d40f9df10455e29)
+# Pinned to Horizon Nightly 2026-12-30 (sdk-66610a21ef0f07dd79a9c333f58d96a10c3b4186)
 [native]
-game = "26.3"
-horizon = "c666da0ce8ba97d5542e9d321d40f9df10455e29"
+game = "26.4.1"
+horizon = "66610a21ef0f07dd79a9c333f58d96a10c3b4186"
 mixins = "4b21053b491513f3991272cca1898e39889de06c"
 
 [[native.mixin]]

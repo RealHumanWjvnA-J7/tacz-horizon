@@ -37,7 +37,7 @@
 Only **one file (`tacz.hmod`)** is needed:
 
 1. Download **`tacz.hmod`** from the [Releases](../../releases) page.
-2. Add `tacz.hmod` to your Horizon instance (**Horizon Nightly `2026-12-20` / `c666da0`**).
+2. Add `tacz.hmod` to your Horizon instance (**Horizon Nightly `2026-12-30` / `66610a2`**).
 3. Click **Build and play** in Horizon Launcher.
 4. **Automatic default gunpack setup:** On first launch, `tacz.hmod` automatically installs the official **`tacz_default_gun`** gunpack into `<instance>/tacz/tacz_default_gun/` (reusing a local TaCZ 1.2.0 `.jar` if found in Modrinth/CurseForge/Downloads, or downloading it from the official Modrinth API). No external scripts or manual extraction are required.
 5. **Custom gunpacks:** Drop any compatible TaCZ gunpack folder or `.zip` into `<instance>/tacz/` and run `/tacz reload`, then press `F3+T` so the new textures and icons get into the game atlas.
