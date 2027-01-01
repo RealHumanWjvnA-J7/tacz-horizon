@@ -37,7 +37,7 @@ use crate::gun_fsm::service::{BulletSpawnSpec, FsmOutput, GunFsmService};
 use crate::gun_fsm::shoot::{ShootResult, get_draw_cooldown_ms, get_shoot_cooldown_ms_with_heat};
 use crate::gun_fsm::shooter_state::{ReloadState, ShooterState};
 use crate::gun_fsm::speed_modifier::{
-    DEFAULT_WEIGHT_SPEED_MULTIPLIER, EXTRA_SPEED_MODIFIER_ID, MOVEMENT_SPEED_ATTRIBUTE,
+    EXTRA_SPEED_MODIFIER_ID, MOVEMENT_SPEED_ATTRIBUTE,
     SpeedModifierPlan, WEIGHT_SPEED_MODIFIER_ID, compute_speed_modifiers, needs_modifier_update,
 };
 use crate::gunpack::ResourceId;
@@ -728,11 +728,11 @@ impl TaczRuntime {
             && !player.is_spectator(host).unwrap_or(false)
         {
             let neutral_radius = crate::ballistics::damage::gun_sound_anger_radius(
-                crate::config::DEFAULT_GUN_SOUND_NEUTRAL_MOB_ANGER_DISTANCE,
+                crate::config::NEUTRAL_ANGER_DISTANCE.int(),
                 gun_data.fire_sound.fire_multiplier,
             );
             let hostile_radius = crate::ballistics::damage::gun_sound_anger_radius(
-                crate::config::DEFAULT_GUN_SOUND_HOSTILE_MOB_ANGER_DISTANCE,
+                crate::config::HOSTILE_ANGER_DISTANCE.int(),
                 gun_data.fire_sound.fire_multiplier,
             );
             let max_radius = neutral_radius.max(hostile_radius);
@@ -937,7 +937,7 @@ impl TaczRuntime {
                 let plan = compute_speed_modifiers(
                     Some(cache),
                     Some(state),
-                    DEFAULT_WEIGHT_SPEED_MULTIPLIER,
+                    f64::from(crate::config::WEIGHT_SPEED.get()),
                 );
                 let shown = RemoteEntityData {
                     aiming: state.is_aiming,
@@ -1481,7 +1481,7 @@ impl TaczRuntime {
                             bullet_id: b.bullet_id as i32,
                             incendiary,
                         };
-                        let reach = f64::from(crate::config::DEFAULT_BULLET_HIT_BLOCK_EFFECT_SEND_DISTANCE);
+                        let reach = f64::from(crate::config::HIT_EFFECT_DISTANCE.get());
                         if let Some(net) = self.payloads.get() {
                             for p in crate::strike::near(host, b.level, hit_pos, reach, owner_player) {
                                 let _ = net.s2c_bullet_hit_block.send(host, p, &word);
@@ -1848,10 +1848,9 @@ pub static LAVA_PARTICLE: std::sync::OnceLock<mod_api::ParticleKey> = std::sync:
 pub static TRAIL_PARTICLES: std::sync::OnceLock<HashMap<String, mod_api::ParticleKey>> =
     std::sync::OnceLock::new();
 
-/// Vanilla explosion sound and emitter particle filtered by `EXPLOSIVE_AMMO_VISIBLE_DISTANCE` (192).
+/// Vanilla explosion sound and emitter particle filtered by how far off it may be seen.
 fn explosion_effects(host: &mut dyn ServerHost, level: LevelRef, at: [f64; 3]) {
-    let max_d_sq = crate::config::EXPLOSIVE_AMMO_VISIBLE_DISTANCE
-        * crate::config::EXPLOSIVE_AMMO_VISIBLE_DISTANCE;
+    let max_d_sq = f64::from(crate::config::EXPLOSION_SEEN.get()).powi(2);
     let any_viewer = host.players().server_players().into_iter().any(|p| {
         p.entity()
             .position(host)
@@ -2113,6 +2112,7 @@ impl TaczRuntime {
                 interruptible,
                 position,
                 of.2,
+                entity,
             );
         }
     }

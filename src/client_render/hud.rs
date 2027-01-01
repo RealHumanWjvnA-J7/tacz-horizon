@@ -48,70 +48,11 @@ pub fn format_ammo_count(ammo: u32, max_ammo: u32, style: AmmoCountStyle) -> Str
         AmmoCountStyle::Percent => {
             let max = max_ammo.max(1);
             let pct = ((ammo as f32 / max as f32) * 100.0).round() as u32;
-            format!("{pct}%")
+            format!("{pct:03}%")
         }
     }
 }
 
-
-/// 5x7 bitmaps of Minecraft's default-font digits (and `%`), for text drawn at a fractional scale
-/// (`DrawContext::text` has no scale; the original HUD draws ammo at 1.5x and reserve at 0.75x).
-fn digit_rows(c: char) -> Option<[&'static str; 7]> {
-    Some(match c {
-        '0' => [".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###."],
-        '1' => ["..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."],
-        '2' => [".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####"],
-        '3' => [".###.", "#...#", "....#", "..##.", "....#", "#...#", ".###."],
-        '4' => ["...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."],
-        '5' => ["#####", "#....", "####.", "....#", "....#", "#...#", ".###."],
-        '6' => ["..##.", ".#...", "#....", "####.", "#...#", "#...#", ".###."],
-        '7' => ["#####", "....#", "...#.", "..#..", ".#...", ".#...", ".#..."],
-        '8' => [".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."],
-        '9' => [".###.", "#...#", "#...#", ".####", "....#", "...#.", ".##.."],
-        '%' => ["##..#", "##..#", "...#.", "..#..", ".#...", "#..##", "#..##"],
-        _ => return None,
-    })
-}
-
-fn draw_glyph_pass(draw: &mut dyn DrawContext, text: &str, x: f32, y: f32, scale: f32, argb: u32) {
-    let mut cx = x;
-    for ch in text.chars() {
-        if let Some(rows) = digit_rows(ch) {
-            for (ry, row) in rows.iter().enumerate() {
-                let mut run_start: Option<usize> = None;
-                let bytes = row.as_bytes();
-                for rx in 0..=bytes.len() {
-                    let on = rx < bytes.len() && bytes[rx] == b'#';
-                    match (on, run_start) {
-                        (true, None) => run_start = Some(rx),
-                        (false, Some(start)) => {
-                            draw.fill(
-                                [
-                                    cx + start as f32 * scale,
-                                    y + ry as f32 * scale,
-                                    (rx - start) as f32 * scale,
-                                    scale,
-                                ],
-                                argb,
-                            );
-                            run_start = None;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        cx += 6.0 * scale;
-    }
-}
-
-/// Draws digits at `scale` with the default font's drop shadow.
-pub fn draw_scaled_digits(draw: &mut dyn DrawContext, text: &str, x: f32, y: f32, scale: f32, argb: u32) {
-    let alpha = argb & 0xFF00_0000;
-    let shadow = alpha | ((argb & 0x00FC_FCFC) >> 2);
-    draw_glyph_pass(draw, text, x + scale, y + scale, scale, shadow);
-    draw_glyph_pass(draw, text, x, y, scale, argb);
-}
 
 /// Formats the reserve ammo count (`∞` when unlimited/creative, else 4-digit zero-padded).
 pub fn format_reserve_ammo(reserve: u32, infinite: bool) -> String {
@@ -129,6 +70,10 @@ pub struct GunHudDrawInput<'a> {
     pub max_ammo: u32,
     pub reserve: u32,
     pub infinite_reserve: bool,
+    /// It fires straight from the inventory.
+    pub from_inventory: bool,
+    /// Its ammo is counted on the gun and isn't real.
+    pub dummy: bool,
     pub ammo_style: AmmoCountStyle,
     pub fire_mode: FireMode,
     pub hud_sprite: Option<(&'a str, u32, u32)>,
@@ -138,134 +83,105 @@ pub struct GunHudDrawInput<'a> {
     pub overheated: bool,
     pub fire_mode_sprite: Option<(&'a str, u32, u32)>,
     pub heat_base_sprite: Option<(&'a str, u32, u32)>,
-    pub heat_bar_sprite: Option<(&'a str, u32, u32)>,
+    /// Client ticks, for what blinks.
+    pub ticks: u64,
+    /// How large the heat gauge is drawn: it grows with the heat.
+    pub heat_scale: f32,
 }
 
-/// Draws the original TaCZ `GunHudOverlay` 1-to-1 (no neon/gradient styling).
+/// `GunHudOverlay` and `HeatBarOverlay`.
 pub fn draw_gun_hud(draw: &mut dyn DrawContext, input: &GunHudDrawInput<'_>) {
     let [width, height] = draw.size();
     if width <= 0.0 || height <= 0.0 {
         return;
     }
+    let locked = input.has_heat && input.overheated;
+    draw.fill([width - 75.0, height - 43.0, 1.0, 18.0], 0xFFFF_FFFF);
 
-    // Vertical divider line at (width - 75, height - 43), 1x18 px, solid white
-    draw.fill([width - 75.0, height - 43.0, 1.0, 18.0], 0xFFFFFFFF);
-
-    // Current magazine ammo at (width - 70, height - 43), 1.5x scale (`%03d`).
-    let cur_str = format_ammo_count(input.ammo, input.max_ammo, input.ammo_style);
-    // Match `GunHudOverlay.java:66`: red only when `< 25%` AND `< 10` (or empty/overheated).
-    let low_ammo = input.ammo == 0
-        || (input.max_ammo > 0 && (input.ammo as f32) < (input.max_ammo as f32) * 0.25 && input.ammo < 10);
-    let heat_ratio = input.heat_ratio.clamp(0.0, 1.0);
-    let heat_color = |r: f32, over: bool| -> u32 {
-        if over {
-            0xFFFF5555
-        } else if r >= 0.75 {
-            0xFFFF8833
-        } else if r >= 0.45 {
-            0xFFFFFF55
-        } else {
-            0xFFFFFFFF
-        }
+    let count = input.ammo.min(9999);
+    let low = (count as f32) < input.max_ammo as f32 * 0.25 && count < 10;
+    let colour = match (low || locked, input.from_inventory, input.dummy) {
+        (true, ..) => 0xFFFF_5555,
+        (_, true, true) => 0xFF55_FFFF,
+        (_, true, false) => 0xFFFF_FF55,
+        _ => 0xFFFF_FFFF,
     };
-    let cur_color = if input.has_heat && (input.overheated || heat_ratio > 0.05) {
-        heat_color(heat_ratio, input.overheated)
-    } else if low_ammo {
-        0xFFFF5555
-    } else {
-        0xFFFFFFFF
-    };
-    draw_scaled_digits(draw, &cur_str, width - 70.0, height - 43.0, 1.5, cur_color);
-
-    // Reserve ammo (`%04d`, 0.8x scale, gray) to the right of the magazine count (`GunHudOverlay.java:100`).
-    let res_str = format_reserve_ammo(input.reserve, input.infinite_reserve);
-    let res_x = width - 68.0 + cur_str.chars().count() as f32 * 9.0;
-    if res_str.chars().all(|c| c.is_ascii_digit()) {
-        draw_scaled_digits(draw, &res_str, res_x, height - 43.0, 0.8, 0xFFAAAAAA);
-    } else {
-        draw.text(&res_str, [res_x, height - 43.0], 0xFFAAAAAA, false);
+    let text = format_ammo_count(count, input.max_ammo, input.ammo_style);
+    let wide = draw.text_width(&text) * 1.5;
+    draw.text_scaled(&text, [width - 70.0, height - 43.0], colour, false, 1.5);
+    if !input.from_inventory {
+        let left = format_reserve_ammo(input.reserve, input.infinite_reserve);
+        let colour = if input.dummy { 0xFF55_FFFF } else { 0xFFAA_AAAA };
+        draw.text_scaled(&left, [width - 68.0 + wide, height - 43.0], colour, false, 0.8);
     }
+    let version = concat!("26.4.1-", env!("CARGO_PKG_VERSION"));
+    draw.text_scaled(version, [width - 70.0, height - 29.0], 0xFFAA_AAAA, true, 0.5);
 
-    // Gun HUD silhouette texture at (width - 117, height - 44), 39x13 px
-    if let Some((sprite_id, tex_w, tex_h)) = input.hud_sprite {
-        let tint = if input.ammo == 0 && !input.has_hud_empty {
-            0xFFFF5555
-        } else {
-            0xFFFFFFFF
-        };
-        draw.sprite(
-            sprite_id,
-            [0.0, 0.0, tex_w as f32, tex_h as f32],
-            [width - 117.0, height - 44.0, 39.0, 13.0],
-            Some(tint),
-        );
+    if let Some((id, w, h)) = input.hud_sprite {
+        let red = (count == 0 || locked) && !input.has_hud_empty;
+        let tint = if red { 0xFFFF_4D4D } else { 0xFFFF_FFFF };
+        let at = [width - 117.0, height - 44.0, 39.0, 13.0];
+        draw.sprite(id, [0.0, 0.0, w as f32, h as f32], at, Some(tint));
     }
-
-    // Fire mode icon under the reserve count: original PNG sprite when uploaded, else procedural fallback.
-    let fx = res_x;
-    let white = 0xFFFFFFFF;
-    let drew_mode = input.fire_mode_sprite.is_some_and(|(id, tw, th)| {
-        draw.sprite(id, [0.0, 0.0, tw as f32, th as f32], [fx - 0.5, height - 38.0, 10.0, 10.0], Some(white))
-    });
-    if !drew_mode {
-        let fy = height - 43.0 + 8.4;
-        match input.fire_mode {
-            FireMode::Semi | FireMode::Unknown => {
-                draw.fill([fx + 1.0, fy, 5.0, 3.0], white);
-                draw.fill([fx, fy + 1.0, 7.0, 1.0], white);
-            }
-            FireMode::Auto => {
-                for i in 0..3 {
-                    draw.fill([fx + i as f32 * 3.0, fy, 2.0, 3.0], white);
-                }
-            }
-            FireMode::Burst => {
-                draw.fill([fx, fy + 2.0, 2.0, 1.0], white);
-                draw.fill([fx + 3.0, fy + 1.0, 2.0, 2.0], white);
-                draw.fill([fx + 6.0, fy, 2.0, 3.0], white);
-            }
-        }
+    if let Some((id, w, h)) = input.fire_mode_sprite {
+        let at = [(width - 68.5 + wide).floor(), height - 38.0, 10.0, 10.0];
+        draw.sprite(id, [0.0, 0.0, w as f32, h as f32], at, None);
     }
-
-    // Optional heat bar (only shown on weapons with heat enabled, matching TaCZ `HeatBarOverlay`).
     if input.has_heat {
-        let ratio = heat_ratio;
-        let fill_color = heat_color(ratio, input.overheated);
-        let drew_base = input.heat_base_sprite.is_some_and(|(id, tw, th)| {
-            draw.sprite(id, [0.0, 0.0, tw as f32, th as f32], [width - 117.0, height - 29.0, 39.0, 4.0], Some(0xFFFFFFFF))
-        });
-        if !drew_base {
-            draw.fill([width - 117.0, height - 28.0, 39.0, 2.0], 0x80000000);
-        }
-        let drew_bar = ratio > 0.0 && input.heat_bar_sprite.is_some_and(|(id, tw, th)| {
-            draw.sprite(id, [0.0, 0.0, tw as f32 * ratio, th as f32], [width - 117.0, height - 29.0, 39.0 * ratio, 4.0], Some(fill_color))
-        });
-        if !drew_bar {
-            draw.fill(
-                [width - 117.0, height - 28.0, 39.0 * ratio, 2.0],
-                fill_color,
-            );
-        }
-
-        // Center-screen gauge below crosshair (matching `java_m134_44_0.png` / `HeatBarOverlay`).
-        let gx = width * 0.5 - 32.0;
-        let gy = height * 0.5 + 16.0;
-        let gw = 64.0;
-        draw.fill([gx, gy + 3.0, gw, 2.0], 0x99000000);
-        draw.fill([gx, gy, 1.0, 5.0], 0xFFFFFFFF);
-        draw.fill([gx + gw - 1.0, gy, 1.0, 5.0], 0xFFFFFFFF);
-        draw.fill([gx + gw * 0.5, gy + 1.0, 1.0, 3.0], 0xCCFFFFFF);
-        if ratio > 0.0 {
-            draw.fill([gx + 1.0, gy + 3.0, (gw - 2.0) * ratio, 2.0], fill_color);
-        }
-        let label = if input.overheated {
-            "OVERHEAT!".to_owned()
-        } else {
-            format!("{:03}%", (ratio * 100.0).round() as u32)
-        };
-        let label_w = label.len() as f32 * 5.2;
-        draw.text(&label, [width * 0.5 - label_w * 0.5, gy + 6.5], fill_color, true);
+        draw_heat(draw, input, locked);
     }
+}
+
+/// The gauge around the crosshair. It is drawn `heat_scale` times its size, about the middle.
+fn draw_heat(draw: &mut dyn DrawContext, input: &GunHudDrawInput<'_>, locked: bool) {
+    let [width, height] = draw.size();
+    let s = input.heat_scale;
+    let at = |x: f32, y: f32| [width / 2.0 + x * s, height / 2.0 + y * s];
+    let heat = input.heat_ratio.clamp(0.0, 1.0);
+    let blink = input.ticks % 20 < 10;
+    let [x, y] = at(-30.0, 30.0);
+    draw.fill([x, y, (heat * 60.0).floor() * s, 4.0 * s], heat_colour(heat, locked, blink));
+    if let Some((id, w, h)) = input.heat_base_sprite {
+        let tint = match (locked, blink) {
+            (false, _) => 0xFFFF_FFFF,
+            (true, true) => 0xFFFF_1A1A,
+            (true, false) => 0xFFFF_FF1A,
+        };
+        let [x, y] = at(-64.0, -44.0);
+        draw.sprite(id, [0.0, 0.0, w as f32, h as f32], [x, y, 128.0 * s, 128.0 * s], Some(tint));
+    }
+    let (text, colour) = if locked {
+        ("!OVERHEAT!".to_owned(), if blink { 0xFFFF_0000 } else { 0xFFFF_FF00 })
+    } else {
+        (format!("{:.1}%", heat * 100.0), 0xFFFF_FFFF)
+    };
+    let half = (draw.text_width(&text) / 2.0).floor();
+    draw.text_scaled(&text, at(-half, 38.0), colour, true, s);
+}
+/// White to yellow to red, see-through.
+fn heat_colour(heat: f32, locked: bool, blink: bool) -> u32 {
+    let mix = |a: u32, b: u32, t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        let c = |s: u32| ((((a >> s) & 255) as f32 * (1.0 - t) + ((b >> s) & 255) as f32 * t) as u32) << s;
+        0x9F00_0000 | c(16) | c(8) | c(0)
+    };
+    match heat {
+        _ if locked && blink => 0x9FFF_0000,
+        _ if locked => 0x9FFF_FF00,
+        h if h < 0.4 => 0x9FFF_FFFF,
+        h if h <= 0.65 => mix(0xFF_FFFF, 0xFF_FF00, h * 4.0 - 1.6),
+        h => mix(0xFF_FF00, 0xFF_0000, (h - 0.65) / 0.35),
+    }
+}
+/// How large the gauge is a tick later.
+pub fn heat_scale(now: f32, heat: f32) -> f32 {
+    let to = heat.clamp(0.0, 1.0) / 8.0 + 0.75;
+    let next = match now {
+        n if n < to => n + 0.05,
+        n if n > to => n - 0.025,
+        n => n,
+    };
+    if next > to - 0.03 && next < to + 0.055 { to } else { next }
 }
 
 /// Tracks the active bottom kill-streak counter (`KillAmountOverlay` from TaCZ 1.2.0).
@@ -363,11 +279,8 @@ pub fn draw_kill_amount(
         return;
     }
     let text = streak.format_text();
-    let approx_w: f32 = text
-        .chars()
-        .map(|c| if c.is_ascii() { 6.0 } else { 8.0 })
-        .sum();
-    draw.text(&text, [width * 0.5 - approx_w * 0.5, height - 45.5], argb, true);
+    let x = (width - draw.text_width(&text) / 2.0).floor() / 2.0;
+    draw.text_scaled(&text, [x, height - 45.5], argb, true, 0.5);
 }
 
 #[cfg(test)]
@@ -378,11 +291,22 @@ mod tests {
     fn formats_normal_and_percent_ammo_counts() {
         assert_eq!(format_ammo_count(7, 30, AmmoCountStyle::Normal), "007");
         assert_eq!(format_ammo_count(30, 30, AmmoCountStyle::Normal), "030");
-        assert_eq!(format_ammo_count(15, 30, AmmoCountStyle::Percent), "50%");
+        assert_eq!(format_ammo_count(15, 30, AmmoCountStyle::Percent), "050%");
+        assert_eq!(format_ammo_count(30, 30, AmmoCountStyle::Percent), "100%");
         assert_eq!(format_reserve_ammo(120, false), "0120");
         assert_eq!(format_reserve_ammo(0, true), "∞");
     }
 
+    #[test]
+    fn the_heat_gauge_grows_and_turns_red() {
+        let mut s = 0.25;
+        (0..30).for_each(|_| s = heat_scale(s, 1.0));
+        assert_eq!(s, 0.875);
+        assert_eq!(heat_colour(0.2, false, true), 0x9FFF_FFFF);
+        assert_eq!(heat_colour(0.65, false, true), 0x9FFF_FF00);
+        assert_eq!(heat_colour(1.0, false, true), 0x9FFF_0000);
+        assert_ne!(heat_colour(0.5, true, true), heat_colour(0.5, true, false));
+    }
     #[test]
     fn kill_streak_increments_resets_and_fades() {
         let mut ks = KillStreakState::default();

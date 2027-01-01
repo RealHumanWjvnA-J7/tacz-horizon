@@ -451,6 +451,7 @@ pub(crate) fn sample_channel(ch: &AnimChannel, time_s: f32) -> [f32; 3] {
     }
 }
 
+#[cfg(test)]
 /// Per-channel sampled bone transform: `Some` only for channels explicitly present on the bone.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct BoneChannelSamples {
@@ -459,6 +460,7 @@ pub(crate) struct BoneChannelSamples {
     pub scale: Option<[f32; 3]>,
 }
 
+#[cfg(test)]
 pub(crate) fn sample_timeline_channels(tl: &BoneTimeline, time_s: f32) -> BoneChannelSamples {
     BoneChannelSamples {
         position: tl.position.as_ref().map(|c| sample_channel(c, time_s)),
@@ -467,6 +469,7 @@ pub(crate) fn sample_timeline_channels(tl: &BoneTimeline, time_s: f32) -> BoneCh
     }
 }
 
+#[cfg(test)]
 pub(crate) fn sample_anim_bone_channels(
     anim: &BedrockAnimation,
     bone_name: &str,
@@ -478,6 +481,7 @@ pub(crate) fn sample_anim_bone_channels(
     sample_timeline_channels(tl, time_s)
 }
 
+#[cfg(test)]
 pub(crate) fn sample_anim_bone(anim: &BedrockAnimation, bone_name: &str, time_s: f32) -> BoneTransform {
     let ch = sample_anim_bone_channels(anim, bone_name, time_s);
     BoneTransform {

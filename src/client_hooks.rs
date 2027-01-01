@@ -16,7 +16,7 @@ use crate::client_render::crosshair::{
 };
 use crate::client_render::first_person::render_first_person_gun;
 use crate::client_render::hud::{
-    GUN_HUD_LAYER_ID, GunHudDrawInput, HEAT_BAR_SPRITE_ID, HEAT_BASE_SPRITE_ID, HUD_ICON_ASSETS,
+    GUN_HUD_LAYER_ID, GunHudDrawInput, HEAT_BASE_SPRITE_ID, HUD_ICON_ASSETS,
     draw_gun_hud, draw_kill_amount, fire_mode_sprite_id,
 };
 use crate::client_render::player_anim::{Seen, Stance};
@@ -160,6 +160,12 @@ impl TaczMod {
 
         if let Ok(mut cr) = self.runtime.client_render.lock() {
             cr.flights.tick();
+            cr.client_ticks += 1;
+            let heat = held.as_ref().and_then(|i| {
+                let max = store.get_gun_data(&i.gun_id)?.heat.as_ref()?.max;
+                Some(i.heat_amount / max.max(1.0))
+            });
+            cr.heat_scale = crate::client_render::hud::heat_scale(cr.heat_scale, heat.unwrap_or(0.0));
             cr.step_sounds.clear();
             if let Some(level) = player.entity().level(host) {
                 cr.bullet_holes.holes.retain(|h| {
@@ -193,8 +199,8 @@ impl TaczMod {
         if is_crawling_client
             && let Some(rot) = player.entity().rotation(host)
         {
-            let low = -config::DEFAULT_CRAWL_MAX_UP_ANGLE;
-            let pitch = rot[1].clamp(low, config::DEFAULT_CRAWL_MAX_DOWN_ANGLE);
+            let low = -config::CRAWL_MAX_UP.get();
+            let pitch = rot[1].clamp(low, config::CRAWL_MAX_DOWN.get());
             if (pitch - rot[1]).abs() > 1e-3 {
                 let _ = host.set_local_rotation(rot[0], pitch);
             }
@@ -943,13 +949,28 @@ impl TaczMod {
                     event.yo = crate::client_render::camera::clamp_crawl_pitch_delta(
                         rot[1],
                         event.yo,
-                        config::DEFAULT_CRAWL_MAX_UP_ANGLE,
-                        config::DEFAULT_CRAWL_MAX_DOWN_ANGLE,
+                        config::CRAWL_MAX_UP.get(),
+                        config::CRAWL_MAX_DOWN.get(),
                     );
                 }
             }
         }
         Flow::Continue
+    }
+
+    /// A gun's weight slows its bearer, which the game would show in the field of view.
+    pub(crate) fn on_compute_fov_modifier(&self, host: &dyn ClientHost, event: &mut mod_api::ComputeFovModifierEvent<'_>) {
+        if !config::MOVEMENT_FOV_OFF.get() || !self.holding_gun_item(host) {
+            return;
+        }
+        let sprints = host.local_player().and_then(|p| p.entity().is_sprinting(host)) == Some(true);
+        event.modifier = if event.player.flying { 1.1 } else { 1.0 } * if sprints { 1.15 } else { 1.0 };
+    }
+    /// The view shakes less when hurt with a gun in hand.
+    pub(crate) fn on_hurt_camera(&self, host: &dyn ClientHost, event: &mut mod_api::HurtCameraEvent) {
+        if self.holding_gun_item(host) {
+            event.strength *= f64::from(config::GUN_HURT_BOB.get());
+        }
     }
 
     pub(crate) fn on_compute_fov(&self, host: &dyn ClientHost, event: &mut ComputeFovEvent) {
@@ -1125,6 +1146,9 @@ impl TaczMod {
     /// The guns a player isn't holding: in the other hand, and those of their hotbar, which only
     /// their own client knows.
     fn render_guns_on_body(&self, host: &dyn ClientHost, event: &mut RenderPlayerPostEvent<'_>) {
+        if config::HIDE_BODY_GUNS.get() {
+            return;
+        }
         let Some(gun_key) = self.gun_item_key.get().copied() else {
             return;
         };
@@ -1853,7 +1877,12 @@ impl TaczMod {
             .and_then(|d| d.hud.as_ref())
             .is_some_and(|id| cr.active_hud_slot_source.as_ref() == Some(id));
 
-        let chosen_id = if item.ammo_count == 0 && empty_matches {
+        // The round in the chamber counts too.
+        let chambered = item.has_bullet_in_barrel && gd.bolt != crate::gunpack::gun_data::BoltType::OpenBolt;
+        let from_inventory = gd.reload.fed_from_inventory();
+        let ammo = if from_inventory { reserve } else { item.ammo_count } + u32::from(chambered);
+        let locked = gd.heat.is_some() && item.overheated;
+        let chosen_id = if (ammo == 0 || locked) && empty_matches {
             Some("tacz:hud_empty_active")
         } else if normal_matches {
             Some("tacz:hud_active")
@@ -1881,19 +1910,15 @@ impl TaczMod {
                 .get(HEAT_BASE_SPRITE_ID)
                 .map(|&(w, h)| (HEAT_BASE_SPRITE_ID, w, h))
         });
-        let heat_bar_sprite = cr.ui_atlas_sprite("hud/heat_bar").or_else(|| {
-            cr.hud_texture_dims
-                .get(HEAT_BAR_SPRITE_ID)
-                .map(|&(w, h)| (HEAT_BAR_SPRITE_ID, w, h))
-        });
-
         draw_gun_hud(
             event.draw,
             &GunHudDrawInput {
-                ammo: item.ammo_count,
+                ammo,
                 max_ammo,
                 reserve,
-                infinite_reserve,
+                infinite_reserve: infinite_reserve || gd.reload.infinite,
+                from_inventory,
+                dummy: item.uses_dummy_ammo(),
                 ammo_style,
                 fire_mode: item.fire_mode,
                 hud_sprite,
@@ -1903,7 +1928,8 @@ impl TaczMod {
                 overheated: item.overheated,
                 fire_mode_sprite,
                 heat_base_sprite,
-                heat_bar_sprite,
+                ticks: cr.client_ticks,
+                heat_scale: cr.heat_scale,
             },
         );
         if config::KILL_AMOUNT_ENABLE.get() {

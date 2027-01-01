@@ -219,7 +219,7 @@ pub fn gun_tooltip(
         let line = |key: &str, v: String| fill(&tr(&format!("tooltip.tacz.gun.{key}")), &v);
         out.push(vec![(line("armor_ignore", percent(armor, 2)), GOLD)]);
         out.push(vec![(line("head_shot_multiplier", percent(head, 2)), GOLD)]);
-        let slower = -f64::from(crate::config::DEFAULT_WEIGHT_SPEED_MULTIPLIER) * f64::from(c.weight);
+        let slower = -f64::from(crate::config::WEIGHT_SPEED.get()) * f64::from(c.weight);
         out.push(vec![(line("movement_speed", percent(slower, 1)), 0xFFFF_5555)]);
     }
     if shows(4) {
@@ -294,7 +294,7 @@ pub fn effects(data: &crate::gunpack::item_data::AttachmentData) -> Vec<(String,
     }
     if let Some(s) = &data.silence {
         let m = s.distance.clone().unwrap_or(ModifierValue::plus(f64::from(s.distance_addend)));
-        say("sound_distance", on(&m, f64::from(crate::config::DEFAULT_GUN_FIRE_SOUND_DISTANCE)).round(), false);
+        say("sound_distance", on(&m, f64::from(crate::config::FIRE_SOUND_DISTANCE.get())).round(), false);
     }
     if let Some(m) = data.weight_modifier.clone().or(plus(Some(data.weight))) {
         say("weight", on(&m, 0.2), false);

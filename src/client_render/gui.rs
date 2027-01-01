@@ -75,6 +75,9 @@ struct Smith {
     selected: Option<ResourceId>,
     scale: f32,
     by_hand: bool,
+    /// What is typed into the search box, and whether keys go there.
+    search: String,
+    typing: bool,
     pack: PackInfo,
 }
 
@@ -368,6 +371,10 @@ pub fn open(
             upload(SlotKind::Ammo, keys.ammo, &|s| write_ammo_id_to_stack(None, s, id));
         }
     }
+    // What is in hand says what to look for.
+    let in_hand = (host.local_player())
+        .and_then(|p| host.living(p.entity())?.hand_item(host, Hand::Main))
+        .is_some_and(|s| [keys.gun, keys.ammo, keys.attachment].contains(&s.item()));
     if let Ok(mut s) = STATE.lock() {
         s.smith = match &screen {
             Screen::Refit => None,
@@ -378,6 +385,7 @@ pub fn open(
                     .filter(|tab| store.recipes.values().any(|r| group_of(store, r) == tab.id))
                     .collect(),
                 scale: 70.0,
+                by_hand: in_hand && crate::config::TABLE_FILTER_BY_HAND.get(),
                 pack: read_pack_info(&tacz_dir),
                 ..Smith::default()
             }),
@@ -479,6 +487,7 @@ fn listed<'a>(host: &dyn ClientHost, store: &'a GunPackStore, smith: &Smith) -> 
     let hand = host
         .local_player()
         .and_then(|p| host.living(p.entity())?.hand_item(host, Hand::Main));
+    let wanted = smith.search.trim().to_lowercase();
     let mut out: Vec<(i32, &ResourceId)> = store
         .recipes
         .iter()
@@ -491,7 +500,8 @@ fn listed<'a>(host: &dyn ClientHost, store: &'a GunPackStore, smith: &Smith) -> 
                 "ammo" => store.ammo_index.get(id)?.sort,
                 _ => store.attachments_index.get(id)?.sort,
             };
-            Some((sort as i32, recipe_id))
+            let name = result_name(&r.result.result_type, id).to_lowercase();
+            name.contains(&wanted).then_some((sort as i32, recipe_id))
         })
         .collect();
     out.sort();
@@ -507,6 +517,7 @@ enum Action {
     Craft(ResourceId),
     Scale(f32),
     Filter,
+    Search,
     Slot(Option<AttachmentType>),
     Install(AttachmentType, i32),
     InstallVirtual(AttachmentType, ResourceId),
@@ -555,6 +566,40 @@ fn slot_icon_of(cr: &ClientRenderState, store: &GunPackStore, kind: SlotKind, st
         .unwrap_or(Icon::None)
 }
 
+fn result_name(kind: &str, id: &ResourceId) -> String {
+    use crate::gunpack::lang::{ammo_name, attachment_name, gun_name};
+    match kind {
+        "gun" | "GunId" => gun_name(id.namespace(), id.path()),
+        "ammo" | "AmmoId" => ammo_name(id.namespace(), id.path()),
+        _ => attachment_name(id.namespace(), id.path()),
+    }
+}
+
+/// A key or a letter for the search box. True when it took it.
+pub fn type_into(host: &dyn ClientHost, letter: Option<char>, key: &str) -> bool {
+    if !is_ours(host) {
+        return false;
+    }
+    let Ok(mut state) = STATE.lock() else { return false };
+    state.smith.as_mut().is_some_and(|s| s.type_into(letter, key))
+}
+impl Smith {
+    fn type_into(&mut self, letter: Option<char>, key: &str) -> bool {
+        if !self.typing {
+            return false;
+        }
+        match (letter, key) {
+            (Some(c), _) if !c.is_control() && self.search.chars().count() < 50 => self.search.push(c),
+            (None, "key.keyboard.backspace") => _ = self.search.pop(),
+            (None, "key.keyboard.escape" | "key.keyboard.enter") => self.typing = false,
+            // Any other key writes a letter, and must not close the screen.
+            _ => return true,
+        }
+        self.page = 0;
+        true
+    }
+}
+
 /// The picture and name of a gun, ammo or attachment.
 fn content(
     host: &dyn ClientHost,
@@ -564,12 +609,12 @@ fn content(
     kind: &str,
     id: &ResourceId,
 ) -> (Icon, String) {
-    use crate::gunpack::lang::{ammo_name, attachment_name, gun_name};
-    let (slot, key, name) = match kind {
-        "gun" | "GunId" => (SlotKind::Gun, keys.gun, gun_name(id.namespace(), id.path())),
-        "ammo" | "AmmoId" => (SlotKind::Ammo, keys.ammo, ammo_name(id.namespace(), id.path())),
-        _ => (SlotKind::Attachment, keys.attachment, attachment_name(id.namespace(), id.path())),
+    let (slot, key) = match kind {
+        "gun" | "GunId" => (SlotKind::Gun, keys.gun),
+        "ammo" | "AmmoId" => (SlotKind::Ammo, keys.ammo),
+        _ => (SlotKind::Attachment, keys.attachment),
     };
+    let name = result_name(kind, id);
     let icon = ItemStack::new(key, 1).map(|mut st| {
         match slot {
             SlotKind::Gun => write_gun_request(Some(host), &mut st, id),
@@ -636,6 +681,12 @@ fn smith_widgets(
             Action::Select((*recipe_id).clone()),
         ));
     }
+    let blinks = smith.typing && crate::client_render::now_millis() / 300 % 2 == 0;
+    let typed = match smith.search.as_str() {
+        "" if !smith.typing => "Search...".to_owned(),
+        text => format!("{text}{}", if blinks { "_" } else { "" }),
+    };
+    out.push(widget([l + 144.0, t + 43.0, 94.0, 11.0], Look::Flat(typed), Action::Search));
     let mut filter = widget(
         [l - 10.0, t, 9.0, 9.0],
         Look::Flat("F".into()),
@@ -1168,6 +1219,9 @@ pub fn click(
     }
     let Ok(mut state) = STATE.lock() else { return true };
     let all = widgets(host, store, keys, cr, &state);
+    if let Some(smith) = &mut state.smith {
+        smith.typing = false;
+    }
     let Some(hit) = all.into_iter().find(|w| inside(w.rect, mouse)) else { return true };
     match hit.action {
         Action::Nothing => {}
@@ -1205,6 +1259,11 @@ pub fn click(
             if let Some(smith) = &mut state.smith {
                 smith.by_hand = !smith.by_hand;
                 smith.page = 0;
+            }
+        }
+        Action::Search => {
+            if let Some(smith) = &mut state.smith {
+                smith.typing = true;
             }
         }
         Action::Slot(slot) => {
@@ -1281,6 +1340,19 @@ pub fn scroll(host: &dyn ClientHost, delta: f64, mouse: [f32; 2], store: &GunPac
 mod tests {
     use super::parse_tab_icon;
 
+    #[test]
+    fn the_search_box_takes_letters_and_keeps_keys_from_the_screen() {
+        let mut s = super::Smith::default();
+        assert!(!s.type_into(Some('a'), "") && !s.type_into(None, "key.keyboard.e"));
+        s.typing = true;
+        for c in "ak4".chars() {
+            assert!(s.type_into(Some(c), ""));
+        }
+        assert!(s.type_into(None, "key.keyboard.e") && s.type_into(None, "key.keyboard.backspace"));
+        assert_eq!(s.search, "ak");
+        assert!(s.type_into(None, "key.keyboard.escape") && !s.typing);
+        assert!(!s.type_into(None, "key.keyboard.escape"), "the next one closes the screen");
+    }
     #[test]
     fn parses_legacy_nbt_and_1_21_component_tab_icons() {
         let legacy: serde_json::Value = serde_json::from_str(

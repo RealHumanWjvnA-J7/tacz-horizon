@@ -1099,7 +1099,7 @@ fn state() -> &'static Mutex<PipSharedState> {
 /// (or we are inside a patched native build). Note: we assume enabled when `PIP_HOOKED` is set
 /// by `pip_world_views` on the very first rendered frame.
 pub fn is_pip_enabled() -> bool {
-    PIP_HOOKED.load(Ordering::Relaxed)
+    PIP_HOOKED.load(Ordering::Relaxed) && crate::config::SCOPE_LENS.get()
 }
 
 pub fn mark_pip_hooked() {

@@ -13,8 +13,8 @@ of TaCZ's own source.
 | 1. Gun handling | `client.gameplay`, `client.input`, `entity.shooter`, their mixins | Done in 0.4.0 |
 | 2. Gun data and attachments | `resource`, `api.item`, `item` | Done in 0.5.0 |
 | 3. Bullets and damage | `entity`, `util`, `event.ammo` | Done in 0.6.0 |
-| 4. Animation, first person, scopes | `api.client.animation`, `client.model`, `client.renderer` | |
-| 5. Screens, HUD, sounds, options | `client.gui`, `client.sound`, `config` | |
+| 4. Animation, first person, scopes | `api.client.animation`, `client.model`, `client.renderer` | Done in 0.7.0 |
+| 5. Screens, HUD, sounds, options | `client.gui`, `client.sound`, `config` | Done in 0.7.0, but for what is under "Missing" |
 | 6. Blocks, crafting, packs, commands, loot | `block`, `crafting`, `resource.network`, `command`, `loot` | |
 
 Stage 1 differs from TaCZ on purpose in five places. A reload asked for up to 1.5 seconds too soon is kept, not dropped.
@@ -24,14 +24,21 @@ tick fires. A bolt the server didn't take is asked for again.
 
 Stage 2 differs from TaCZ in these places. A script's `modify_property` for `damage` is asked for each distance as the
 shot goes, not as each bullet lands. An `extra_damage` with an empty `damage_adjust` counts as one without it, where TaCZ
-fails. A script's `modify_cached_property` isn't called: TaCZ calls it and then drops its answer. An attachment keeps
-the variant it is given, and a riser lifts the sight on it, but neither is drawn yet. That is part of stage 4.
+fails. A script's `modify_cached_property` isn't called: TaCZ calls it and then drops its answer.
 
 Stage 3 differs from TaCZ in these places. For a player on the machine that runs the world, hitboxes aren't moved back by
 five ticks: the game draws mobs there at most one tick behind. Pots, ice and chorus flowers break as glass does.
 Bullets start at the eye and don't take on the shooter's own movement. Tracers are lines two pixels wide. Rockets
 and grenades in flight have one colour for each face. The list of blocks that the interact key works on also has the
 blocks the game has gained since (copper doors and chests, crafters).
+
+Stage 4 differs from TaCZ in these places. A clip that is broken off while it blends in goes on from where every bone is;
+TaCZ forgets the bones only one of the clips moves, and they jump. A shot ends an inspection that has just begun. What
+steadies an aimed gun is worked out along the gun's own axes and not the view's. What a scope magnifies is drawn into
+its lens on the graphics card, with Horizon's own means.
+
+Stage 5 differs from TaCZ in these places. The crawl key switches lying down on and off unless "Hold To Crawl" is on,
+which it is in TaCZ. Numbers, glass, pots and the like that TaCZ lets a server list block by block are fixed or tags.
 
 ## Tested with the real default pack
 
@@ -46,6 +53,7 @@ Point `TACZ_PACK_DIR` and `TACZ_REF_DIR` at a folder with the unpacked `tacz_def
   own files. The test works them out a second time, apart from the mod's code.
 - Every riser takes the sights it is made for, everything that comes with a gun goes on it, and every gun's recipe makes
   it with the attachments it names.
+- Reloads of the guns are drawn to pictures by a small renderer of the tests' own and looked at.
 - All 70 animation scripts take every input in every state of ammunition without an error.
 - Every gun's place on the body is on the body.
 - All the pack's third-person animations play in every stance and action, and every gun is in its owner's hands.
@@ -59,6 +67,6 @@ Point `TACZ_PACK_DIR` and `TACZ_REF_DIR` at a folder with the unpacked `tacz_def
 | Loot | Packs' loot injectors (the default pack has one: a Taurus 943 in the bonus chest) |
 | Servers | Sending gun packs, or links to them, to players who lack them |
 | Controllers | Rumble by `controllable` |
-| Options | Hold to crawl, laser fade, gun LOD distance, bullet hole life, target distances, reload on respawn, crawling without a gun, and others |
+| Options | Gun LOD distance, target distances, reload on respawn, crawling without a gun, laser fade, ids in tooltips |
 | Hotbar guns of other players | Their client alone knows what is in it. TaCZ has the same limit |
 | Compatibility with Java mods | JEI, KubeJS, Cloth, Oculus and others: there is nothing to be compatible with |

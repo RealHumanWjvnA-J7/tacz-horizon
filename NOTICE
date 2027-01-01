@@ -104,3 +104,14 @@ TaCZ's lists as tags (`data/tacz/tags/`). Fixed: hitboxes of walking mobs stood 
 last shot at; cubes' tops and bottoms were turned round (`src/client_render/bedrock_geo.rs`); parts of
 guns were hidden that TaCZ shows, the shell in the hand of an M870 among them
 (`src/client_render/parts.rs`). The assets are unchanged.
+
+12. Changes in 0.7.0 (2027-01-01)
+---------------------------------
+Animations are played by a port of TaCZ's own runner and controller (`src/client_render/anim_run.rs`), and
+the gun is held before the eye as `FirstPersonRenderGunEvent` and `GunItemRendererWrapper` hold it
+(`src/client_render/first_person.rs`): a clip begins where the last one ended, its first sounds are heard,
+and recoil, jumps and turns push the gun's root, against which aiming holds it. Risers and attachment
+variants are drawn (`src/client_render/mounted.rs`). The HUD follows `GunHudOverlay`, `HeatBarOverlay` and
+`KillAmountOverlay` (`src/client_render/hud.rs`), sounds `SoundPlayManager` and `GunSoundInstance`
+(`src/client_render/sound.rs`): shots differ in pitch again and fade as TaCZ has them. 24 more of its
+options, and words for all of them (`src/config.rs`). The assets are unchanged.

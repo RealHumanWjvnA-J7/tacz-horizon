@@ -155,7 +155,7 @@ impl GunFsmService {
                 gun_id: item.gun_id.clone(),
                 sound_name: "draw".into(),
                 silenced: false,
-                distance: crate::config::DEFAULT_GUN_OTHER_SOUND_DISTANCE,
+                distance: crate::config::OTHER_SOUND_DISTANCE.int(),
             },
             FsmOutput::SyncState,
         ]
@@ -192,7 +192,7 @@ impl GunFsmService {
                     gun_id: item.gun_id.clone(),
                     sound_name: "fire_select".into(),
                     silenced: false,
-                    distance: crate::config::DEFAULT_GUN_OTHER_SOUND_DISTANCE,
+                    distance: crate::config::OTHER_SOUND_DISTANCE.int(),
                 },
                 FsmOutput::SyncState,
             ];
@@ -239,7 +239,7 @@ impl GunFsmService {
                 gun_id: item.gun_id.clone(),
                 sound_name: sound_name.into(),
                 silenced: false,
-                distance: crate::config::DEFAULT_GUN_OTHER_SOUND_DISTANCE,
+                distance: crate::config::OTHER_SOUND_DISTANCE.int(),
             },
             FsmOutput::SyncState,
         ];
@@ -271,7 +271,7 @@ impl GunFsmService {
                     gun_id: item.gun_id.clone(),
                     sound_name: "bolt".into(),
                     silenced: false,
-                    distance: crate::config::DEFAULT_GUN_OTHER_SOUND_DISTANCE,
+                    distance: crate::config::OTHER_SOUND_DISTANCE.int(),
                 },
                 FsmOutput::SyncState,
             ];
@@ -315,7 +315,7 @@ impl GunFsmService {
                         .map_or("melee_push", |b| b.kind.sound())
                         .into(),
                     silenced: false,
-                    distance: crate::config::DEFAULT_GUN_OTHER_SOUND_DISTANCE,
+                    distance: crate::config::OTHER_SOUND_DISTANCE.int(),
                 },
                 FsmOutput::SyncState,
             ];
@@ -416,9 +416,11 @@ impl GunFsmService {
 }
 
 /// TaCZ `InaccuracyType.getInaccuracyType`: aim (only when fully aimed), lie, sneak, move, stand.
-/// `UseHipFireInaccuracyWhileAirborne` defaults to `false`.
 fn stance_inaccuracy(cache: &AttachmentCacheProperty, state: &ShooterState) -> f32 {
-    cache.spread(if state.aiming_progress >= 1.0 {
+    let jumps = !state.is_on_ground && crate::config::AIRBORNE_HIP_SPREAD.get();
+    cache.spread(if jumps {
+        if state.is_moving { "move" } else { "stand" }
+    } else if state.aiming_progress >= 1.0 {
         "aim"
     } else if state.is_crawling {
         "lie"

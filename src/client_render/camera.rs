@@ -62,10 +62,6 @@ pub fn compute_gun_fov(base_fov_deg: f32, zoom: f32, ads_progress: f32, style: &
     magnification_to_fov(base_fov_deg, mag.max(0.1))
 }
 
-/// Default `ZoomConfig.SCREEN_DISTANCE_COEFFICIENT` (MDV133).
-pub const DEFAULT_SCREEN_DISTANCE_COEFFICIENT: f32 = 1.33;
-/// Default `ZoomConfig.ZOOM_SENSITIVITY_BASE_MULTIPLIER`.
-pub const DEFAULT_ZOOM_SENSITIVITY_BASE_MULTIPLIER: f32 = 1.0;
 
 /// TaCZ `MouseHandlerMixin`: how much a turn of the mouse counts while zoomed, by the screen
 /// distance standard (MDV). `ads_progress` eases the zoom in as TaCZ's `easeInExpo` does and
@@ -97,8 +93,8 @@ pub fn zoom_sensitivity(base_fov_deg: f32, zoom: f32, ads_progress: f32) -> f32 
         base_fov_deg,
         zoom,
         ads_progress,
-        DEFAULT_SCREEN_DISTANCE_COEFFICIENT,
-        DEFAULT_ZOOM_SENSITIVITY_BASE_MULTIPLIER,
+        crate::config::SCREEN_DISTANCE.get(),
+        crate::config::ZOOM_SENSITIVITY.get(),
     )
 }
 

@@ -250,7 +250,7 @@ impl AttachmentCacheProperty {
         }
 
         let silences: Vec<_> = on.iter().filter_map(|a| a.silence.as_ref()).collect();
-        let sound_distance = with(crate::config::DEFAULT_GUN_FIRE_SOUND_DISTANCE as f32, &|a| {
+        let sound_distance = with(crate::config::FIRE_SOUND_DISTANCE.get(), &|a| {
             let s = a.silence.as_ref()?;
             or_plus(&s.distance, Some(s.distance_addend as f32))
         });

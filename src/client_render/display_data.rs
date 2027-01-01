@@ -71,8 +71,9 @@ where
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SoundEntry {
     pub id: ResourceId,
-    pub volume: f32,
-    pub pitch: f32,
+    /// Without these a sound is as loud and as high as what plays it says.
+    pub volume: Option<f32>,
+    pub pitch: Option<f32>,
     pub volume_random_range: f32,
     pub pitch_random_range: f32,
 }
@@ -88,10 +89,10 @@ impl<'de> Deserialize<'de> for SoundEntry {
             Str(String),
             Obj {
                 id: String,
-                #[serde(default = "default_one_f32")]
-                volume: f32,
-                #[serde(default = "default_one_f32")]
-                pitch: f32,
+                #[serde(default)]
+                volume: Option<f32>,
+                #[serde(default)]
+                pitch: Option<f32>,
                 #[serde(default)]
                 volume_random_range: f32,
                 #[serde(default)]
@@ -104,8 +105,8 @@ impl<'de> Deserialize<'de> for SoundEntry {
                     .map_err(serde::de::Error::custom)?;
                 Ok(Self {
                     id,
-                    volume: 1.0,
-                    pitch: 1.0,
+                    volume: None,
+                    pitch: None,
                     volume_random_range: 0.0,
                     pitch_random_range: 0.0,
                 })
@@ -1285,7 +1286,7 @@ mod tests {
         assert!((disp.iron_zoom - 1.33).abs() < 1e-4);
         assert_eq!(disp.transform.scale.thirdperson, [0.6, 0.6, 0.6]);
         assert_eq!(disp.sounds["shoot"].id.to_string(), "tacz:ak47/ak47_shoot");
-        assert!((disp.sounds["reload_empty"].volume - 0.85).abs() < 1e-4);
+        assert_eq!(disp.sounds["reload_empty"].volume, Some(0.85));
     }
 
     #[test]

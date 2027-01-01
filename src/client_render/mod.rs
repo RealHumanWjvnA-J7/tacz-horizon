@@ -187,6 +187,9 @@ pub struct ClientRenderState {
     pub active_aim_time_s: f32,
     pub sound: SoundPlayManager,
     pub flights: flights::Flights,
+    pub client_ticks: u64,
+    /// The heat gauge's size (`HeatBarOverlay.heatScale`).
+    pub heat_scale: f32,
     /// Step sounds of bullets already played this tick: one of a kind.
     pub step_sounds: std::collections::HashSet<String>,
     pub shells: ShellPool,
@@ -317,6 +320,8 @@ impl Default for ClientRenderState {
             active_aim_time_s: 0.2,
             sound: SoundPlayManager::default(),
             flights: Default::default(),
+            client_ticks: 0,
+            heat_scale: 0.25,
             step_sounds: Default::default(),
             shells: ShellPool::default(),
             hand_shells: HandShellPool::default(),
@@ -1038,23 +1043,18 @@ impl ClientRenderState {
                 .last_held_gun
                 .as_ref()
                 .and_then(|gid| self.assets.resolve_gun_display(store, gid).cloned());
-            let listener_pos = host.and_then(|h| {
-                let p = h.local_player()?;
-                let pos = p.entity().position(h)?;
-                let eye = p.entity().eye_height(h).unwrap_or(1.62);
-                Some([pos[0], pos[1] + eye, pos[2]])
-            });
             for key in anim_sounds {
                 self.sound.play_gun_sound_at(
                     host,
                     &mut self.assets,
                     disp.as_deref(),
                     &key,
-                    0.7,
+                    1.0,
                     1.0,
                     false,
-                    listener_pos,
+                    None,
                     16,
+                    0,
                 );
             }
         }

@@ -41,6 +41,9 @@ impl Number {
     pub fn get(&self) -> f32 {
         f32::from_bits(self.bits.load(Ordering::Relaxed))
     }
+    pub fn int(&self) -> i32 {
+        self.get().round() as i32
+    }
     fn set(&self, v: f32) {
         self.bits.store(v.clamp(self.min, self.max).to_bits(), Ordering::Relaxed);
     }
@@ -80,24 +83,57 @@ pub static IGNORE_TEAM_FRIENDLY_FIRE: Flag =
 pub static DEBUG_MODE: Flag = Flag::new("debug_mode", false, GUN);
 pub static OVERWRITE_PACK: Flag = Flag::new("overwrite_pack", false, GUN);
 /// Verified `GunConfig.java` / `AmmoConfig.java` / `SyncConfig.java` default constants from TaCZ 1.2.0.
-pub const DEFAULT_GUN_FIRE_SOUND_DISTANCE: i32 = 64;
-pub const DEFAULT_GUN_SILENCE_SOUND_DISTANCE: i32 = 16;
-pub const DEFAULT_GUN_OTHER_SOUND_DISTANCE: i32 = 16;
-pub const DEFAULT_GUN_SOUND_NEUTRAL_MOB_ANGER_DISTANCE: i32 = 24;
-pub const DEFAULT_GUN_SOUND_HOSTILE_MOB_ANGER_DISTANCE: i32 = 32;
-pub const EXPLOSIVE_AMMO_VISIBLE_DISTANCE: f64 = 192.0;
 pub const DEFAULT_BULLET_DAMAGE_IGNORE_LIST: &[&str] = &[
     "minecraft:painting",
     "minecraft:item_frame",
     "minecraft:glow_item_frame",
 ];
-pub const DEFAULT_CRAWL_MAX_UP_ANGLE: f32 = 45.0;
-pub const DEFAULT_CRAWL_MAX_DOWN_ANGLE: f32 = 30.0;
-pub const DEFAULT_BULLET_HIT_BLOCK_EFFECT_SEND_DISTANCE: i32 = 128;
-pub const DEFAULT_WEIGHT_SPEED_MULTIPLIER: f32 = 0.015;
 pub const DEFAULT_AMMO_BOX_STACK_SIZE: i32 = 3;
 pub const DEFAULT_DESTROY_BLOCK_HARDNESS_THRESHOLD: f32 = 1.0;
 pub const DEFAULT_DESTROY_BLOCKS: &[&str] = &["#c:glass_blocks", "#c:glass_panes"];
+
+pub static HOLD_TO_CRAWL: Flag = Flag::new("hold_to_crawl", false, KEYS);
+pub static HIDE_BODY_GUNS: Flag = Flag::new("disable_hotbar_gun_render", false, RENDER);
+pub static SCOPE_LENS: Flag = Flag::new("enable_scope_lens", true, RENDER);
+pub static MOVEMENT_FOV_OFF: Flag = Flag::new("disable_movement_attribute_fov", true, RENDER);
+pub static AIRBORNE_HIP_SPREAD: Flag = Flag::new("use_hip_fire_inaccuracy_while_airborne", false, GUN);
+pub static BULLET_HOLE_LIFE: Number =
+    Number::new("bullet_hole_particle_life", 400.0, 0.0, 6000.0, 20.0, RENDER);
+pub static BULLET_HOLE_FADE: Number =
+    Number::new("bullet_hole_particle_fade_threshold", 0.98, 0.0, 1.0, 0.02, RENDER);
+pub static GUN_HURT_BOB: Number =
+    Number::new("gun_hurt_bob_multiplier", 0.1, 0.0, 1.0, 0.05, RENDER);
+pub static SCREEN_DISTANCE: Number =
+    Number::new("screen_distance_coefficient", 1.33, 0.0, 3.0, 0.01, KEYS);
+pub static ZOOM_SENSITIVITY: Number =
+    Number::new("zoom_sensitivity_base_multiplier", 1.0, 0.0, 2.0, 0.05, KEYS);
+pub static HIT_SOUNDS: Number =
+    Number::new("hit_sound_concurrency_limit", 1.0, 0.0, 16.0, 1.0, RENDER);
+pub static DEFAULT_SOUNDS: Number =
+    Number::new("default_sound_concurrency_limit", 2.0, 0.0, 16.0, 1.0, RENDER);
+pub static SHOT_SOUNDS: Number =
+    Number::new("high_frequency_sound_concurrency_limit", 4.0, 0.0, 32.0, 1.0, RENDER);
+pub static FIRE_SOUND_DISTANCE: Number =
+    Number::new("default_gun_fire_sound_distance", 64.0, 0.0, 256.0, 4.0, GUN);
+pub static SILENCE_SOUND_DISTANCE: Number =
+    Number::new("default_gun_silence_sound_distance", 16.0, 0.0, 256.0, 4.0, GUN);
+pub static OTHER_SOUND_DISTANCE: Number =
+    Number::new("default_gun_other_sound_distance", 16.0, 0.0, 128.0, 2.0, GUN);
+pub static NEUTRAL_ANGER_DISTANCE: Number =
+    Number::new("default_gun_sound_neutral_mob_anger_distance", 24.0, 0.0, 64.0, 4.0, GUN);
+pub static HOSTILE_ANGER_DISTANCE: Number =
+    Number::new("default_gun_sound_hostile_mob_anger_distance", 32.0, 0.0, 64.0, 4.0, GUN);
+pub static WEIGHT_SPEED: Number =
+    Number::new("weight_speed_multiplier", 0.015, 0.0, 0.1, 0.005, GUN);
+pub static CRAWL_MAX_UP: Number =
+    Number::new("crawl_max_up_angle", 45.0, 0.0, 90.0, 5.0, GUN);
+pub static CRAWL_MAX_DOWN: Number =
+    Number::new("crawl_max_down_angle", 30.0, 0.0, 90.0, 5.0, GUN);
+pub static EXPLOSION_SEEN: Number =
+    Number::new("explosive_ammo_visible_distance", 192.0, 0.0, 512.0, 16.0, AMMO);
+pub static HIT_EFFECT_DISTANCE: Number =
+    Number::new("bullet_hit_block_effect_send_distance", 128.0, 0.0, 512.0, 16.0, AMMO);
+pub static TABLE_FILTER_BY_HAND: Flag = Flag::new("auto_select_gun_smith_table_filter", true, RENDER);
 
 pub static DEFAULT_TABLE_LIMIT: Flag = Flag::new("defaultTableLimit", true, GUN);
 pub static SERVER_SHOOT_NETWORK_CHECK: Flag = Flag::new("serverShootNetworkCheck", true, GUN);
@@ -121,7 +157,9 @@ pub static BULLET_SPEED: Number = Number::new("global_speed_modifier", 2.0, 0.1,
 /// How far shots from the hip stray: 1 is the packs' own spread, 0 none. Aimed shots don't change.
 pub static HIP_SPREAD: Number = Number::new("hip_fire_spread", 1.0, 0.0, 2.0, 0.1, GUN);
 
-const FLAGS: [&Flag; 26] = [
+const FLAGS: [&Flag; 32] = [
+    &TABLE_FILTER_BY_HAND,
+    &HOLD_TO_CRAWL, &HIDE_BODY_GUNS, &SCOPE_LENS, &MOVEMENT_FOV_OFF, &AIRBORNE_HIP_SPREAD,
     &INTERACT_HINT, &HIT_EXTRA_PARTICLES,
     &HOLD_TO_AIM, &AUTO_RELOAD, &GUN_HUD, &KILL_AMOUNT_ENABLE, &MUZZLE_SMOKE, &BULLET_TRACER,
     &HIT_PARTICLES, &CREATIVE_CONSUMES_AMMO, &AUTO_DOWNLOAD_DEFAULT_PACK, &ENABLE_CRAWL,
@@ -130,34 +168,67 @@ const FLAGS: [&Flag; 26] = [
     &IGNORE_TEAM_FRIENDLY_FIRE, &DEBUG_MODE, &OVERWRITE_PACK, &DEFAULT_TABLE_LIMIT,
     &SERVER_SHOOT_NETWORK_CHECK, &SERVER_SHOOT_COOLDOWN_CHECK,
 ];
-const NUMBERS: [&Number; 9] = [
+const NUMBERS: [&Number; 27] = [
+    &BULLET_HOLE_LIFE, &BULLET_HOLE_FADE, &GUN_HURT_BOB, &SCREEN_DISTANCE, &ZOOM_SENSITIVITY, &HIT_SOUNDS, &DEFAULT_SOUNDS, &SHOT_SOUNDS, &FIRE_SOUND_DISTANCE, &SILENCE_SOUND_DISTANCE, &OTHER_SOUND_DISTANCE, &NEUTRAL_ANGER_DISTANCE, &HOSTILE_ANGER_DISTANCE, &WEIGHT_SPEED, &CRAWL_MAX_UP, &CRAWL_MAX_DOWN, &EXPLOSION_SEEN, &HIT_EFFECT_DISTANCE,
     &HIT_PARTICLE_DISTANCE,
     &HIT_MARKER_START, &CROSSHAIR_TYPE, &KILL_AMOUNT_DURATION_SECOND, &DAMAGE_MULTIPLIER,
     &HEADSHOT_MULTIPLIER, &ARMOR_IGNORE_MULTIPLIER, &BULLET_SPEED, &HIP_SPREAD,
 ];
 
+/// Names and explanations by key.
+const WORDS: &[(&str, &str, &str)] = &[
+    ("auto_select_gun_smith_table_filter", "Filter workbenches by hand", "A workbench opened with a gun, an attachment or ammo in hand shows only what goes with it"),
+    ("hip_fire_spread", "Hip-fire spread", "How far shots stray when you aren't aiming: 1 is TaCZ's own, 0 is none"),
+    ("interact_hint", "Show the interact key", "With a gun in hand, names the key that opens what you look at: doors, chests, levers"),
+    ("hit_extra_particle_enable", "Extra hit particles", "The sparks and dust some ammo adds where it hits"),
+    ("hit_particle_max_distance", "Hit particle distance", "How far away, in blocks, hit particles still show"),
+    ("hold_to_crawl", "Hold To Crawl", "Lie down only while the key is held, instead of until it is pressed again"),
+    ("disable_hotbar_gun_render", "Hide guns on the body", "Don't show the guns players carry on their backs and hips"),
+    ("enable_scope_lens", "Magnifying scopes", "Draws what a scope magnifies inside its lens. Off, the whole view is magnified"),
+    ("disable_movement_attribute_fov", "Steady view with guns", "The weight of a gun doesn't change the field of view"),
+    ("use_hip_fire_inaccuracy_while_airborne", "Hip spread in the air", "Shots in a jump stray as from the hip, aimed or not"),
+    ("bullet_hole_particle_life", "Bullet hole life", "Ticks that a bullet hole stays. Up to half as long again at random"),
+    ("bullet_hole_particle_fade_threshold", "Bullet hole fading", "The share of its life after which a bullet hole begins to fade"),
+    ("gun_hurt_bob_multiplier", "Shake when hurt", "How much of the game's own shake is left when you are hurt with a gun in hand"),
+    ("screen_distance_coefficient", "Screen distance coefficient", "How the mouse slows down with a scope's zoom: the place on the screen it is matched for"),
+    ("zoom_sensitivity_base_multiplier", "Zoomed sensitivity", "Multiplies the mouse sensitivity while aiming"),
+    ("hit_sound_concurrency_limit", "Hit sounds at once", "How many of the same hit sound play at a time. 0 is without a limit"),
+    ("default_sound_concurrency_limit", "Gun sounds at once", "How many of the same sound play at a time. 0 is without a limit"),
+    ("high_frequency_sound_concurrency_limit", "Shots at once", "How many of the same shot or animation sound play at a time. 0 is without a limit"),
+    ("default_gun_fire_sound_distance", "Shot sound distance", "How far a shot is heard, in blocks"),
+    ("default_gun_silence_sound_distance", "Silenced shot distance", "How far a silenced shot is heard, in blocks"),
+    ("default_gun_other_sound_distance", "Other sound distance", "How far reloading and the like is heard, in blocks"),
+    ("default_gun_sound_neutral_mob_anger_distance", "Shots anger neutral mobs", "From how far off a shot brings neutral mobs, in blocks"),
+    ("default_gun_sound_hostile_mob_anger_distance", "Shots draw monsters", "From how far off a shot brings monsters, in blocks"),
+    ("weight_speed_multiplier", "Gun weight slows", "How much each kilogram of a gun slows its bearer"),
+    ("crawl_max_up_angle", "Crawling: look up", "How far up a player who lies down can look, in degrees"),
+    ("crawl_max_down_angle", "Crawling: look down", "How far down a player who lies down can look, in degrees"),
+    ("explosive_ammo_visible_distance", "Explosions seen from", "How far off an explosion is seen, in blocks"),
+    ("bullet_hit_block_effect_send_distance", "Hits seen from", "How far off players are told where a bullet hit, in blocks"),
+    ("kill_amount_enable", "Kill counter", "Counts kills that follow each other, by the ammo"),
+    ("auto_download_default_pack", "Download the default pack", "Fetches TaCZ's default gun pack when there is none"),
+    ("destroy_glass", "Bullets break glass", "Glass, pots and ice break when a bullet hits them"),
+    ("explosive_ammo_fire", "Explosions start fires", "Explosive rounds leave fire"),
+    ("ignite_block", "Incendiary rounds light blocks", "Incendiary rounds start fires where they hit"),
+    ("enable_gun_sound_anger", "Shots draw mobs", "Mobs near a shot go for the shooter"),
+    ("enable_bullet_damage_ignore_list", "Spare pictures and frames", "Bullets go through paintings and item frames"),
+    ("ignore_team_friendly_fire", "Bullets pass team mates", "Bullets go through players of a team that can't hurt each other"),
+    ("debug_mode", "Debug mode", "Keeps the default pack from being written again"),
+    ("overwrite_pack", "Overwrite the default pack", "Writes the default pack anew at every start"),
+    ("defaultTableLimit", "Workbench filter", "Each workbench makes only what belongs on it"),
+    ("serverShootNetworkCheck", "Check the time of shots", "The server refuses shots from another time"),
+    ("serverShootCooldownCheck", "Check the rate of fire", "The server refuses shots that come too soon"),
+    ("crosshair_type", "Crosshair", "Which of TaCZ's crosshairs is shown, by number. 0 is none"),
+    ("kill_amount_duration_second", "Kill counter time", "Seconds until the kill counter goes"),
+];
+
 pub fn register(r: &mut dyn Registrar) {
-    // The language files are TaCZ's and stay as they are, so an option of this port's own shows its
-    // plain name: a key without a translation is shown as it stands.
-    let label = |key: &str| match key {
-        "hip_fire_spread" => "Hip-fire spread".to_owned(),
-        "interact_hint" => "Show the interact key".to_owned(),
-        "hit_extra_particle_enable" => "Extra hit particles".to_owned(),
-        "hit_particle_max_distance" => "Hit particle distance".to_owned(),
-        _ => format!("tacz.config.{key}"),
-    };
+    // The language files came with the port and stay as they are. An option that isn't in them has its
+    // words here: a key without a translation is shown as it stands.
+    let words = |key: &str| WORDS.iter().find(|w| w.0 == key);
+    let label = |key: &str| words(key).map_or_else(|| format!("tacz.config.{key}"), |w| w.1.to_owned());
     let mut add = |spec: SettingSpec, key: &str, category: &str| {
-        let tooltip = match key {
-            "hip_fire_spread" => {
-                "How far shots stray when you aren't aiming: 1 is TaCZ's own, 0 is none".to_owned()
-            }
-            "hit_extra_particle_enable" => "The sparks and dust some ammo adds where it hits".to_owned(),
-            "hit_particle_max_distance" => "How far away, in blocks, hit particles still show".to_owned(),
-            "interact_hint" => {
-                "With a gun in hand, names the key that opens what you look at: doors, chests, levers".to_owned()
-            }
-            _ => format!("tacz.config.{key}.desc"),
-        };
+        let tooltip = words(key).map_or_else(|| format!("tacz.config.{key}.desc"), |w| w.2.to_owned());
         match r.register_setting(spec.tooltip(tooltip)) {
             Ok(()) => {
                 let _ = r.categorize_setting(key, category);
@@ -248,4 +319,26 @@ pub fn set_flag_by_key(key: &str, value: bool) -> Option<&'static str> {
 /// Returns all boolean config flags and their current values.
 pub fn list_flags() -> Vec<(&'static str, bool)> {
     FLAGS.iter().map(|f| (f.key, f.get())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each option has its words, here or in the language file, and no key is there twice.
+    #[test]
+    fn every_option_has_a_name_and_an_explanation() {
+        let lang: std::collections::HashMap<String, String> =
+            serde_json::from_str(include_str!("../assets/tacz/lang/en_us.json")).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for key in FLAGS.iter().map(|f| f.key).chain(NUMBERS.iter().map(|n| n.key)) {
+            assert!(seen.insert(key), "{key} twice");
+            let here = WORDS.iter().any(|w| w.0 == key && !w.1.is_empty() && !w.2.is_empty());
+            let there = ["", ".desc"].iter().all(|e| lang.contains_key(&format!("tacz.config.{key}{e}")));
+            assert!(here || there, "{key}");
+        }
+        for n in NUMBERS {
+            assert!(n.min <= n.default && n.default <= n.max && n.step > 0.0, "{}", n.key);
+        }
+    }
 }

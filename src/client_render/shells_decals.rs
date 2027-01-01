@@ -435,8 +435,10 @@ impl BulletHolePool {
         let r = 0.05;
         let seed = (self.seq % 64) as u8;
         let eps = bullet_hole_surface_offset(seed);
-        // Match `BulletHoleParticle.java:105-108`: `life + rand(life / 2)` (`20..30s`).
-        let life_s = 20.0 + ((self.seq.wrapping_mul(1103515245).wrapping_add(12345) >> 16) % 1000) as f32 / 100.0;
+        // Up to half as long again (`BulletHoleParticle.getLifetimeFromConfig`).
+        let life = crate::config::BULLET_HOLE_LIFE.get() / 20.0;
+        let more = ((self.seq.wrapping_mul(1103515245).wrapping_add(12345) >> 16) % 1000) as f32 / 1000.0;
+        let life_s = life * (1.0 + more * 0.5);
         self.seq = self.seq.wrapping_add(1);
         let normal: [f64; 3] = match direction {
             0 => [0.0, -1.0, 0.0],
@@ -539,7 +541,7 @@ impl BulletHolePool {
                 [seed + 0.99, 0.0],
             ];
             let heat = (1.0 - h.age_s / 1.5).clamp(0.0, 1.0);
-            let fade_window = (h.life_s * 0.02).max(0.05);
+            let fade_window = (h.life_s * (1.0 - crate::config::BULLET_HOLE_FADE.get())).max(0.05);
             let alpha = (h.remaining_s / fade_window).clamp(0.0, 1.0);
             let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u32;
             let (er, eg, eb) = if heat > 0.0 {
@@ -576,7 +578,7 @@ impl BulletHolePool {
             // 1:1 with BulletHoleParticle: hot glow fades over 30 ticks (1.5s) into dark scorch,
             // then alpha fades out smoothly over the final 0.5s.
             let glow = (1.0 - h.age_s / 1.5).clamp(0.0, 1.0);
-            let fade_window = (h.life_s * 0.02).max(0.05);
+            let fade_window = (h.life_s * (1.0 - crate::config::BULLET_HOLE_FADE.get())).max(0.05);
             let alpha_k = (h.remaining_s / fade_window).clamp(0.0, 1.0);
             let base_a = 0xCC as f32 + (255.0 - 0xCC as f32) * glow;
             let a = (base_a * alpha_k).round().clamp(0.0, 255.0) as u32;

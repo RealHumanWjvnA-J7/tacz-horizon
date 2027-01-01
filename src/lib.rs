@@ -742,6 +742,15 @@ impl Hooks for TaczMod {
         self.on_player_turn(host, event)
     }
 
+    fn compute_fov_modifier(&self, host: &dyn ClientHost, event: &mut mod_api::ComputeFovModifierEvent<'_>) {
+        self.on_compute_fov_modifier(host, event);
+    }
+
+    fn hurt_camera(&self, host: &dyn ClientHost, event: &mut mod_api::HurtCameraEvent) -> Flow {
+        self.on_hurt_camera(host, event);
+        Flow::Continue
+    }
+
     fn compute_fov(&self, host: &dyn ClientHost, event: &mut ComputeFovEvent) {
         self.on_compute_fov(host, event);
     }
@@ -792,6 +801,14 @@ impl Hooks for TaczMod {
 
     fn right_click_block(&self, host: HostSide<'_>, event: &mut RightClickBlockEvent<'_>) -> Flow {
         self.on_right_click_block(host, event)
+    }
+
+    fn screen_char_typed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenCharTypedPreEvent<'_>) -> Flow {
+        if gui::type_into(host, Some(event.c), "") { Flow::Cancel } else { Flow::Continue }
+    }
+
+    fn screen_key_pressed_pre(&self, host: &dyn ClientHost, event: &mut mod_api::ScreenKeyPressedPreEvent<'_>) -> Flow {
+        if gui::type_into(host, None, event.key) { Flow::Cancel } else { Flow::Continue }
     }
 
     fn screen_mouse_scrolled_pre(

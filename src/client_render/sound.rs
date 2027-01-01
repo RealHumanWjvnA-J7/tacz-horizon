@@ -10,11 +10,8 @@ use crate::gunpack::ResourceId;
 /// `SoundPlayManager.DEFAULT_UNLOAD_SOUND` (`SoundPlayManager.java:45`).
 pub const DEFAULT_UNLOAD_SOUND: &str = "tacz:attachments/attachment_general_uninstall";
 
-/// `SoundConfig` concurrency defaults referenced by `SoundPlayManager.java`.
-pub const MAX_CONCURRENT_SOUNDS: usize = 16;
-pub const HIT_SOUND_CONCURRENCY_LIMIT: usize = 1;
-pub const DEFAULT_SOUND_CONCURRENCY_LIMIT: usize = 2;
-pub const HIGH_FREQ_SOUND_CONCURRENCY_LIMIT: usize = 4;
+/// Of all gun sounds together.
+pub const MAX_CONCURRENT_SOUNDS: usize = 64;
 
 /// Per-`(entity_id, sound_key)` concurrency bucket (`SoundConfig.java:16-22`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,10 +23,14 @@ pub enum SoundConcurrencyKind {
 
 impl SoundConcurrencyKind {
     pub fn limit(self) -> usize {
-        match self {
-            Self::Hit => HIT_SOUND_CONCURRENCY_LIMIT,
-            Self::Default => DEFAULT_SOUND_CONCURRENCY_LIMIT,
-            Self::HighFrequency => HIGH_FREQ_SOUND_CONCURRENCY_LIMIT,
+        let most = match self {
+            Self::Hit => &crate::config::HIT_SOUNDS,
+            Self::Default => &crate::config::DEFAULT_SOUNDS,
+            Self::HighFrequency => &crate::config::SHOT_SOUNDS,
+        };
+        match usize::try_from(most.int()).unwrap_or(0) {
+            0 => usize::MAX,
+            n => n,
         }
     }
 
@@ -37,6 +38,8 @@ impl SoundConcurrencyKind {
         match sound_key {
             "head_hit" | "flesh_hit" => Self::Hit,
             "shoot" | "shoot_3p" | "silence" | "silence_3p" => Self::HighFrequency,
+            // An animation's sounds go by their own names.
+            name if name.contains(':') => Self::HighFrequency,
             _ => Self::Default,
         }
     }
@@ -46,9 +49,9 @@ impl SoundConcurrencyKind {
 /// (`SoundPlayManager.playShootSound` and `playSilenceSound`).
 pub fn gun_fire_sound_distance(silenced: bool, fire_mult: f32, silence_mult: f32) -> i32 {
     if silenced {
-        (crate::config::DEFAULT_GUN_SILENCE_SOUND_DISTANCE as f32 * silence_mult) as i32
+        (crate::config::SILENCE_SOUND_DISTANCE.get() * silence_mult) as i32
     } else {
-        (crate::config::DEFAULT_GUN_FIRE_SOUND_DISTANCE as f32 * fire_mult) as i32
+        (crate::config::FIRE_SOUND_DISTANCE.get() * fire_mult) as i32
     }
 }
 
@@ -66,16 +69,6 @@ pub fn quadratic_attenuation_volume(volume: f32, dist: f32, sound_distance: f32)
     }
     let att = (1.0 - (dist.max(0.0) / sound_distance).min(1.0)).max(0.0);
     volume * att * att
-}
-
-/// Computes Horizon `SoundPlay::at` volume so linear distance attenuation (`16 * volume`)
-/// reaches `distance` blocks while respecting the per-call gain cap (`4.0`).
-pub fn world_sound_volume(base_volume: f32, distance: i32) -> f32 {
-    if base_volume <= 0.0 {
-        return 0.0;
-    }
-    let range_scale = (distance.clamp(4, 256) as f32 / 16.0).max(1.0);
-    (base_volume * range_scale).clamp(0.0, 4.0)
 }
 
 /// Resolves `SoundData.java:73-89`: entry value replaces fallback when present, plus symmetric
@@ -244,12 +237,12 @@ impl SoundPlayManager {
             interruptible,
             None,
             16,
+            0,
         )
     }
 
     /// Resolves a sound key from `gun_display.sounds`, decodes its `.ogg` from [`ClientAssetStore`],
-    /// and plays it via `ClientHost::play_local_pcm` — 3D-positioned with linear distance
-    /// attenuation when `position` is `Some([x, y, z])`, or listener-relative when `None`.
+    /// and plays it via `ClientHost::play_local_pcm` — 3D-positioned when `position` is `Some([x, y, z])`, or listener-relative when `None`.
     #[allow(clippy::too_many_arguments)]
     pub fn play_gun_sound_at(
         &mut self,
@@ -262,6 +255,8 @@ impl SoundPlayManager {
         interruptible: bool,
         position: Option<[f64; 3]>,
         distance: i32,
+        // Whose sound it is: each has its own share of the sounds that play at once.
+        entity: i32,
     ) -> bool {
         let mut resolved_id = None;
         let mut entry_vol: Option<f32> = None;
@@ -273,8 +268,8 @@ impl SoundPlayManager {
         {
             resolved_id = Some(entry.id.clone());
             // Match `SoundData.java:73-89`: explicit entry values replace fallback rather than multiplying.
-            entry_vol = Some(entry.volume);
-            entry_pitch = Some(entry.pitch);
+            entry_vol = entry.volume;
+            entry_pitch = entry.pitch;
             vol_rand = entry.volume_random_range;
             pitch_rand = entry.pitch_random_range;
         }
@@ -296,15 +291,26 @@ impl SoundPlayManager {
         let rv = self.next_unit();
         let rp = self.next_unit();
         let base_vol = resolve_sound_param(entry_vol, volume, vol_rand, rv, 0.0).clamp(0.0, 4.0);
-        let final_vol = if position.is_some() {
-            world_sound_volume(base_vol, distance)
-        } else {
-            base_vol
+        // TaCZ works out once how loud a sound is from here, and has the game leave it at that.
+        let ear = host.and_then(|h| h.local_player()?.entity().position(h));
+        let final_vol = match (position, ear) {
+            (Some(at), Some(ear)) => {
+                let far = (0..3).map(|i| (at[i] - ear[i]).powi(2)).sum::<f64>().sqrt() as f32;
+                quadratic_attenuation_volume(base_vol, far, distance as f32)
+            }
+            _ => base_vol,
         };
+        if final_vol <= 0.0 {
+            return false;
+        }
         let final_pitch = resolve_sound_param(entry_pitch, pitch, pitch_rand, rp, 1e-4).clamp(0.5, 2.0);
         let build_play = |ev: &str, p: f32| {
             let play = match position {
-                Some(pos) => SoundPlay::at(ev, SoundSource::Players, pos),
+                Some(pos) => {
+                    let mut s = SoundPlay::at(ev, SoundSource::Players, pos);
+                    s.attenuation = mod_api::SoundAttenuation::None;
+                    s
+                }
                 None => {
                     let mut u = SoundPlay::ui(ev);
                     u.source = SoundSource::Players;
@@ -319,7 +325,7 @@ impl SoundPlayManager {
                 self.stop_interruptible(host);
             }
             if let Some(h) = host {
-                self.prune_and_cap(h, 0, sound_key);
+                self.prune_and_cap(h, entity, sound_key);
                 let play = build_play(&id.to_string(), final_pitch);
                 if let Some(sref) = h.play_local_pcm(
                     &play,
@@ -331,7 +337,7 @@ impl SoundPlayManager {
                 ) {
                     self.active_handles.push(sref);
                     self.active_by_key
-                        .entry((0, sound_key.to_owned()))
+                        .entry((entity, sound_key.to_owned()))
                         .or_default()
                         .push(sref);
                     if interruptible {
@@ -345,12 +351,12 @@ impl SoundPlayManager {
         if let Some(h) = host
             && let Some((ev, fb_pitch)) = horizon_fallback_sound_event(sound_key)
         {
-            self.prune_and_cap(h, 0, sound_key);
+            self.prune_and_cap(h, entity, sound_key);
             let play = build_play(ev, (final_pitch * fb_pitch).clamp(0.5, 2.0));
             if let Some(sref) = h.play_local_sound(&play, 0) {
                 self.active_handles.push(sref);
                 self.active_by_key
-                    .entry((0, sound_key.to_owned()))
+                    .entry((entity, sound_key.to_owned()))
                     .or_default()
                     .push(sref);
                 if interruptible {
@@ -378,14 +384,6 @@ mod tests {
             assert_eq!(horizon_fallback_sound_event(key), None, "{key}");
         }
         assert!(horizon_fallback_sound_event("dry_fire").is_some());
-    }
-
-    #[test]
-    fn world_sound_volume_scales_for_distance_and_clamps() {
-        assert_eq!(world_sound_volume(0.0, 64), 0.0);
-        assert!((world_sound_volume(0.8, 16) - 0.8).abs() < 1e-6);
-        assert!((world_sound_volume(0.8, 32) - 1.6).abs() < 1e-6);
-        assert!((world_sound_volume(0.8, 128) - 4.0).abs() < 1e-6);
     }
 
     #[test]
@@ -433,5 +431,6 @@ mod tests {
         assert_eq!(SoundConcurrencyKind::for_key("head_hit").limit(), 1);
         assert_eq!(SoundConcurrencyKind::for_key("reload_empty").limit(), 2);
         assert_eq!(SoundConcurrencyKind::for_key("shoot").limit(), 4);
+        assert_eq!(SoundConcurrencyKind::for_key("tacz:ak47/ak47_reload_magout").limit(), 4);
     }
 }

@@ -95,12 +95,16 @@ impl TaczMod {
                     keys::KEY_FIRE_SELECT => local.fire_select(&mut acts),
                     keys::KEY_MELEE => local.melee(now, h, &mut acts),
                     keys::KEY_ZOOM => local.zoom(&mut acts),
-                    keys::KEY_CRAWL => {
+                    keys::KEY_CRAWL if !config::HOLD_TO_CRAWL.get() => {
                         let want = !local.crawling;
                         local.crawl(want, &body, &mut acts);
                     }
                     _ => {}
                 }
+            }
+            if config::HOLD_TO_CRAWL.get() {
+                let want = body.playing && local.keys.contains(&keys::KEY_CRAWL);
+                local.crawl(want, &body, &mut acts);
             }
             local.tick(now, held, &body, rules, &mut acts);
             acts
