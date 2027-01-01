@@ -73,6 +73,8 @@ pub struct LoadedGunPack {
     pub recipes: BTreeMap<ResourceId, GunSmithTableRecipe>,
     pub recipe_filters: BTreeMap<ResourceId, RecipeFilter>,
     pub scripts: BTreeMap<ResourceId, String>,
+    pub advancements: BTreeMap<ResourceId, serde_json::Value>,
+    pub loot_injectors: BTreeMap<ResourceId, serde_json::Value>,
 }
 
 /// Loads gunpacks from unpacked directories and `.zip` archives, applying versioned overlays.
@@ -863,6 +865,16 @@ fn parse_virtual_data_layer(
             };
             if recipe.recipe_type.to_string() == GUN_SMITH_TABLE_RECIPE_TYPE {
                 out.recipes.insert(id, recipe);
+            }
+        } else if let Some((kind, file)) = rest.split_once('/')
+            && let Some(sub) = file.strip_suffix(".json")
+            && matches!(kind, "advancements" | "advancement" | "tacz_loot_injectors")
+        {
+            if let Ok(id) = ResourceId::new(ns, sub)
+                && let Some(parsed) = try_parse_utf8_jsonc::<serde_json::Value>(bytes, rel)
+            {
+                let to = if kind == "tacz_loot_injectors" { &mut out.loot_injectors } else { &mut out.advancements };
+                to.insert(id, parsed);
             }
         } else if let Some(sub) = rest.strip_prefix("scripts/").and_then(|s| s.strip_suffix(".lua")) {
             let Ok(id) = ResourceId::new(ns, sub) else {

@@ -74,6 +74,9 @@ Only **one file (`tacz.hmod`)** is needed:
 | `/tacz download_default` | Manually trigger built-in default gunpack installer |
 | `/tacz reload` | Hot-reload gunpacks from `<instance>/tacz/` |
 | `/tacz list_pack` | List loaded gunpacks and item counts |
+| `/tacz attachment_lock <target> <locked>` | Lock or unlock the attachments of the guns held |
+| `/tacz dummy <target> <amount>` | Give the guns held spare ammo of their own |
+| `/tacz debug pegboard <count> <same\|different> [pos]` | Build a wall of guns |
 
 ### Known Alpha Limitations
 

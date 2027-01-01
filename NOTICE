@@ -115,3 +115,13 @@ variants are drawn (`src/client_render/mounted.rs`). The HUD follows `GunHudOver
 `KillAmountOverlay` (`src/client_render/hud.rs`), sounds `SoundPlayManager` and `GunSoundInstance`
 (`src/client_render/sound.rs`): shots differ in pitch again and fade as TaCZ has them. 24 more of its
 options, and words for all of them (`src/config.rs`). The assets are unchanged.
+
+13. Changes in 0.8.0 (2027-01-01)
+---------------------------------
+The pegboards, display case, target, statue and target minecart are ported anew from `GunPegboardBlock`,
+`GunDisplayCaseBlock`, `TargetBlock`, `StatueBlock`, `TargetMinecart`, their block entities, helpers, events
+and renderers (`src/display.rs`, `src/props.rs`, `src/client_render/props.rs`), with their recipes, loot
+tables and tags from TaCZ's own data, rewritten for this game's formats. Workbenches keep to their filters
+(`GunSmithTableMenu`), ammo storages feed comparators, servers send their packs' numbers (`GunPackSync`),
+packs' advancements and loot injectors are read (`src/advancements.rs`), and the commands take targets as
+TaCZ's do. The advancements' English words are this port's own. The assets are unchanged.

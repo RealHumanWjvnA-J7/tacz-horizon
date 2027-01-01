@@ -115,7 +115,7 @@ pub(super) fn draw_tp_bone_recursive(
 }
 
 /// An attachment as others see it: no reticle, lens or eye locators.
-fn draw_tp_attachment(draw: &mut dyn BlockEntityDrawContext, model: &BakedGeoModel, bone_idx: usize, sprite: &str) {
+pub(super) fn draw_tp_attachment(draw: &mut dyn BlockEntityDrawContext, model: &BakedGeoModel, bone_idx: usize, sprite: &str) {
     let bone = &model.bones[bone_idx];
     if bone.name.ends_with("_view") || super::reticle::is_division(&bone.name) {
         return;
@@ -241,6 +241,19 @@ pub fn render_gun_on_body(
     draw.rotate_about([0.0, 0.0, 1.0], rz, [0.0; 3]);
     draw.rotate_about([0.0, 1.0, 0.0], ry, [0.0; 3]);
     draw.rotate_about([1.0, 0.0, 0.0], rx, [0.0; 3]);
+    hang(draw, model, sprite, fixed_scale, seen);
+    draw.pop();
+}
+
+/// A gun about its `fixed` locator, at the size the pack gives it there (`GunItemTransforms`).
+pub fn hang(
+    draw: &mut dyn BlockEntityDrawContext,
+    model: &BakedGeoModel,
+    sprite: &str,
+    fixed_scale: [f32; 3],
+    seen: &Seen<'_>,
+) {
+    draw.push();
     draw.scale(fixed_scale);
     if let Some(at) = model.bones.iter().find(|b| b.name.eq_ignore_ascii_case("fixed")) {
         // Back from where the locator stands and how it is turned.
@@ -363,6 +376,41 @@ mod tests {
             }
         }
         assert!(tried > 60, "{tried} places");
+    }
+
+    /// On a pegboard a gun lies flat against the wall, in the middle of its place, top up.
+    #[test]
+    fn the_real_guns_lie_flat_on_a_board() {
+        let Some(dir) = crate::gunpack::installer::ref_tacz_dir() else {
+            return;
+        };
+        let mut assets = crate::client_render::display_data::ClientAssetStore::default();
+        assets.load_from_dir(&dir);
+        let mut tried = 0;
+        for (id, disp) in assets.gun_displays.clone() {
+            let model = disp.model.as_ref().and_then(|m| assets.read_geo_json(m));
+            let Some(geo) =
+                model.and_then(|t| crate::client_render::bedrock_geo::parse_bedrock_geo(&t).ok())
+            else {
+                continue;
+            };
+            let model = crate::client_render::bedrock_geo::bake_model(&geo);
+            let start = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+            let mut t = Tracker { at: vec![start], seen: Vec::new() };
+            hang(&mut t, &model, "gun", disp.transform.scale.fixed, &Seen::outside(0, false, &[]));
+            assert_eq!(t.at.len(), 1);
+            let span: [f32; 3] = std::array::from_fn(|a| {
+                let all = || t.seen.iter().map(|v| v[a]);
+                all().fold(f32::MIN, f32::max) - all().fold(f32::MAX, f32::min)
+            });
+            let mid: [f32; 3] =
+                std::array::from_fn(|a| t.seen.iter().map(|v| v[a]).sum::<f32>() / t.seen.len() as f32);
+            assert!(span[0] > span[2] * 1.2, "{id}: {span:?}");
+            // Long barrels reach far from the point the pack hangs them by.
+            assert!(mid[0].abs() < 1.5 && mid[1].abs() < 0.6 && mid[2].abs() < 0.2, "{id}: around {mid:?}");
+            tried += 1;
+        }
+        assert!(tried > 40, "{tried} guns");
     }
 
     /// Held as the packs' animations pose the arms, a gun is in its owner's hand and near the other.

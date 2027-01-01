@@ -116,6 +116,60 @@ pub fn ingredient_matches(host: &dyn mod_api::Host, item: ItemKey, spec: &Ingred
     }
 }
 
+/// The recipe's workbench tab, as TaCZ's `GunSmithTableResult.getGroup`.
+pub fn group_of(store: &GunPackStore, recipe: &GunSmithTableRecipe) -> String {
+    let result = &recipe.result;
+    let group = result.group.clone().or_else(|| {
+        let id = result.id.as_ref()?;
+        match result.result_type.as_str() {
+            "gun" => store.guns_index.get(id).map(|i| i.gun_type.to_ascii_lowercase()),
+            "attachment" => store
+                .attachments_index
+                .get(id)
+                .and_then(|i| serde_json::to_value(i.attachment_type).ok()?.as_str().map(str::to_owned)),
+            "ammo" => Some("ammo".into()),
+            _ => None,
+        }
+    });
+    match group {
+        Some(g) if g.contains(':') => g,
+        Some(g) => format!("tacz:{g}"),
+        None => "tacz:misc".into(),
+    }
+}
+
+/// Whether a workbench makes a recipe (`GunSmithTableMenu.getRecipe`): its filter lets it through and
+/// it has a tab for it. The gun smith table makes everything while its limit is off.
+pub fn offers(store: &GunPackStore, block: &str, recipe_id: &ResourceId, recipe: &GunSmithTableRecipe) -> bool {
+    if block == crate::workbench::BENCHES[0].0 && !crate::config::DEFAULT_TABLE_LIMIT.get() {
+        return true;
+    }
+    let Some(data) = ResourceId::parse(block).ok().and_then(|id| {
+        store.blocks_data.get(&store.blocks_index.get(&id).map_or_else(|| id.clone(), |i| i.data.clone()))
+    }) else {
+        return false;
+    };
+    let filter = data.filter.as_ref().and_then(|f| store.compile_recipe_filter(f).ok().flatten());
+    let group = group_of(store, recipe);
+    filter.is_none_or(|f| f.is_allowed(recipe_id)) && data.tabs.iter().any(|t| t.id.to_string() == group)
+}
+/// The workbenches within a player's reach.
+fn benches_near(host: &dyn ServerHost, player: PlayerRef) -> Vec<String> {
+    let mut out = Vec::new();
+    let (Some(level), Some(at)) = (player.entity().level(host), player.entity().position(host)) else { return out };
+    let at = at.map(|v| v.floor() as i32);
+    for n in 0..13_i32.pow(3) {
+        let pos = [at[0] + n % 13 - 6, at[1] + n / 13 % 13 - 6, at[2] + n / 169 - 6];
+        if let Some(name) = level.block_state(host, pos).and_then(|s| crate::interact::block_name(host, s))
+            && crate::workbench::BENCHES.iter().any(|b| b.0 == name)
+            && !out.contains(&name)
+        {
+            out.push(name);
+        }
+    }
+    out
+}
+
 impl TaczRuntime {
     fn give_attachment(&self, host: &mut dyn ServerHost, player: PlayerRef, what: &AttachmentStack) {
         if let Some(key) = self.attachment_key.get().copied()
@@ -221,6 +275,7 @@ impl TaczRuntime {
             self.drop_all_ammo(host, player, &store, &mut item);
         }
         self.store_gun(host, player, stack, item);
+        crate::advancements::refit(host, player);
     }
 
     pub fn remove_attachment(&self, host: &mut dyn ServerHost, player: PlayerRef, kind: AttachmentType) {
@@ -324,7 +379,11 @@ impl TaczRuntime {
     /// Takes the recipe's materials and hands over the result; creative players pay nothing.
     pub fn craft(&self, host: &mut dyn ServerHost, player: PlayerRef, recipe: &ResourceId) {
         let store = self.store.load_full();
-        let Some(recipe) = store.recipes.get(recipe) else { return };
+        let id = recipe;
+        let Some(recipe) = store.recipes.get(id) else { return };
+        if !benches_near(host, player).iter().any(|b| offers(&store, b, id, recipe)) {
+            return;
+        }
         let Some(id) = recipe.result.id.clone() else { return };
         if player.has_infinite_materials(host) != Some(true) && !self.take_materials(host, player, recipe) {
             return;

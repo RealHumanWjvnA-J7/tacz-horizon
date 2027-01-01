@@ -15,7 +15,7 @@ of TaCZ's own source.
 | 3. Bullets and damage | `entity`, `util`, `event.ammo` | Done in 0.6.0 |
 | 4. Animation, first person, scopes | `api.client.animation`, `client.model`, `client.renderer` | Done in 0.7.0 |
 | 5. Screens, HUD, sounds, options | `client.gui`, `client.sound`, `config` | Done in 0.7.0, but for what is under "Missing" |
-| 6. Blocks, crafting, packs, commands, loot | `block`, `crafting`, `resource.network`, `command`, `loot` | |
+| 6. Blocks, crafting, packs, commands, loot | `block`, `crafting`, `resource.network`, `command`, `loot` | Done in 0.8.0, but for what is under "Missing" |
 
 Stage 1 differs from TaCZ on purpose in five places. A reload asked for up to 1.5 seconds too soon is kept, not dropped.
 Only a pull of the trigger or a sprint that comes after a shell by shell reload began ends it. The client knows of its
@@ -39,6 +39,13 @@ its lens on the graphics card, with Horizon's own means.
 
 Stage 5 differs from TaCZ in these places. The crawl key switches lying down on and off unless "Hold To Crawl" is on,
 which it is in TaCZ. Numbers, glass, pots and the like that TaCZ lets a server list block by block are fixed or tags.
+
+Stage 6 differs from TaCZ in these places. What hangs on a wall is drawn once and kept until it changes, so there is no
+see-through preview of what you are about to hang; the yellow outline shows where it goes. The target minecart runs on
+rails by a simpler rule of this port's own: detector rails don't notice it, and nothing can ride in it. Packs write their
+advancements for 1.20.1, so this port watches for what they ask and grants them itself. They show ordinary items as
+pictures, and this port's own words where a language has none. Workbench clicks are taken only with a fitting workbench
+within six blocks.
 
 ## Tested with the real default pack
 
@@ -64,8 +71,10 @@ Point `TACZ_PACK_DIR` and `TACZ_REF_DIR` at a folder with the unpacked `tacz_def
 |---|---|
 | End crystals | Bullets go through them: the game doesn't list them among a level's entities for mods |
 | Gun scripts | `getNbt` and `getEntityUtil`. The default pack uses neither |
-| Loot | Packs' loot injectors (the default pack has one: a Taurus 943 in the bonus chest) |
-| Servers | Sending gun packs, or links to them, to players who lack them |
+| Loot | Conditions in packs' loot other than a chance. The default pack uses none |
+| Recipes | Results other than guns, ammo and attachments, such as TaCZ's own painting. The default pack has none |
+| Targets | The skin of the player a target is named after |
+| Servers | Models, pictures and sounds of packs a player lacks: only the guns' numbers are sent, as in TaCZ. Links to packs |
 | Controllers | Rumble by `controllable` |
 | Options | Gun LOD distance, target distances, reload on respawn, crawling without a gun, laser fade, ids in tooltips |
 | Hotbar guns of other players | Their client alone knows what is in it. TaCZ has the same limit |

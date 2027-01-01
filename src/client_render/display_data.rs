@@ -437,6 +437,8 @@ pub struct AmmoDisplay {
     pub hit_surface_particles: Vec<HitSurfaceParticle>,
     #[serde(default)]
     pub hit_block_particle_count: Option<u32>,
+    #[serde(default)]
+    pub transform: GunTransformDisplay,
     /// What it looks like in flight: rockets and grenades have this.
     #[serde(default)]
     pub entity: Option<AmmoEntityDisplay>,

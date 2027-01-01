@@ -167,6 +167,12 @@ pub fn restore(host: &mut dyn ServerHost, placer: Option<PlayerRef>, pos: [i32; 
     }
 }
 
+fn tell(host: &mut dyn ServerHost, player: PlayerRef, key: &str, words: &str, with: &[String]) {
+    let with = with.iter().map(mod_api::Text::literal).collect();
+    let line = mod_api::Text::translate_with_fallback(format!("message.tacz.ammo_storage.{key}"), words, with);
+    let _ = player.action_bar(host, line);
+}
+
 pub struct Request<'a> {
     pub op: u8,
     pub pos: [i32; 3],
@@ -224,7 +230,21 @@ pub fn serve(
                 }
             }
             if contents == before {
+                if request.op == OP_FILL_BOX && boxed.capacity(size(&id)) > boxed.count {
+                    tell(host, player, "no_ammo_box_stock", "No such ammo is stored here", &[]);
+                }
                 return None;
+            }
+            let moved = contents.0.iter().find(|c| c.0 == id).map_or(0, |c| c.1)
+                .abs_diff(before.0.iter().find(|c| c.0 == id).map_or(0, |c| c.1));
+            let name = crate::gunpack::lang::ammo_name(id.namespace(), id.path());
+            let (key, words, sound) = match request.op {
+                OP_FILL_BOX => ("picked", "Took %s x%s", "minecraft:item.armor.equip_iron"),
+                _ => ("unloaded", "Stored %s x%s", "minecraft:item.bundle.remove_one"),
+            };
+            tell(host, player, key, words, &[name, moved.to_string()]);
+            if let Some(at) = player.entity().position(host) {
+                let _ = level.play_sound(host, sound, at, mod_api::SoundSource::Players, 0.8, 1.0);
             }
             boxed.write(&mut stack);
             if let Some(living) = host.living(player.entity()) {
@@ -268,7 +288,9 @@ pub fn serve(
 }
 
 #[derive(Clone)]
-pub struct StorageBlock;
+pub struct StorageBlock {
+    pub runtime: std::sync::Arc<crate::runtime::TaczRuntime>,
+}
 
 #[mod_api::horizon_part]
 impl BlockPart for StorageBlock {
@@ -277,6 +299,18 @@ impl BlockPart for StorageBlock {
         // The front towards the placer.
         let facing = (((crate::workbench::placement_yaw(event.context) / 90.0).round() as i32) + 2).rem_euclid(4) as usize;
         level.block_state_id(&format!("{}[facing={}]", STORAGES[tier].0, FACINGS[facing])).map(Some)
+    }
+
+    fn has_analog_output(&self, _: &dyn LevelHost, event: &mut mod_api::HasAnalogOutputEvent) {
+        event.output = true;
+    }
+    fn analog_output(&self, level: &dyn LevelHost, event: &mut mod_api::AnalogOutputEvent) {
+        let pos = [event.pos.x, event.pos.y, event.pos.z];
+        let tier = level.state_string(event.state).and_then(|n| parse(&n)).map_or(0, |p| p.0);
+        if let Some(data) = level.block_entity_data_at(pos) {
+            let store = self.runtime.store.load_full();
+            event.output = Contents::read(&data).comparator_signal(stack_size(&store), STORAGES[tier].1);
+        }
     }
 }
 

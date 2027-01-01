@@ -47,7 +47,6 @@ pub mod stats;
 pub mod state;
 pub mod sway;
 pub mod third_person;
-pub mod workbench_gui;
 pub mod world_atlas;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -252,6 +251,8 @@ pub struct ClientRenderState {
     pub storages: Vec<Option<std::sync::Arc<bench::Bench>>>,
     /// Pre-baked prop block and `target_minecart` models.
     pub props: Option<props::PropsCache>,
+    /// Targets that aren't upright: how far each leaned a tick ago and now, in degrees.
+    pub fallen: HashMap<[i32; 3], (f32, f32)>,
     /// The gun each humanoid holds, whether they are left-handed, and when that was last seen
     /// (`get_arm_pose` tells, and says nothing of an empty hand).
     pub third_person_held: HashMap<u32, (crate::gun_fsm::item_state::GunItemState, bool, i64)>,
@@ -371,6 +372,7 @@ impl Default for ClientRenderState {
             ammo_boxes: Vec::new(),
             storages: Vec::new(),
             props: None,
+            fallen: HashMap::new(),
             third_person_held: HashMap::new(),
             player_anims: HashMap::new(),
         }

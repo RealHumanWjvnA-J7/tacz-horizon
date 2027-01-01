@@ -43,6 +43,10 @@ pub fn shell_skin(texture: &ResourceId) -> String {
     sprite(&texture_key("shell", texture))
 }
 
+pub fn ammo_skin(texture: &ResourceId) -> String {
+    sprite(&texture_key("ammo", texture))
+}
+
 pub fn flash_skin(texture: &ResourceId) -> String {
     sprite(&texture_key("flash", texture))
 }
@@ -119,8 +123,37 @@ fn particle_levels(sprites: &mut Sprites, def: &ParticleDef, tex: DecodedTexture
     }
 }
 
+/// Textures of the mod's own that `world.json` doesn't list.
+const OWN: [(&str, &[u8]); 4] = [
+    ("prop/pegboard_corner", include_bytes!("../../assets/tacz/textures/block/peg_board_cornor.png")),
+    ("prop/glow_pegboard_corner", include_bytes!("../../assets/tacz/textures/block/glow_pegboard_cornor.png")),
+    (
+        "prop/glow_pegboard_corner_gray",
+        include_bytes!("../../assets/tacz/textures/block/glow_pegboard_cornor_grayscale.png"),
+    ),
+    ("prop/target_minecart", include_bytes!("../../assets/tacz/textures/entity/target_minecart.png")),
+];
+
+/// A picture without its colours, to be dyed.
+fn grey(tex: &DecodedTexture) -> DecodedTexture {
+    let mut out = tex.clone();
+    for p in out.rgba.chunks_exact_mut(4) {
+        let light = (u32::from(p[0]) * 77 + u32::from(p[1]) * 151 + u32::from(p[2]) * 28) >> 8;
+        p[..3].fill(light as u8);
+    }
+    out
+}
+
 fn gather(assets: &mut ClientAssetStore, store: &GunPackStore) -> Sprites {
     let mut sprites = Sprites::new();
+    for (name, bytes) in OWN {
+        let tex = DecodedTexture::decode_png(bytes).ok();
+        if name == "prop/pegboard_corner" {
+            // There is no grey one of the plain corner.
+            add(&mut sprites, format!("{name}_gray"), tex.as_ref().map(grey));
+        }
+        add(&mut sprites, name.into(), tex);
+    }
     add(&mut sprites, "fx/scope_glass".into(), Some(glass([12, 10, 4], 34.0)));
     add(&mut sprites, "fx/thermal_glass".into(), Some(glass([58, 58, 60], 196.0)));
     add(&mut sprites, "fx/laser_beam".into(), Some(laser_beam()));
@@ -165,6 +198,11 @@ fn gather(assets: &mut ClientAssetStore, store: &GunPackStore) -> Sprites {
     for id in shells {
         let tex = assets.get_texture(&id).cloned();
         add(&mut sprites, texture_key("shell", &id), tex);
+    }
+    let rounds: Vec<ResourceId> = assets.ammo_displays.values().filter_map(|a| a.texture.clone()).collect();
+    for id in rounds {
+        let tex = assets.get_texture(&id).cloned().map(|t| shrink(t, 256));
+        add(&mut sprites, texture_key("ammo", &id), tex);
     }
     let particles: Vec<ParticleDef> = assets
         .particle_defs

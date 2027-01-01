@@ -150,6 +150,11 @@ pub struct TaczRuntime {
     loaded: AtomicBool,
     pub(crate) reload_generation: AtomicU64,
     pub(crate) last_pack_fingerprint: AtomicU64,
+    /// Which state of the packs each player has been sent, and that in parts.
+    sent_packs: Mutex<(u64, Vec<crate::network::sync_packets::GunPackSyncPart>, HashMap<PlayerRef, u64>)>,
+    /// A client on a server: what has come of its packs, and whether they are in use.
+    got_packs: Mutex<Vec<crate::gunpack::net_cache::GunPackSyncChunk>>,
+    uses_server_packs: std::sync::atomic::AtomicBool,
     pub(crate) last_empty_scan_ms: AtomicI64,
     fsm: GunFsmService,
     /// The packs' own gun logic, for the packs of this `reload_generation`.
@@ -166,10 +171,10 @@ pub struct TaczRuntime {
     pub ammo_box_key: OnceLock<ItemKey>,
     pub attachment_key: OnceLock<ItemKey>,
     pub target_minecart_item_key: OnceLock<ItemKey>,
-    pub dye_keys: OnceLock<Vec<(ItemKey, u32)>>,
+    pub pegboard_items: OnceLock<[ItemKey; 2]>,
+    server_ticks: std::sync::atomic::AtomicU64,
     pub target_minecart_entity_key: OnceLock<Option<mod_api::EntityTypeKey>>,
     player_entity_key: OnceLock<Option<mod_api::EntityTypeKey>>,
-    pub target_carts: Mutex<Vec<crate::props::TrackedCart>>,
     pub remote_entity_data: Mutex<HashMap<i32, RemoteEntityData>>,
     /// Where whoever is shooting this moment looks, by their own word.
     shot_looks: Mutex<HashMap<PlayerRef, [f32; 2]>>,
@@ -177,7 +182,6 @@ pub struct TaczRuntime {
     pub player_actions: Mutex<Vec<(i32, Action, i64)>>,
     /// What each player's own state was when it was last told, and at which tick.
     told_entity_data: Mutex<HashMap<PlayerRef, (RemoteEntityData, i64)>>,
-    next_cart_id: std::sync::atomic::AtomicI64,
     water_fluid_key: OnceLock<Option<mod_api::FluidKey>>,
     told_gun_state: Mutex<HashMap<PlayerRef, ServerMessageGunState>>,
     /// This client's own player: what they do with their gun.
@@ -202,43 +206,6 @@ pub fn has_infinite_reserve(is_creative: bool) -> bool {
 }
 
 impl TaczRuntime {
-    /// Spawns a mod-tracked `tacz:target_minecart` fallback entity (`id <= -100`).
-    pub fn spawn_tracked_cart(&self, level: LevelRef, pos: [f64; 3], yaw: f32) -> i64 {
-        let seq = self.next_cart_id.fetch_add(1, Ordering::Relaxed);
-        let id = -100 - seq.abs();
-        if let Ok(mut carts) = self.target_carts.lock() {
-            carts.push(crate::props::TrackedCart { id, level, pos, yaw });
-        }
-        id
-    }
-
-    /// Removes the nearest mod-tracked `tacz:target_minecart` within `max_dist` blocks of `pos`.
-    pub fn remove_tracked_cart_near(&self, level: LevelRef, pos: [f64; 3], max_dist: f64) -> bool {
-        let Ok(mut carts) = self.target_carts.lock() else {
-            return false;
-        };
-        let max_sq = max_dist * max_dist;
-        let best = carts
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.level == level)
-            .map(|(i, c)| {
-                let d = (c.pos[0] - pos[0]).powi(2)
-                    + (c.pos[1] - pos[1]).powi(2)
-                    + (c.pos[2] - pos[2]).powi(2);
-                (i, d)
-            })
-            .filter(|(_, d)| *d <= max_sq)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(i, _)| i);
-        if let Some(idx) = best {
-            carts.remove(idx);
-            true
-        } else {
-            false
-        }
-    }
-
     /// Reloads gunpacks and translations from `dir`, updating the fingerprint and bumping
     /// `reload_generation` so client render caches refresh cleanly.
     pub(crate) fn reload_gunpacks(&self, dir: &std::path::Path) -> usize {
@@ -263,6 +230,9 @@ impl TaczRuntime {
 
     /// Re-scans `dir` only if empty and the cooldown elapsed, or if its directory fingerprint changed.
     pub(crate) fn maybe_reload_if_changed(&self, dir: &std::path::Path) {
+        if self.uses_server_packs.load(Ordering::Relaxed) {
+            return;
+        }
         let now = now_millis();
         let is_empty = self.store.load_full().guns_index.is_empty();
         if is_empty && now.saturating_sub(self.last_empty_scan_ms.load(Ordering::Relaxed)) < 2000 {
@@ -274,7 +244,72 @@ impl TaczRuntime {
         }
     }
 
-    fn load_once(&self, dir: std::path::PathBuf) {
+    /// Sends players who came from elsewhere what this server's packs say, at first and whenever it
+    /// changes (`ServerMessageSyncGunPack`).
+    fn send_packs(&self, host: &mut dyn ServerHost, players: &[PlayerRef]) {
+        let now = self.reload_generation.load(Ordering::Relaxed);
+        let Ok(mut sent) = self.sent_packs.lock() else { return };
+        sent.2.retain(|p, _| players.contains(p));
+        for player in players {
+            if sent.2.get(player) == Some(&now) || player.is_singleplayer_owner(host) {
+                continue;
+            }
+            if sent.0 != now || sent.1.is_empty() {
+                let store = self.store.load_full();
+                sent.0 = now;
+                sent.1 = match store.to_network_cache() {
+                    Ok(cache) => cache.split_chunks(now).into_iter().map(Into::into).collect(),
+                    Err(e) => {
+                        log::warn!("[tacz] the gun packs can't be sent to players: {e}");
+                        Vec::new()
+                    }
+                };
+            }
+            if let Some(net) = self.payloads.get() {
+                for part in &sent.1 {
+                    let _ = net.s2c_gunpack_sync_part.send(host, *player, part);
+                }
+            }
+            sent.2.insert(*player, now);
+        }
+    }
+    /// A part of a server's packs came. With the last one, its guns are as the server has them; what
+    /// they look like and sound like is still the client's own.
+    fn take_pack_part(&self, part: crate::gunpack::net_cache::GunPackSyncChunk) {
+        let Ok(mut got) = self.got_packs.lock() else { return };
+        if got.first().is_some_and(|g| g.transfer_id != part.transfer_id) {
+            got.clear();
+        }
+        let all = part.total_chunks as usize;
+        got.push(part);
+        if got.len() < all {
+            return;
+        }
+        let parts = std::mem::take(&mut *got);
+        let whole = crate::gunpack::net_cache::NetworkGunPackCache::reassemble_chunks(&parts)
+            .and_then(|cache| GunPackStore::from_network_cache(&cache));
+        match whole {
+            Ok(mut store) => {
+                store.scripts.clone_from(&self.store.load_full().scripts);
+                log::info!("[tacz] using the server's gun packs: {} guns", store.guns_index.len());
+                self.uses_server_packs.store(true, Ordering::Relaxed);
+                self.store.swap(store);
+                self.reload_generation.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(e) => log::warn!("[tacz] the server's gun packs came broken: {e}"),
+        }
+    }
+    /// Off the server: back to the packs in the folder.
+    pub(crate) fn leave_server(&self, dir: &std::path::Path) {
+        if let Ok(mut got) = self.got_packs.lock() {
+            got.clear();
+        }
+        if self.uses_server_packs.swap(false, Ordering::Relaxed) {
+            self.reload_gunpacks(dir);
+        }
+    }
+
+    pub(crate) fn load_once(&self, dir: std::path::PathBuf) {
         if self.loaded.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -803,7 +838,14 @@ impl TaczRuntime {
     pub fn server_tick(&self, host: &mut dyn ServerHost) {
         self.load_once(host.instance_dir().join("tacz"));
         let now = now_millis();
-        for player in host.players().server_players() {
+        crate::display::tick(self, host);
+        let looks = self.server_ticks.fetch_add(1, Ordering::Relaxed) % 20 == 0;
+        let players = host.players().server_players();
+        self.send_packs(host, &players);
+        for player in players {
+            if looks {
+                crate::advancements::look(self, host, player);
+            }
             let dead = host
                 .living(player.entity())
                 .and_then(|l| l.health(host))
@@ -1294,45 +1336,7 @@ impl TaczRuntime {
                     is_pickable: true,
                 });
             }
-            let tracked_hits: Vec<(i64, [f64; 3])> = self
-                .target_carts
-                .lock()
-                .map(|carts| {
-                    carts
-                        .iter()
-                        .filter(|tc| {
-                            tc.level == b.level
-                                && tc.pos[0] >= min[0] - 0.6
-                                && tc.pos[0] <= max[0] + 0.6
-                                && tc.pos[1] >= min[1] - 1.8
-                                && tc.pos[1] <= max[1] + 0.2
-                                && tc.pos[2] >= min[2] - 0.6
-                                && tc.pos[2] <= max[2] + 0.6
-                        })
-                        .map(|tc| {
-                            cands.push(RaycastEntityCandidate {
-                                entity_id: tc.id,
-                                entity_type: Some(crate::props::ENTITY_TARGET_MINECART_ID.to_owned()),
-                                pos: tc.pos,
-                                bbox: Aabb::new(
-                                    [tc.pos[0] - 0.5, tc.pos[1], tc.pos[2] - 0.5],
-                                    [tc.pos[0] + 0.5, tc.pos[1] + 1.65, tc.pos[2] + 0.5],
-                                ),
-                                velocity: [0.0; 3],
-                                eye_height: None,
-                                root_vehicle_id: None,
-                                rides: false,
-                                is_player: false,
-                                is_crouching: false,
-                                is_alive: true,
-                                is_pickable: true,
-                            });
-                            (tc.id, tc.pos)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            // Entity lookup uses real entity ids (owner is -1, tracked carts are <= -100).
+            // Entity lookup uses real entity ids (the owner's is -1).
             let owner = b.owner;
             let owner_player = b.owner_player;
             let attacker_id = owner.map(|o| o.id() as i32).unwrap_or(0);
@@ -1361,7 +1365,7 @@ impl TaczRuntime {
                 &mut Damage {
                     shared: &shared,
                     cart_key,
-                    tracked_hits: &tracked_hits,
+                    damage_told: RefCell::new(false),
                     knockback: RefCell::new(None),
                     knockback_applied: RefCell::new(false),
                 },
@@ -1449,6 +1453,8 @@ impl TaczRuntime {
                             at: hit_pos,
                             side: crate::strike::side_of(normal),
                         };
+                        let target_state =
+                            b.level.block_state(host, block_pos).and_then(|s| host.block_state_string(s));
                         let broke = strike.answer(host);
                         // An explosion leaves no hole.
                         if exploded.is_some() {
@@ -1457,16 +1463,14 @@ impl TaczRuntime {
                         hit_block = true;
                         let target =
                             crate::ballistics::raycast::strip_block_properties(&block_id) == "tacz:target";
-                        if target {
-                            let pitch = 0.95 + self.next_rand() as f32 * 0.1;
-                            let _ = b.level.play_sound(
-                                host,
-                                "tacz:target_block_hit",
-                                hit_pos,
-                                SoundSource::Blocks,
-                                1.0,
-                                pitch,
-                            );
+                        if target && let Some(name) = target_state {
+                            let shot = crate::props::Shot {
+                                at: hit_pos,
+                                side: strike.side,
+                                by: owner_player,
+                                damage: Some(round_damage),
+                            };
+                            crate::props::target_struck(host, b.level, block_pos, &name, shot);
                         }
                         let word = ServerMessageBulletHitBlock {
                             hit_x: hit_pos[0],
@@ -1677,7 +1681,8 @@ impl BlockClipWorld for Clip<'_, '_> {
 struct Damage<'a, 'b> {
     shared: &'b Shared<'a>,
     cart_key: Option<mod_api::EntityTypeKey>,
-    tracked_hits: &'b [(i64, [f64; 3])],
+    /// A shot says what it did to a target minecart once.
+    damage_told: RefCell<bool>,
     knockback: RefCell<Option<(i64, f32)>>,
     knockback_applied: RefCell<bool>,
 }
@@ -1730,36 +1735,16 @@ impl DamageTargetBackend for Damage<'_, '_> {
         _bullet_id: Option<u64>,
         _shooter_id: Option<i64>,
     ) -> bool {
-        if target_id <= -100
-            && let Some((_, pos)) = self.tracked_hits.iter().find(|(id, _)| *id == target_id)
-        {
-            let mut h = self.shared.host.borrow_mut();
-            let pitch = 0.9 + self.shared.level.with_random(&mut **h, |r| r.next_float()).unwrap_or(0.5) * 0.1;
-            let _ = self.shared.level.play_sound(
-                &mut **h,
-                "tacz:target_block_hit",
-                *pos,
-                SoundSource::Blocks,
-                8.0,
-                pitch,
-            );
-            return true;
-        }
         let Some(e) = self.shared.entity(target_id) else {
             return false;
         };
         let mut h = self.shared.host.borrow_mut();
         if self.cart_key.is_some() && e.kind(&**h) == self.cart_key {
-            if let Some(pos) = e.position(&**h) {
-                let pitch = 0.9 + self.shared.level.with_random(&mut **h, |r| r.next_float()).unwrap_or(0.5) * 0.1;
-                let _ = self.shared.level.play_sound(
-                    &mut **h,
-                    "tacz:target_block_hit",
-                    pos,
-                    SoundSource::Blocks,
-                    8.0,
-                    pitch,
-                );
+            if !self.damage_told.replace(true) {
+                let by = self.shared.owner.and_then(|o| h.player(o.known_uuid(&**h)?));
+                let at = e.position(&**h).unwrap_or_default();
+                let shot = crate::props::Shot { at, side: 0, by, damage: Some(amount) };
+                crate::props::cart_struck(&mut **h, e, shot);
             }
             return true;
         }
@@ -1844,6 +1829,7 @@ impl DamageTargetBackend for Damage<'_, '_> {
 
 pub static EXPLOSION_PARTICLE: std::sync::OnceLock<mod_api::ParticleKey> = std::sync::OnceLock::new();
 pub static BLOCK_PARTICLE: std::sync::OnceLock<mod_api::ParticleKey> = std::sync::OnceLock::new();
+pub static SPARKLE_PARTICLE: std::sync::OnceLock<mod_api::ParticleKey> = std::sync::OnceLock::new();
 pub static LAVA_PARTICLE: std::sync::OnceLock<mod_api::ParticleKey> = std::sync::OnceLock::new();
 pub static TRAIL_PARTICLES: std::sync::OnceLock<HashMap<String, mod_api::ParticleKey>> =
     std::sync::OnceLock::new();
@@ -2617,6 +2603,10 @@ impl NetworkPacketDispatcher for TaczRuntime {
                 },
             );
         }
+    }
+
+    fn on_s2c_gunpack_part(&self, msg: crate::network::sync_packets::GunPackSyncPart) {
+        self.take_pack_part(msg.into());
     }
 
     fn on_s2c_player_action(

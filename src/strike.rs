@@ -49,7 +49,7 @@ pub fn target_power(at: [f64; 3], side: u8) -> i32 {
 }
 
 /// A state's name with one property changed.
-fn with(name: &str, property: &str, value: &str) -> Option<String> {
+pub(crate) fn with(name: &str, property: &str, value: &str) -> Option<String> {
     let (block, rest) = name.strip_suffix(']')?.split_once('[')?;
     let mut found = false;
     let all: Vec<String> = rest

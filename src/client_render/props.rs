@@ -1,38 +1,48 @@
-//! World and inventory renderers for TaCZ prop blocks and entities:
-//! `target`, `statue`, `gun_pegboard`, `glow_gun_pegboard`, `gun_display_case`, and `target_minecart`.
+//! How the target, the statue, the target minecart, the pegboards and the display cases look, in the
+//! world, in the hand and in the inventory (`TargetRenderer`, `StatueRenderer`, `GunPegboardRenderer`,
+//! `GunDisplayCaseRenderer`, `TargetMinecartRenderer`, `GunPegboardHighlightEvent`).
 
 use std::sync::Arc;
 
 use mod_api::{
-    BlockEntityDrawContext, BlockEntityPart, BlockEntityRenderBoundingBoxEvent,
-    BlockEntitySubmitEvent, BlockPart, ClientHost, Identifier, ItemDecorationsEvent, ItemPart,
-    PackType, WorldDepth, WorldDrawContext, WorldQuad,
+    BlockEntityClientTickEvent, BlockEntityClientTicksEvent, BlockEntityDrawContext, BlockEntityPart,
+    BlockEntityRenderBoundingBoxEvent, BlockEntitySubmitEvent, BlockEntityUpdateTagEvent,
+    BlockEntityViewDistanceEvent, BlockPart, ClientHost, Compound, CrosshairTarget, EntityRenderState, EntityRenderer,
+    Identifier, ItemDecorationsEvent, ItemDisplayContext, ItemPart, ItemStack, PackType, ParticleOptions, WorldDepth,
+    WorldDrawContext, WorldLine,
 };
 
 use super::ClientRenderState;
-use super::bedrock_geo::{bake_model, parse_bedrock_geo};
+use super::bedrock_geo::{bake_model, parse_bedrock_geo, to_horizon_pos};
 use super::bench::{Bench, ICON, Quad, element_quads, icon, quads, upload};
 use super::display_data::DecodedTexture;
-use crate::props::{
-    BLOCK_GLOW_GUN_PEGBOARD, BLOCK_GUN_DISPLAY_CASE, BLOCK_GUN_PEGBOARD, BLOCK_STATUE,
-    BLOCK_TARGET, parse_display_case, parse_facing, parse_is_main, parse_pegboard,
-    read_pegboard_color,
-};
+use super::third_person::{draw_tp_attachment, hang};
+use crate::display::{CASE, GLOW_PEGBOARD, PEGBOARD, Shown, Wall, dyed, facing_of, property, step};
+use crate::gun_fsm::item_state::{GunItemState, read_ammo_id_from_stack, read_attachment_from_stack};
+use crate::gunpack::store::GunPackStore;
+use crate::props::{BLOCK_STATUE, BLOCK_TARGET};
 use crate::runtime::TaczRuntime;
 
-/// Facing turns (deg) matching `FACINGS = ["south", "west", "north", "east"]`.
-const PROP_TURNS: [f32; 4] = [180.0, 90.0, 0.0, -90.0];
+/// How far a model that faces north is turned for each of `FACINGS`.
+const TURNS: [f32; 4] = [180.0, 90.0, 0.0, -90.0];
+const FULL_LIGHT: u32 = 0x00F0_00F0;
+/// How far off these are drawn, in blocks.
+const SEEN_FROM: f64 = 128.0;
 
-/// Pre-baked prop models and color-sampled `target_minecart` world geometry.
+/// The models, loaded once.
 #[derive(Clone)]
 pub struct PropsCache {
-    pub target: Option<Arc<Bench>>,
-    pub statue: Option<Arc<Bench>>,
-    pub pegboard: Option<Arc<Bench>>,
-    pub glow_pegboard: Option<Arc<Bench>>,
-    pub display_case_frame: Option<Arc<Bench>>,
-    pub display_case_door: Option<Arc<Bench>>,
-    pub target_minecart_tris: Vec<([[f32; 3]; 4], u32, bool)>,
+    target: Option<Arc<Bench>>,
+    /// The part of the target that falls over, and what about.
+    target_disc: Option<(Arc<Bench>, [f32; 3])>,
+    statue: Option<Arc<Bench>>,
+    /// Plain and glowing, each straight and round a corner.
+    boards: [[Option<Arc<Bench>>; 2]; 2],
+    /// The case's back, its frame by piece, and its glass by what it joins.
+    case_back: Option<Arc<Bench>>,
+    case_frame: Vec<(&'static str, Arc<Bench>)>,
+    case_item: Option<Arc<Bench>>,
+    cart: Option<Arc<Bench>>,
 }
 
 fn read_resource(host: &dyn ClientHost, id: &str) -> Option<Vec<u8>> {
@@ -59,7 +69,8 @@ fn load_bedrock_prop(
     icon_id: Option<&str>,
     yaw: f32,
     skip_bones: &[&str],
-) -> Option<(Arc<Bench>, DecodedTexture)> {
+    only: Option<&str>,
+) -> Option<(Arc<Bench>, [f32; 3])> {
     let bytes = read_resource(host, geo_res)?;
     let geo_text = std::str::from_utf8(&bytes).ok()?;
     let mut model = bake_model(&parse_bedrock_geo(geo_text).ok()?);
@@ -67,7 +78,7 @@ fn load_bedrock_prop(
     let q: Vec<Quad> = model
         .bones
         .iter()
-        .filter(|b| !skip_bones.contains(&b.name.as_str()))
+        .filter(|b| !skip_bones.contains(&b.name.as_str()) && only.is_none_or(|o| b.name == o))
         .flat_map(|b| {
             let glows = b.name.ends_with("_illuminated");
             b.faces
@@ -88,7 +99,7 @@ fn load_bedrock_prop(
             sprites: vec![super::world_atlas::sprite(sprite_id)],
             quads: q,
         }),
-        tex,
+        model.bones.iter().find(|b| Some(b.name.as_str()) == only).map_or([0.0; 3], |b| to_horizon_pos(b.pivot)),
     ))
 }
 
@@ -98,7 +109,6 @@ fn load_element_prop(
     tex_res: &str,
     sprite_id: &str,
     icon_id: Option<&str>,
-    glow_top: bool,
     yaw: f32,
 ) -> Option<Arc<Bench>> {
     let mut all_quads = Vec::new();
@@ -107,15 +117,7 @@ fn load_element_prop(
         let Some(model) = read_json_res(host, res) else {
             continue;
         };
-        let mut q = element_quads(&model, &mut names);
-        if glow_top {
-            for item in &mut q {
-                if item.0.iter().all(|c| c[1] > 0.9) {
-                    item.2 = true;
-                }
-            }
-        }
-        all_quads.extend(q);
+        all_quads.extend(element_quads(&model, &mut names));
     }
     if all_quads.is_empty() {
         return None;
@@ -173,41 +175,68 @@ pub(crate) fn shaded_rgb(tex: &DecodedTexture, face: &super::bedrock_geo::BakedF
     Some(dim(16) | dim(8) | dim(0))
 }
 
-fn build_target_minecart_quads(
-    bench: &Bench,
-    tex: &DecodedTexture,
-) -> Vec<([[f32; 3]; 4], u32, bool)> {
-    let mut out = Vec::with_capacity(bench.quads.len());
-    for (corners, uv, glows, _, _) in &bench.quads {
-        let Some(rgb) = sample_avg_rgb(tex, *uv) else {
-            continue;
-        };
-        let mut raised = *corners;
-        for c in &mut raised {
-            // Lift wheel bottoms (`Y = -3.42` texels) onto ground/rail level.
-            c[1] += 3.42 / 16.0;
-        }
-        out.push((raised, rgb, *glows));
+/// The pieces of a case's frame where it isn't joined to another: its bars, or the corners they make.
+fn frame(joined: [bool; 4]) -> Vec<&'static str> {
+    let [left, right, up, down] = joined;
+    let across: Vec<&str> = [(!up, "up"), (!down, "down")].iter().filter(|s| s.0).map(|s| s.1).collect();
+    let upright: Vec<&str> = [(!left, "right"), (!right, "left")].iter().filter(|s| s.0).map(|s| s.1).collect();
+    let name = |s: &str| FRAME.iter().copied().find(|f| *f == s);
+    if upright.is_empty() || across.is_empty() {
+        return across.iter().chain(&upright).filter_map(|s| name(&format!("edge_{s}"))).collect();
     }
-    out
+    upright.iter().flat_map(|u| across.iter().map(move |a| format!("corner_{u}_{a}"))).filter_map(|s| name(&s)).collect()
+}
+const FRAME: [&str; 8] = [
+    "edge_up",
+    "edge_down",
+    "edge_left",
+    "edge_right",
+    "corner_left_up",
+    "corner_left_down",
+    "corner_right_up",
+    "corner_right_down",
+];
+/// The glass of a shut case: it reaches to where the case is joined. Left, right, up and down count
+/// as 8, 4, 2 and 1; the numbers are where on the texture it is.
+const GLASS: [[f32; 4]; 16] = [
+    [7.125, 0.125, 8.875, 1.875],
+    [0.5, 6.875, 2.25, 8.75],
+    [2.25, 6.875, 4.0, 8.75],
+    [0.0, 11.625, 1.75, 13.625],
+    [0.0, 1.75, 1.875, 3.5],
+    [9.5, 9.625, 11.5, 11.625],
+    [13.375, 9.625, 15.375, 11.625],
+    [1.625, 9.625, 3.625, 11.625],
+    [0.0, 0.0, 1.875, 1.75],
+    [7.5, 9.625, 9.5, 11.625],
+    [11.375, 9.625, 13.375, 11.625],
+    [0.0, 9.625, 2.0, 11.625],
+    [2.0, 11.75, 4.0, 13.5],
+    [3.5, 9.625, 5.5, 11.625],
+    [5.5, 9.75, 7.5, 11.75],
+    [2.125, 0.0, 4.125, 2.0],
+];
+fn glass(joined: [bool; 4]) -> ([[f32; 3]; 4], [f32; 4]) {
+    let at = joined.iter().fold(0, |n, j| n * 2 + usize::from(*j));
+    let [left, right, up, down] = joined;
+    let side = |open: bool, near: f32, far: f32| if open { far } else { near } / 16.0;
+    let (x0, x1) = (side(left, 1.0, 0.0) - 0.5, side(right, 15.0, 16.0) - 0.5);
+    let (y0, y1) = (side(down, 1.0, 0.0), side(up, 15.0, 16.0));
+    let z = 5.0 / 16.0 - 0.5;
+    // As the north side of a block model's element.
+    ([[x1, y1, z], [x1, y0, z], [x0, y0, z], [x0, y1, z]], GLASS[at])
 }
 
-/// Uploads and caches all prop block/entity models and icons once per resource load.
+/// Loads every model and draws the inventory's pictures, once.
 pub fn prepare(host: &mut dyn ClientHost, cr: &mut ClientRenderState) {
     if cr.props.is_some() {
         return;
     }
-    let target = load_bedrock_prop(
-        host,
-        "tacz:models/bedrock/target.json",
-        "tacz:textures/block/target.png",
-        "tacz:prop/target",
-        Some("tacz:prop/target_icon"),
-        15.0,
-        &["head"],
-    )
-    .map(|(b, _)| b);
-
+    let target = ("tacz:models/bedrock/target.json", "tacz:textures/block/target.png", "tacz:prop/target");
+    let _ = load_bedrock_prop(host, target.0, target.1, target.2, Some("tacz:prop/target_icon"), 195.0, &["head"], None);
+    let skip = ["head", "target_upper"];
+    let post = load_bedrock_prop(host, target.0, target.1, target.2, None, 0.0, &skip, None);
+    let disc = load_bedrock_prop(host, target.0, target.1, target.2, None, 0.0, &[], Some("target_upper"));
     let statue = load_bedrock_prop(
         host,
         "tacz:models/bedrock/statue.json",
@@ -216,148 +245,355 @@ pub fn prepare(host: &mut dyn ClientHost, cr: &mut ClientRenderState) {
         None,
         25.0,
         &[],
-    )
-    .map(|(b, _)| b);
-    if let Some(img) = read_png_res(host, "tacz:textures/item/statue.png") {
-        let _ = upload(host, "tacz:prop/statue_icon", img.width, img.height, &img.rgba);
-    }
-
-    let pegboard = load_element_prop(
-        host,
-        &["tacz:models/block/gun_pegboard.json"],
-        "tacz:textures/block/pegboard.png",
-        "tacz:prop/pegboard",
-        Some("tacz:prop/gun_pegboard_icon"),
-        false,
-        215.0,
-    );
-    let glow_pegboard = load_element_prop(
-        host,
-        &["tacz:models/block/glow_gun_pegboard.json"],
-        "tacz:textures/block/glow_pegboard.png",
-        "tacz:prop/glow_pegboard",
-        Some("tacz:prop/glow_gun_pegboard_icon"),
-        true,
-        215.0,
-    );
-    let display_case_frame = load_element_prop(
-        host,
-        &[
-            "tacz:models/block/display_case_back_panel.json",
-            "tacz:models/block/display_case_edge_down.json",
-            "tacz:models/block/display_case_edge_up.json",
-            "tacz:models/block/display_case_edge_left.json",
-            "tacz:models/block/display_case_edge_right.json",
-            "tacz:models/block/display_case_corner_left_down.json",
-            "tacz:models/block/display_case_corner_left_up.json",
-            "tacz:models/block/display_case_corner_right_down.json",
-            "tacz:models/block/display_case_corner_right_up.json",
-        ],
-        "tacz:textures/block/display_case_all.png",
-        "tacz:prop/display_case",
-        Some("tacz:prop/gun_display_case_icon"),
-        false,
-        215.0,
-    );
-    let display_case_door = load_element_prop(
-        host,
-        &["tacz:models/block/display_case_glass_single.json"],
-        "tacz:textures/block/display_case_all.png",
-        "tacz:prop/display_case",
         None,
-        false,
-        215.0,
     );
-    let target_minecart_tris = read_resource(host, "tacz:models/bedrock/target_minecart.json")
-        .and_then(|bytes| std::str::from_utf8(&bytes).ok().map(str::to_owned))
-        .and_then(|geo_text| parse_bedrock_geo(&geo_text).ok())
-        .zip(read_png_res(host, "tacz:textures/entity/target_minecart.png"))
-        .map(|(geo, tex)| {
-            let mut model = bake_model(&geo);
-            super::reticle::flatten(&mut model);
-            let q: Vec<Quad> = model
-                .bones
-                .iter()
-                .filter(|b| !matches!(b.name.as_str(), "head" | "head2"))
-                .flat_map(|b| {
-                    let glows = b.name.ends_with("_illuminated");
-                    b.faces.iter().map(move |f| (f.corners, f.uv, glows, 0usize, 0xFFFFFF))
-                })
-                .collect();
-            let b = Bench { sprites: Vec::new(), quads: q };
-            build_target_minecart_quads(&b, &tex)
-        })
-        .unwrap_or_default();
-    if let Some(img) = read_png_res(host, "tacz:textures/item/target_minecart.png") {
-        let _ = upload(host, "tacz:prop/target_minecart_icon", img.width, img.height, &img.rgba);
+    for name in ["statue", "target_minecart"] {
+        if let Some(img) = read_png_res(host, &format!("tacz:textures/item/{name}.png")) {
+            let _ = upload(host, &format!("tacz:prop/{name}_icon"), img.width, img.height, &img.rgba);
+        }
     }
-
+    let mut board = |model: &str, texture: &str, sprite: &str, picture: Option<&str>| {
+        let model = format!("tacz:models/block/{model}.json");
+        let texture = format!("tacz:textures/block/{texture}.png");
+        load_element_prop(host, &[&model], &texture, &format!("tacz:prop/{sprite}"), picture, 215.0)
+    };
+    let boards = [
+        [
+            board("gun_pegboard", "pegboard", "pegboard", Some("tacz:prop/gun_pegboard_icon")),
+            board("gun_pegboard_corner", "peg_board_cornor", "pegboard_corner", None),
+        ],
+        [
+            board("glow_gun_pegboard", "glow_pegboard", "glow_pegboard", Some("tacz:prop/glow_gun_pegboard_icon")),
+            board("glow_gun_pegboard_corner", "glow_pegboard_cornor", "glow_pegboard_corner", None),
+        ],
+    ];
+    // To be dyed.
+    board("gun_pegboard", "pegboard_grayscale", "pegboard", Some("tacz:prop/gun_pegboard_icon_gray"));
+    board("glow_gun_pegboard", "glow_pegboard_grayscale", "glow_pegboard", Some("tacz:prop/glow_gun_pegboard_icon_gray"));
+    let mut case = |model: &str, picture: Option<&str>| {
+        let model = format!("tacz:models/block/display_case_{model}.json");
+        load_element_prop(
+            host,
+            &[&model],
+            "tacz:textures/block/display_case_all.png",
+            "tacz:prop/display_case",
+            picture,
+            215.0,
+        )
+    };
+    let case_back = case("back_panel", None);
+    let case_item = case("item", Some("tacz:prop/gun_display_case_icon"));
+    let case_frame = FRAME.iter().filter_map(|name| Some((*name, case(name, None)?))).collect();
+    let cart = load_bedrock_prop(
+        host,
+        "tacz:models/bedrock/target_minecart.json",
+        "tacz:textures/entity/target_minecart.png",
+        "tacz:prop/target_minecart",
+        None,
+        0.0,
+        &["head", "head2"],
+        None,
+    );
     cr.props = Some(PropsCache {
-        target,
-        statue,
-        pegboard,
-        glow_pegboard,
-        display_case_frame,
-        display_case_door,
-        target_minecart_tris,
+        target: post.map(|p| p.0),
+        target_disc: disc,
+        statue: statue.map(|s| s.0),
+        boards,
+        case_back,
+        case_frame,
+        case_item,
+        cart: cart.map(|c| c.0),
     });
 }
 
-fn draw_tinted_quads(draw: &mut dyn BlockEntityDrawContext, model: &Bench, sprite: &str, tint: u32) {
-    let saved = draw.light();
-    for (corners, uv, glows, _, _) in &model.quads {
-        if *glows {
-            draw.set_light(0x00F0_00F0);
-        }
+/// A model in another skin and colour.
+fn tinted(draw: &mut dyn BlockEntityDrawContext, model: &Bench, sprite: &str, tint: u32) {
+    for (corners, uv, ..) in &model.quads {
         let _ = draw.quad(sprite, *corners, *uv, tint);
-        if *glows {
-            draw.set_light(saved);
-        }
     }
 }
 
-/// Renders `tacz:target` using TaCZ's bedrock model + red bullseye texture.
+// ---- things on display
+
+/// Draws a stack as it hangs in a frame, about its middle. False when it isn't all there yet.
+fn hung(
+    draw: &mut dyn BlockEntityDrawContext,
+    host: &dyn ClientHost,
+    runtime: &TaczRuntime,
+    cr: &mut ClientRenderState,
+    store: &GunPackStore,
+    stack: &ItemStack,
+) -> bool {
+    let is = |key: &std::sync::OnceLock<mod_api::ItemKey>| key.get() == Some(&stack.item());
+    if is(&runtime.gun_key) {
+        let Some(item) = GunItemState::read_from_stack(stack) else { return true };
+        let Some(model) = cr.get_or_bake_gun_model(store, &item.gun_id).cloned() else { return false };
+        let Some(sprite) = cr.resolve_remote_gun_sprite(store, &item.gun_id) else { return true };
+        let scale = cr.assets.resolve_gun_display(store, &item.gun_id).map_or([1.2; 3], |d| d.transform.scale.fixed);
+        super::mounted::upload(host, cr, store, &item);
+        let mounted = super::mounted::mounted_on(cr, store, &item);
+        let seen = super::parts::Seen::outside(item.ammo_count, item.has_bullet_in_barrel, &mounted);
+        hang(draw, &model, &sprite, scale, &seen);
+        return super::world_atlas::stitched(host, &sprite);
+    }
+    if is(&runtime.attachment_key) {
+        let Some(what) = read_attachment_from_stack(stack) else { return true };
+        let index = store.attachments_index.get(&what.attachment_id);
+        let Some(display) = index.and_then(|i| cr.assets.attachment_displays.get(&i.display)).cloned() else {
+            return true;
+        };
+        if let (Some(model), Some(texture)) = (&display.model, &display.texture)
+            && let Some(model) = cr.get_or_bake_attachment(model, 1, false)
+        {
+            let sprite = super::world_atlas::attachment_skin(texture);
+            draw.push();
+            draw.rotate_about([0.0, 1.0, 0.0], 270.0, [0.0; 3]);
+            for &root in &model.root_bones {
+                draw_tp_attachment(draw, &model, root, &sprite);
+            }
+            draw.pop();
+            return super::world_atlas::stitched(host, &sprite);
+        }
+        return flat(draw, cr, display.slot.as_ref());
+    }
+    if is(&runtime.ammo_key) {
+        let index = read_ammo_id_from_stack(stack).and_then(|id| store.ammo_index.get(&id));
+        let Some(display) = index.and_then(|i| cr.assets.ammo_displays.get(&i.display)).cloned() else { return true };
+        if let (Some(model), Some(texture)) = (&display.model, &display.texture)
+            && let Some(model) = cr.get_or_bake_attachment(model, 1, false)
+        {
+            let sprite = super::world_atlas::ammo_skin(texture);
+            let seen = super::parts::Seen::outside(0, false, &[]);
+            hang(draw, &model, &sprite, display.transform.scale.fixed, &seen);
+            return super::world_atlas::stitched(host, &sprite);
+        }
+        return flat(draw, cr, display.slot.as_ref());
+    }
+    if is(&runtime.ammo_box_key) {
+        let at = crate::ammo_box::BoxData::read(stack).picture();
+        let Some(model) = cr.ammo_boxes.get(at).cloned().flatten() else { return false };
+        // The models' own place in a frame.
+        draw.push();
+        draw.translate([0.0, 10.0 / 16.0, -4.0 / 16.0]);
+        draw.rotate_about([0.0, 1.0, 0.0], 180.0, [0.0; 3]);
+        draw.scale([2.0; 3]);
+        draw.translate([0.0, -0.5, 0.0]);
+        quads(draw, &model);
+        draw.pop();
+        return true;
+    }
+    draw.item(stack, ItemDisplayContext::Fixed, None, 0)
+}
+/// What has no model hangs there as its picture.
+fn flat(draw: &mut dyn BlockEntityDrawContext, cr: &ClientRenderState, slot: Option<&crate::gunpack::ResourceId>) -> bool {
+    let Some((sprite, ..)) = slot.and_then(|s| super::slot_icon::resolve_slot_sprite(cr, s)) else { return false };
+    let h = 0.5;
+    draw.quad(&sprite, [[h, h, 0.0], [h, -h, 0.0], [-h, -h, 0.0], [-h, h, 0.0]], [0.0, 0.0, 16.0, 16.0], 0xFF_FFFF)
+}
+
+/// The pegboards and the display case, with what is on them.
+#[derive(Clone)]
+pub struct WallRender {
+    pub runtime: Arc<TaczRuntime>,
+}
+
+#[mod_api::horizon_part]
+impl BlockPart for WallRender {}
+#[mod_api::horizon_part]
+impl BlockEntityPart for WallRender {
+    fn block_entity_submit(&self, host: &dyn ClientHost, event: &mut BlockEntitySubmitEvent<'_>) {
+        let Some(name) = host.block_state_string(event.state) else { return };
+        let Some(wall) = Wall::parse(&name) else { return };
+        let store = self.runtime.store.load_full();
+        let Ok(mut cr) = self.runtime.client_render.lock() else { return };
+        let Some(props) = cr.props.clone() else { return };
+        let shown = Shown::read(&event.entity.nbt);
+        let draw = &mut *event.draw;
+        draw.push();
+        draw.translate([0.5, 0.0, 0.5]);
+        draw.rotate_about([0.0, 1.0, 0.0], TURNS[wall.facing], [0.0; 3]);
+        let mut whole = true;
+        if wall.case {
+            whole &= draw_case(draw, &props, &name, wall.locked);
+        } else if let Some(model) = &props.boards[usize::from(wall.glows)][usize::from(wall.corner.is_some())] {
+            if wall.corner == Some((wall.facing + 1) % 4) {
+                draw.rotate_about([0.0, 1.0, 0.0], -90.0, [0.0; 3]);
+            }
+            let dye = shown.colour.filter(|_| property(&name, "dyed") == Some("true"));
+            let sprite = [
+                if wall.glows { "tacz:prop/glow_pegboard" } else { "tacz:prop/pegboard" },
+                if wall.corner.is_some() { "_corner" } else { "" },
+                if dye.is_some() { "_gray" } else { "" },
+            ];
+            tinted(draw, model, &super::world_atlas::sprite(&sprite.concat()), dye.unwrap_or(0xFF_FFFF));
+        } else {
+            whole = false;
+        }
+        draw.pop();
+        let light = draw.light();
+        if wall.glows {
+            draw.set_light(FULL_LIGHT);
+        }
+        for (slot, item) in shown.items.iter().filter(|i| wall.active(i.0)) {
+            let Some(stack) = ItemStack::from_saved_nbt(host, item) else { continue };
+            let [x, y] = Wall::middle(*slot);
+            draw.push();
+            draw.translate([0.5; 3]);
+            draw.rotate_about([0.0, 1.0, 0.0], TURNS[wall.slot_facing(*slot)], [0.0; 3]);
+            draw.translate([x, y, 0.25]);
+            draw.rotate_about([0.0, 0.0, 1.0], f32::from(shown.turns[*slot]) * 45.0, [0.0; 3]);
+            draw.scale([0.5; 3]);
+            whole &= hung(draw, host, &self.runtime, &mut cr, &store, &stack);
+            draw.pop();
+        }
+        draw.set_light(light);
+        if whole {
+            draw.keep();
+        }
+    }
+
+    fn block_entity_update_tag(&self, event: &mut BlockEntityUpdateTagEvent<'_>) -> Option<Compound> {
+        Some(event.entity.nbt.clone())
+    }
+    fn block_entity_render_bounding_box(&self, _: &dyn ClientHost, event: &mut BlockEntityRenderBoundingBoxEvent<'_>) {
+        // A rifle reaches well past its place.
+        for i in 0..3 {
+            event.bounds[i] -= 2.0;
+            event.bounds[i + 3] += 2.0;
+        }
+    }
+    fn block_entity_view_distance(&self, _: &dyn ClientHost, event: &mut BlockEntityViewDistanceEvent<'_>) {
+        event.distance = SEEN_FROM;
+    }
+}
+
+fn draw_case(draw: &mut dyn BlockEntityDrawContext, props: &PropsCache, name: &str, locked: bool) -> bool {
+    let joined = ["left", "right", "up", "down"].map(|s| property(name, s) == Some("true"));
+    let Some(back) = &props.case_back else { return false };
+    quads(draw, back);
+    for piece in frame(joined) {
+        if let Some((_, model)) = props.case_frame.iter().find(|f| f.0 == piece) {
+            quads(draw, model);
+        }
+    }
+    if locked {
+        let (corners, uv) = glass(joined);
+        let _ = draw.quad(&super::world_atlas::sprite("tacz:prop/display_case"), corners, uv, 0xFF_FFFF);
+    }
+    true
+}
+
+/// Lines round the place looked at, yellow when it is free and red when not, or round all that are
+/// taken while sneaking.
+pub fn outline(host: &dyn ClientHost, draw: &mut dyn WorldDrawContext) {
+    let Some(CrosshairTarget::Block { pos, state, hit }) = host.crosshair_target() else { return };
+    let Some(wall) = host.block_state_string(state).and_then(|n| Wall::parse(&n)).filter(|w| !w.locked) else { return };
+    let pos = [pos.x, pos.y, pos.z];
+    let Some(player) = host.local_player().map(|p| p.entity()) else { return };
+    let shown = player
+        .level(host)
+        .and_then(|l| host.block_entity(l, pos)?.data(host))
+        .map(|d| Shown::read(&d))
+        .unwrap_or_default();
+    let mut lines = Vec::new();
+    let mut round = |slot: usize, colour: u32| {
+        let [lo, hi] = wall.slot_box(pos, slot);
+        let corner = |n: usize| std::array::from_fn(|i| if n >> i & 1 == 0 { lo[i] } else { hi[i] });
+        for a in 0..8 {
+            for axis in (0..3).filter(|i| a >> i & 1 == 0) {
+                let (from, to): ([f64; 3], [f64; 3]) = (corner(a), corner(a | 1 << axis));
+                lines.push(WorldLine::new(from, to, colour, 2.0, WorldDepth::ThroughWalls));
+            }
+        }
+    };
+    if player.is_crouching(host) == Some(true) {
+        shown.items.iter().filter(|i| wall.active(i.0)).for_each(|i| round(i.0, 0xFFFF_0000));
+    } else if let Some(slot) = wall.slot_at(pos, hit.point) {
+        round(slot, if shown.at(slot).is_some() { 0xFFFF_0000 } else { 0xFFFF_FF00 });
+    }
+    if !lines.is_empty() {
+        let _ = draw.lines(&lines);
+    }
+}
+
+// ---- the target
+
 #[derive(Clone)]
 pub struct TargetRender {
     pub runtime: Arc<TaczRuntime>,
 }
 
-#[mod_api::horizon_part]
-impl BlockPart for TargetRender {}
+/// How far a target has fallen a tick later, in degrees: down at once, up again slowly.
+fn fall(now: f32, stands: bool) -> f32 {
+    if stands { (now - 18.0).max(0.0) } else { (now + 45.0).min(90.0) }
+}
 
 #[mod_api::horizon_part]
+impl BlockPart for TargetRender {}
+#[mod_api::horizon_part]
 impl BlockEntityPart for TargetRender {
+    fn block_entity_client_ticks(&self, _: &dyn ClientHost, event: &mut BlockEntityClientTicksEvent<'_>) {
+        event.ticks = true;
+    }
+    fn block_entity_client_tick(&self, host: &mut dyn ClientHost, event: &mut BlockEntityClientTickEvent<'_>) {
+        let Some(name) = host.block_state_string(event.state) else { return };
+        let Ok(mut cr) = self.runtime.client_render.lock() else { return };
+        let stands = property(&name, "stand") != Some("false");
+        let before = cr.fallen.get(&event.pos).map_or(0.0, |f| f.1);
+        let now = fall(before, stands);
+        if before == 0.0 && now == 0.0 {
+            cr.fallen.remove(&event.pos);
+        } else {
+            cr.fallen.insert(event.pos, (before, now));
+        }
+    }
+
     fn block_entity_submit(&self, host: &dyn ClientHost, event: &mut BlockEntitySubmitEvent<'_>) {
-        let Some(state) = host.block_state_string(event.state) else { return };
-        if !state.starts_with(BLOCK_TARGET) {
+        let Some(name) = host.block_state_string(event.state) else { return };
+        if property(&name, "half") == Some("upper") {
             return;
         }
-        let facing = parse_facing(&state);
-        let model = self
-            .runtime
-            .client_render
-            .lock()
-            .ok()
-            .and_then(|cr| cr.props.as_ref()?.target.clone());
-        let Some(model) = model else { return };
+        let Ok(cr) = self.runtime.client_render.lock() else { return };
+        let Some(props) = cr.props.clone() else { return };
+        let fallen = cr.fallen.get(&event.pos).copied();
+        drop(cr);
         let draw = &mut *event.draw;
         draw.push();
         draw.translate([0.5, 0.0, 0.5]);
-        draw.rotate_about([0.0, 1.0, 0.0], PROP_TURNS[facing], [0.0, 0.0, 0.0]);
-        quads(draw, &model);
+        // Its back is to whoever set it up, and it falls the way they shoot.
+        draw.rotate_about([0.0, 1.0, 0.0], -90.0 * facing_of(&name) as f32, [0.0; 3]);
+        draw.translate([0.0, 0.0, 0.0125]);
+        if let Some(post) = &props.target {
+            quads(draw, post);
+        }
+        if let Some((disc, about)) = &props.target_disc {
+            if let Some((was, is)) = fallen {
+                let turn = was + (is - was) * draw.partial();
+                draw.rotate_about([1.0, 0.0, 0.0], turn, *about);
+            }
+            quads(draw, disc);
+        }
         draw.pop();
+        // A falling one is drawn anew each frame, and so is one that lies: its state brings it back.
+        if fallen.is_none() && property(&name, "stand") != Some("false") && props.target_disc.is_some() {
+            draw.keep();
+        }
     }
 
-    fn block_entity_render_bounding_box(
-        &self,
-        _host: &dyn ClientHost,
-        event: &mut BlockEntityRenderBoundingBoxEvent<'_>,
-    ) {
-        event.bounds[4] += 1.5;
+    fn block_entity_render_bounding_box(&self, _: &dyn ClientHost, event: &mut BlockEntityRenderBoundingBoxEvent<'_>) {
+        for i in [0, 2] {
+            event.bounds[i] -= 1.5;
+            event.bounds[i + 3] += 1.5;
+        }
+        event.bounds[4] += 1.0;
+    }
+    fn block_entity_view_distance(&self, _: &dyn ClientHost, event: &mut BlockEntityViewDistanceEvent<'_>) {
+        event.distance = SEEN_FROM;
     }
 }
 
-/// Renders the two-block-tall `tacz:statue`.
+// ---- the statue
+
 #[derive(Clone)]
 pub struct StatueRender {
     pub runtime: Arc<TaczRuntime>,
@@ -365,138 +601,95 @@ pub struct StatueRender {
 
 #[mod_api::horizon_part]
 impl BlockPart for StatueRender {}
-
 #[mod_api::horizon_part]
 impl BlockEntityPart for StatueRender {
-    fn block_entity_submit(&self, host: &dyn ClientHost, event: &mut BlockEntitySubmitEvent<'_>) {
-        let Some(state) = host.block_state_string(event.state) else { return };
-        if !state.starts_with(BLOCK_STATUE) || !parse_is_main(&state) {
+    fn block_entity_client_ticks(&self, _: &dyn ClientHost, event: &mut BlockEntityClientTicksEvent<'_>) {
+        event.ticks = true;
+    }
+    fn block_entity_client_tick(&self, host: &mut dyn ClientHost, event: &mut BlockEntityClientTickEvent<'_>) {
+        if crate::props::statue_gun(&event.entity.nbt).is_none() {
             return;
         }
-        let facing = parse_facing(&state);
-        let model = self
-            .runtime
-            .client_render
-            .lock()
-            .ok()
-            .and_then(|cr| cr.props.as_ref()?.statue.clone());
-        let Some(model) = model else { return };
+        let Some(level) = host.local_player().and_then(|p| p.entity().level(host)) else { return };
+        if level.game_time(host).is_none_or(|t| t % 100 != 0) {
+            return;
+        }
+        let Some(name) = host.block_state_string(event.state) else { return };
+        let to = step(facing_of(&name));
+        let at = |i: usize| f64::from(event.pos[i]) + f64::from(to[i]) * 0.75 + 0.5;
+        let drift = || self.runtime.next_rand() * 0.04 - 0.02;
+        let by = [drift(), drift(), drift()];
+        if let Some(&sparkle) = crate::runtime::SPARKLE_PARTICLE.get() {
+            let _ = host.add_particle(&ParticleOptions::simple(sparkle), [at(0), f64::from(event.pos[1]) + 2.25, at(2)], by);
+        }
+    }
+
+    fn block_entity_submit(&self, host: &dyn ClientHost, event: &mut BlockEntitySubmitEvent<'_>) {
+        let Some(name) = host.block_state_string(event.state) else { return };
+        if property(&name, "part") == Some("other") {
+            return;
+        }
+        let store = self.runtime.store.load_full();
+        let Ok(mut cr) = self.runtime.client_render.lock() else { return };
+        let Some(model) = cr.props.as_ref().and_then(|p| p.statue.clone()) else { return };
         let draw = &mut *event.draw;
         draw.push();
         draw.translate([0.5, 0.0, 0.5]);
-        draw.rotate_about([0.0, 1.0, 0.0], PROP_TURNS[facing], [0.0, 0.0, 0.0]);
+        draw.rotate_about([0.0, 1.0, 0.0], TURNS[facing_of(&name)], [0.0; 3]);
         quads(draw, &model);
+        let gun = crate::props::statue_gun(&event.entity.nbt).and_then(|g| ItemStack::from_saved_nbt(host, g));
+        if let Some(gun) = gun {
+            let bob = (super::now_millis() as f64 / 500.0).sin() as f32 * 0.05;
+            draw.translate([0.0, 1.9375 + bob, -0.6]);
+            draw.scale([0.5; 3]);
+            let light = draw.light();
+            draw.set_light(FULL_LIGHT);
+            hung(draw, host, &self.runtime, &mut cr, &store, &gun);
+            draw.set_light(light);
+        } else {
+            draw.keep();
+        }
         draw.pop();
     }
 
-    fn block_entity_render_bounding_box(
-        &self,
-        _host: &dyn ClientHost,
-        event: &mut BlockEntityRenderBoundingBoxEvent<'_>,
-    ) {
-        event.bounds[0] -= 1.0;
-        event.bounds[3] += 1.0;
+    fn block_entity_update_tag(&self, event: &mut BlockEntityUpdateTagEvent<'_>) -> Option<Compound> {
+        Some(event.entity.nbt.clone())
+    }
+    fn block_entity_render_bounding_box(&self, _: &dyn ClientHost, event: &mut BlockEntityRenderBoundingBoxEvent<'_>) {
+        for i in [0, 2] {
+            event.bounds[i] -= 1.5;
+            event.bounds[i + 3] += 1.5;
+        }
         event.bounds[4] += 2.0;
     }
-}
-
-/// Renders `tacz:gun_pegboard` and `tacz:glow_gun_pegboard` (including optional dye tint).
-#[derive(Clone)]
-pub struct PegboardRender {
-    pub runtime: Arc<TaczRuntime>,
-}
-
-#[mod_api::horizon_part]
-impl BlockPart for PegboardRender {}
-
-#[mod_api::horizon_part]
-impl BlockEntityPart for PegboardRender {
-    fn block_entity_submit(&self, host: &dyn ClientHost, event: &mut BlockEntitySubmitEvent<'_>) {
-        let Some((glow, facing, dyed)) =
-            host.block_state_string(event.state).and_then(|s| parse_pegboard(&s))
-        else {
-            return;
-        };
-        let model = self.runtime.client_render.lock().ok().and_then(|cr| {
-            let p = cr.props.as_ref()?;
-            if glow { p.glow_pegboard.clone() } else { p.pegboard.clone() }
-        });
-        let Some(model) = model else { return };
-        let color = if dyed {
-            read_pegboard_color(&event.entity.nbt).unwrap_or(0xFFFFFF)
-        } else {
-            0xFFFFFF
-        };
-        let sprite = match (glow, dyed) {
-            (false, false) => "tacz:prop/pegboard",
-            (false, true) => "tacz:prop/pegboard_gray",
-            (true, false) => "tacz:prop/glow_pegboard",
-            (true, true) => "tacz:prop/glow_pegboard_gray",
-        };
-        let draw = &mut *event.draw;
-        draw.push();
-        draw.translate([0.5, 0.0, 0.5]);
-        draw.rotate_about([0.0, 1.0, 0.0], PROP_TURNS[facing], [0.0, 0.0, 0.0]);
-        draw_tinted_quads(draw, &model, &super::world_atlas::sprite(sprite), color);
-        if let Some(gun_id) = crate::props::read_displayed_gun_id(&event.entity.nbt) {
-            draw_mounted_gun(&self.runtime, &gun_id, draw, [0.0, 0.52, -0.34], 0.36);
-        }
-        draw.pop();
+    fn block_entity_view_distance(&self, _: &dyn ClientHost, event: &mut BlockEntityViewDistanceEvent<'_>) {
+        event.distance = SEEN_FROM;
     }
 }
 
-/// Renders `tacz:gun_display_case` frame and glass door (swings open when `open=true`).
-#[derive(Clone)]
-pub struct DisplayCaseRender {
+// ---- the minecart
+
+pub struct CartRender {
     pub runtime: Arc<TaczRuntime>,
 }
-
-#[mod_api::horizon_part]
-impl BlockPart for DisplayCaseRender {}
-
-#[mod_api::horizon_part]
-impl BlockEntityPart for DisplayCaseRender {
-    fn block_entity_submit(&self, host: &dyn ClientHost, event: &mut BlockEntitySubmitEvent<'_>) {
-        let Some((facing, _locked, open)) =
-            host.block_state_string(event.state).and_then(|s| parse_display_case(&s))
-        else {
-            return;
-        };
-        let (frame, door) = self
-            .runtime
-            .client_render
-            .lock()
-            .ok()
-            .and_then(|cr| {
-                let p = cr.props.as_ref()?;
-                Some((p.display_case_frame.clone(), p.display_case_door.clone()))
-            })
-            .unwrap_or((None, None));
-        let draw = &mut *event.draw;
-        draw.push();
-        draw.translate([0.5, 0.0, 0.5]);
-        draw.rotate_about([0.0, 1.0, 0.0], PROP_TURNS[facing], [0.0, 0.0, 0.0]);
-        if let Some(frame) = frame {
-            quads(draw, &frame);
+impl EntityRenderer for CartRender {
+    fn submit(&self, entity: &EntityRenderState, draw: &mut dyn BlockEntityDrawContext) -> Result<(), String> {
+        let model = self.runtime.client_render.lock().ok().and_then(|cr| cr.props.as_ref()?.cart.clone());
+        if let Some(model) = model {
+            draw.push();
+            // The model lies along its tracks as the game's minecarts do, a quarter turn from ahead.
+            draw.rotate_about([0.0, 1.0, 0.0], -(entity.yaw + 90.0), [0.0; 3]);
+            draw.scale([1.125; 3]);
+            quads(draw, &model);
+            draw.pop();
         }
-        if let Some(gun_id) = crate::props::read_displayed_gun_id(&event.entity.nbt) {
-            draw_mounted_gun(&self.runtime, &gun_id, draw, [0.0, 0.52, 0.02], 0.34);
-        }
-        if let Some(door) = door {
-            if open {
-                draw.push();
-                draw.rotate_about([0.0, 1.0, 0.0], 80.0, [-0.45, 0.0, -0.18]);
-                quads(draw, &door);
-                draw.pop();
-            } else {
-                quads(draw, &door);
-            }
-        }
-        draw.pop();
+        Ok(())
     }
 }
 
-/// Renders crisp 2D/isometric inventory icons for all prop blocks and `target_minecart`.
+// ---- in the inventory and in the hand
+
+/// A picture drawn for an item. A dyed board has its colour.
 #[derive(Clone)]
 pub struct PropIcon {
     pub sprite: &'static str,
@@ -506,12 +699,10 @@ pub struct PropIcon {
 #[mod_api::horizon_part]
 impl ItemPart for PropIcon {
     fn item_decorations(&self, _host: &dyn ClientHost, event: &mut ItemDecorationsEvent<'_>) {
-        event.draw.sprite(
-            self.sprite,
-            [0.0, 0.0, self.size, self.size],
-            [event.x, event.y, 16.0, 16.0],
-            None,
-        );
+        let colour = dyed(event.stack).filter(|_| self.sprite.ends_with("pegboard_icon"));
+        let sprite = if colour.is_some() { format!("{}_gray", self.sprite) } else { self.sprite.to_owned() };
+        let from = [0.0, 0.0, self.size, self.size];
+        event.draw.sprite(&sprite, from, [event.x, event.y, 16.0, 16.0], colour.map(|c| 0xFF00_0000 | c));
         let count = event.stack.count();
         if count > 1 {
             let label = count.to_string();
@@ -519,39 +710,6 @@ impl ItemPart for PropIcon {
             event.draw.text(&label, [event.x + 17.0 - width, event.y + 9.0], 0xFFFF_FFFF, true);
         }
     }
-}
-
-fn draw_mounted_gun(
-    runtime: &TaczRuntime,
-    gun_id_str: &str,
-    draw: &mut dyn BlockEntityDrawContext,
-    offset: [f32; 3],
-    half: f32,
-) {
-    let Ok(gun_id) = crate::gunpack::ResourceId::parse(gun_id_str) else {
-        return;
-    };
-    let store = runtime.store.load_full();
-    let Some((sprite, w, h)) = runtime.client_render.lock().ok().and_then(|cr| {
-        let slot = cr.assets.resolve_gun_display(&store, &gun_id)?.slot.as_ref()?;
-        super::slot_icon::resolve_slot_sprite(&cr, slot)
-    }) else {
-        return;
-    };
-    let _ = (w, h);
-    let [ox, oy, oz] = offset;
-    let hw = half;
-    let hh = half * 0.55;
-    let tint = 0xFFFF_FFFF;
-    let front = [
-        [ox - hw, oy - hh, oz],
-        [ox + hw, oy - hh, oz],
-        [ox + hw, oy + hh, oz],
-        [ox - hw, oy + hh, oz],
-    ];
-    let back = [front[1], front[0], front[3], front[2]];
-    let _ = draw.quad(&sprite, front, [0.0, 1.0, 1.0, 0.0], tint);
-    let _ = draw.quad(&sprite, back, [1.0, 1.0, 0.0, 0.0], tint);
 }
 
 /// Renders a held TaCZ prop block (`statue`, `gun_pegboard`, `glow_gun_pegboard`,
@@ -572,11 +730,11 @@ pub fn render_held_prop(
             return false;
         };
         match item_id {
-            "tacz:target" => (p.target.clone(), 0.35, -0.35),
+            "tacz:target" => (p.target_disc.as_ref().map(|d| d.0.clone()), 0.35, -0.35),
             "tacz:statue" => (p.statue.clone(), 0.28, -0.5),
-            "tacz:gun_pegboard" => (p.pegboard.clone(), 0.45, -0.35),
-            "tacz:glow_gun_pegboard" => (p.glow_pegboard.clone(), 0.45, -0.35),
-            "tacz:gun_display_case" => (p.display_case_frame.clone(), 0.42, -0.35),
+            "tacz:gun_pegboard" => (p.boards[0][0].clone(), 0.45, -0.35),
+            "tacz:glow_gun_pegboard" => (p.boards[1][0].clone(), 0.45, -0.35),
+            "tacz:gun_display_case" => (p.case_item.clone(), 0.42, -0.35),
             _ => return false,
         }
     };
@@ -591,67 +749,73 @@ pub fn render_held_prop(
     true
 }
 
-/// Renders nearby `tacz:target_minecart` entities (both engine-backed and mod-tracked fallback)
-/// using per-face colors sampled from `textures/entity/target_minecart.png`.
-pub fn draw_target_minecarts(
-    host: &dyn ClientHost,
-    props: &PropsCache,
-    cart_key: Option<mod_api::EntityTypeKey>,
-    tracked: &[crate::props::TrackedCart],
-    out: &mut Vec<WorldQuad>,
-    draw: &mut dyn WorldDrawContext,
-) {
-    if props.target_minecart_tris.is_empty() {
-        return;
-    }
-    let Some(player) = host.local_player() else { return };
-    let Some(level) = player.entity().level(host) else { return };
-    let Some(ppos) = player.entity().position(host) else { return };
-    let r = 64.0;
-    let min = [ppos[0] - r, ppos[1] - r, ppos[2] - r];
-    let max = [ppos[0] + r, ppos[1] + r, ppos[2] + r];
-    out.clear();
-    let push_cart = |out: &mut Vec<WorldQuad>, pos: [f64; 3], yaw_deg: f32| {
-        let yaw = (yaw_deg as f64).to_radians();
-        let (sn, cs) = (yaw.sin(), yaw.cos());
-        for (corners, col, _glow) in &props.target_minecart_tris {
-            let wc = corners.map(|c| {
-                let (x, y, z) = (f64::from(c[0]), f64::from(c[1]), f64::from(c[2]));
-                [pos[0] + x * cs - z * sn, pos[1] + y, pos[2] + x * sn + z * cs]
-            });
-            out.push(WorldQuad::new(wc, *col, WorldDepth::Tested));
-            out.push(WorldQuad::new([wc[3], wc[2], wc[1], wc[0]], *col, WorldDepth::Tested));
-        }
-    };
-    if let Some(cart_key) = cart_key {
-        for ent in level.entities_in(host, min, max).unwrap_or_default() {
-            if ent.kind(host) != Some(cart_key) {
-                continue;
-            }
-            let Some(pos) = ent.position(host) else { continue };
-            let yaw_deg = ent.rotation(host).map(|rt| rt[0]).unwrap_or(0.0);
-            push_cart(out, pos, yaw_deg);
-        }
-    }
-    for cart in tracked {
-        if cart.level == level
-            && (cart.pos[0] - ppos[0]).abs() <= r
-            && (cart.pos[1] - ppos[1]).abs() <= r
-            && (cart.pos[2] - ppos[2]).abs() <= r
-        {
-            push_cart(out, cart.pos, cart.yaw);
-        }
-    }
-    if !out.is_empty() {
-        let _ = draw.quads(out);
-    }
-}
-
 /// Checks if a block id matches one of the prop blocks (`gun_pegboard`, `glow_gun_pegboard`,
 /// `gun_display_case`, `statue`, `target`).
 pub fn is_interactive_prop(block_id: &str) -> bool {
     matches!(
         block_id,
-        BLOCK_GUN_PEGBOARD | BLOCK_GLOW_GUN_PEGBOARD | BLOCK_GUN_DISPLAY_CASE | BLOCK_STATUE | BLOCK_TARGET
+        PEGBOARD | GLOW_PEGBOARD | CASE | BLOCK_STATUE | BLOCK_TARGET
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_case_has_bars_only_where_it_ends() {
+        assert_eq!(frame([false; 4]).len(), 4);
+        assert!(frame([true; 4]).is_empty());
+        assert_eq!(frame([true, false, false, false]), ["corner_left_up", "corner_left_down"]);
+        assert_eq!(frame([true, true, false, false]), ["edge_up", "edge_down"]);
+        assert_eq!(frame([false, true, true, true]), ["edge_right"]);
+        let (corners, uv) = glass([true, false, false, true]);
+        assert_eq!((corners[2], corners[0]), ([-0.5, 0.0, -0.1875], [0.4375, 0.9375, -0.1875]));
+        assert_eq!(uv, [7.5, 9.625, 9.5, 11.625]);
+    }
+
+    #[test]
+    fn a_target_falls_fast_and_rises_slowly() {
+        let down: Vec<f32> = (0..3).scan(0.0, |r, _| { *r = fall(*r, false); Some(*r) }).collect();
+        assert_eq!(down, [45.0, 90.0, 90.0]);
+        assert_eq!((0..5).fold(90.0, |r, _| fall(r, true)), 0.0);
+    }
+
+    /// Draws the props to a file with the inventory's little painter, to be looked at.
+    #[test]
+    fn pictures() {
+        let Some(dir) = std::env::var_os("TACZ_PROP_PICTURES") else { return };
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/tacz");
+        let png = |p: &str| DecodedTexture::decode_png(&std::fs::read(assets.join(p)).unwrap()).unwrap();
+        let bones = |model: &str, skip: &[&str]| -> Vec<Quad> {
+            let text = std::fs::read_to_string(assets.join(model)).unwrap();
+            let mut m = bake_model(&parse_bedrock_geo(&text).unwrap());
+            super::super::reticle::flatten(&mut m);
+            m.bones
+                .iter()
+                .filter(|b| !skip.contains(&b.name.as_str()))
+                .flat_map(|b| b.faces.iter().map(|f| (f.corners, f.uv, false, 0, 0xFF_FFFF)))
+                .collect()
+        };
+        let element = |model: &str| {
+            let text = std::fs::read_to_string(assets.join(model)).unwrap();
+            element_quads(&serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap(), &mut Vec::new())
+        };
+        let mut out = Vec::new();
+        for (quads, tex) in [
+            (bones("models/bedrock/target.json", &["head"]), "textures/block/target.png"),
+            (bones("models/bedrock/statue.json", &[]), "textures/block/statue.png"),
+            (bones("models/bedrock/target_minecart.json", &["head", "head2"]), "textures/entity/target_minecart.png"),
+            (element("models/block/gun_pegboard_corner.json"), "textures/block/peg_board_cornor.png"),
+            (element("models/block/display_case_item.json"), "textures/block/display_case_all.png"),
+        ] {
+            let t = png(tex);
+            let textures = [(t.rgba.clone(), t.width as usize, t.height as usize)];
+            // From the front, which is north, and from behind.
+            for yaw in [205.0, 25.0] {
+                out.extend(icon(&quads, &textures, yaw));
+            }
+        }
+        std::fs::write(dir, out).unwrap();
+    }
 }

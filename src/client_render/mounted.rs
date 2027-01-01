@@ -309,7 +309,7 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
 }
 
 /// Notes which of the held gun's attachment skins the atlas holds (client tick).
-pub fn upload(host: &mut dyn ClientHost, cr: &mut ClientRenderState, store: &GunPackStore, item: &GunItemState) {
+pub fn upload(host: &dyn ClientHost, cr: &mut ClientRenderState, store: &GunPackStore, item: &GunItemState) {
     for (kind, stack) in &item.seen_attachments(store.get_gun_data(&item.gun_id)) {
         let all = [
             display_of(cr, store, &stack.attachment_id),

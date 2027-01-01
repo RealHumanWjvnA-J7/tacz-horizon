@@ -19,6 +19,8 @@ pub mod runtime;
 pub mod workshop;
 pub mod ammo_box;
 pub mod props;
+mod advancements;
+pub mod display;
 pub mod storage;
 pub mod workbench;
 mod client_hooks;
@@ -247,6 +249,7 @@ impl Hooks for TaczMod {
         let _ = runtime::EXPLOSION_PARTICLE.set(r.particle_key("minecraft:explosion_emitter"));
         let _ = runtime::BLOCK_PARTICLE.set(r.particle_key("minecraft:block"));
         let _ = runtime::LAVA_PARTICLE.set(r.particle_key("minecraft:lava"));
+        let _ = runtime::SPARKLE_PARTICLE.set(r.particle_key("minecraft:end_rod"));
         let mut trail_keys = std::collections::HashMap::new();
         for name in [
             "campfire_signal_smoke",
@@ -296,86 +299,57 @@ impl Hooks for TaczMod {
         }
         for (tier, (id, _)) in storage::STORAGES.iter().enumerate() {
             let block = r.block_key(id);
-            r.block_part(block, storage::StorageBlock);
+            r.block_part(block, storage::StorageBlock { runtime: self.runtime.clone() });
             let item = r.item_key(id);
             r.item_part(item, crate::client_render::bench::StorageItem { tier });
         }
         let _ = self.storage_item_keys.set(storage::STORAGES.map(|(id, _)| r.item_key(id)));
         let _ = self.bench_item_keys.set(workbench::BENCHES.map(|(id, _)| r.item_key(id)));
 
-        // Prop blocks (`target`, `statue`, `gun_pegboard`, `glow_gun_pegboard`, `gun_display_case`)
-        // and `target_minecart` item.
+        // The target, the statue, the pegboards and the display case.
+        let runtime = || self.runtime.clone();
         let target_type = r.block_entity_type("tacz:target").blocks(&["target"]).build();
-        if let Err(e) = r.block_entity_part(
-            &target_type,
-            crate::client_render::props::TargetRender { runtime: self.runtime.clone() },
-        ) {
-            log::warn!("[tacz] target renderer refused: {e}");
-        }
-        let target_block = r.block_key(props::BLOCK_TARGET);
-        let target_item = r.item_key(props::BLOCK_TARGET);
-        r.block_part(target_block, props::FacingPropBlock);
-        r.item_part(
-            target_item,
-            crate::client_render::props::PropIcon { sprite: "tacz:prop/target_icon", size: 32.0 },
-        );
-
         let statue_type = r.block_entity_type("tacz:statue").blocks(&["statue"]).build();
-        if let Err(e) = r.block_entity_part(
-            &statue_type,
-            crate::client_render::props::StatueRender { runtime: self.runtime.clone() },
-        ) {
-            log::warn!("[tacz] statue renderer refused: {e}");
-        }
-        let statue_block = r.block_key(props::BLOCK_STATUE);
-        let statue_item = r.item_key(props::BLOCK_STATUE);
-        r.block_part(statue_block, props::StatueBlock);
-        r.item_part(statue_item, props::StatueBlock);
-        r.item_part(
-            statue_item,
-            crate::client_render::props::PropIcon { sprite: "tacz:prop/statue_icon", size: 16.0 },
-        );
-
-        let pegboard_type = r
-            .block_entity_type("tacz:gun_pegboard")
-            .blocks(&["gun_pegboard", "glow_gun_pegboard"])
-            .build();
-        if let Err(e) = r.block_entity_part(
-            &pegboard_type,
-            crate::client_render::props::PegboardRender { runtime: self.runtime.clone() },
-        ) {
-            log::warn!("[tacz] pegboard renderer refused: {e}");
-        }
-        for (id, sprite) in [
-            (props::BLOCK_GUN_PEGBOARD, "tacz:prop/gun_pegboard_icon"),
-            (props::BLOCK_GLOW_GUN_PEGBOARD, "tacz:prop/glow_gun_pegboard_icon"),
+        let board_type =
+            r.block_entity_type("tacz:gun_pegboard").blocks(&["gun_pegboard", "glow_gun_pegboard"]).build();
+        let case_type = r.block_entity_type("tacz:gun_display_case").blocks(&["gun_display_case"]).build();
+        use crate::client_render::props::{PropIcon, StatueRender, TargetRender, WallRender};
+        for refused in [
+            r.block_entity_part(&target_type, TargetRender { runtime: runtime() }),
+            r.block_entity_part(&statue_type, StatueRender { runtime: runtime() }),
+            r.block_entity_part(&statue_type, props::StatueEntity { runtime: runtime() }),
+            r.block_entity_part(&board_type, WallRender { runtime: runtime() }),
+            r.block_entity_part(&board_type, display::DisplayEntity),
+            r.block_entity_part(&case_type, WallRender { runtime: runtime() }),
+            r.block_entity_part(&case_type, display::DisplayEntity),
         ] {
-            let bkey = r.block_key(id);
-            let ikey = r.item_key(id);
-            r.block_part(bkey, props::PegboardBlock);
-            r.item_part(
-                ikey,
-                crate::client_render::props::PropIcon { sprite, size: 32.0 },
-            );
+            if let Err(e) = refused {
+                log::warn!("[tacz] the game refused a part of the display blocks: {e}");
+            }
         }
-
-        let case_type = r
-            .block_entity_type("tacz:gun_display_case")
-            .blocks(&["gun_display_case"])
-            .build();
-        if let Err(e) = r.block_entity_part(
-            &case_type,
-            crate::client_render::props::DisplayCaseRender { runtime: self.runtime.clone() },
-        ) {
-            log::warn!("[tacz] display case renderer refused: {e}");
+        let block = r.block_key(props::BLOCK_TARGET);
+        r.block_part(block, props::TargetBlock);
+        let block = r.block_key(props::BLOCK_STATUE);
+        r.block_part(block, props::StatueBlock { runtime: runtime() });
+        let block = r.block_key(display::CASE);
+        r.block_part(block, display::CaseBlock { runtime: runtime() });
+        let boards = [display::PEGBOARD, display::GLOW_PEGBOARD].map(|id| {
+            let block = r.block_key(id);
+            r.block_part(block, display::PegboardBlock { runtime: runtime() });
+            r.item_key(id)
+        });
+        let _ = self.runtime.pegboard_items.set(boards);
+        for (id, sprite, size) in [
+            (props::BLOCK_TARGET, "tacz:prop/target_icon", 32.0),
+            (props::BLOCK_STATUE, "tacz:prop/statue_icon", 16.0),
+            (display::PEGBOARD, "tacz:prop/gun_pegboard_icon", 32.0),
+            (display::GLOW_PEGBOARD, "tacz:prop/glow_gun_pegboard_icon", 32.0),
+            (display::CASE, "tacz:prop/gun_display_case_icon", 32.0),
+        ] {
+            let item = r.item_key(id);
+            r.item_part(item, PropIcon { sprite, size });
         }
-        let case_block = r.block_key(props::BLOCK_GUN_DISPLAY_CASE);
-        let case_item = r.item_key(props::BLOCK_GUN_DISPLAY_CASE);
-        r.block_part(case_block, props::DisplayCaseBlock);
-        r.item_part(
-            case_item,
-            crate::client_render::props::PropIcon { sprite: "tacz:prop/gun_display_case_icon", size: 32.0 },
-        );
+        r.entity_part(props::ENTITY_TARGET_MINECART_ID, props::TargetCart);
 
         let minecart_item = r.item_key(props::ENTITY_TARGET_MINECART_ID);
         let _ = self.runtime.target_minecart_item_key.set(minecart_item);
@@ -383,11 +357,6 @@ impl Hooks for TaczMod {
             minecart_item,
             crate::client_render::props::PropIcon { sprite: "tacz:prop/target_minecart_icon", size: 16.0 },
         );
-        let dyes: Vec<(ItemKey, u32)> = props::DYE_COLORS
-            .iter()
-            .map(|(id, rgb)| (r.item_key(id), *rgb))
-            .collect();
-        let _ = self.runtime.dye_keys.set(dyes);
         let attachment_key = r.item_key("tacz:attachment");
         let _ = self.attachment_item_key.set(attachment_key);
         r.item_part(
@@ -704,6 +673,17 @@ impl Hooks for TaczMod {
                 storage::keep_contents(&data, &mut drop.stack);
             }
         }
+        // A board dyed for itself keeps its colour; one that only matched its neighbour doesn't.
+        if let Some(entity) = event.block_entity
+            && level.state_string(event.state).and_then(|s| display::Wall::parse(&s)).is_some_and(|w| !w.case)
+            && let Some(shown) = level.block_entity_data(entity).map(|d| display::Shown::read(&d))
+            && let Some(colour) = shown.colour.filter(|_| !shown.inherited)
+            && let Some(boards) = self.runtime.pegboard_items.get()
+        {
+            for drop in event.drops.iter_mut().filter(|d| boards.contains(&d.stack.item())) {
+                display::dye(&mut drop.stack, colour);
+            }
+        }
         Flow::Continue
     }
 
@@ -797,6 +777,89 @@ impl Hooks for TaczMod {
         event: &mut ScreenMouseButtonPressedPreEvent<'_>,
     ) -> Flow {
         self.on_screen_mouse_button_pressed_pre(host, event)
+    }
+
+    fn left_click_block(&self, host: &mut dyn ServerHost, event: &mut mod_api::LeftClickBlockEvent) -> Flow {
+        let Some(player) = host.acting_player() else { return Flow::Continue };
+        if display::taken(host, player, event.pos, event.state) { Flow::Cancel } else { Flow::Continue }
+    }
+
+    fn attack_entity(&self, host: &mut dyn ServerHost, event: &mut mod_api::AttackEntityEvent<'_>) -> Flow {
+        if event.kind != props::ENTITY_TARGET_MINECART_ID {
+            return Flow::Continue;
+        }
+        if let Some(player) = host.acting_player()
+            && let Some(cart) = host.entity(event.entity as u32)
+        {
+            props::cart_beaten(&self.runtime, host, cart, player);
+        }
+        Flow::Cancel
+    }
+
+    fn hears_projectile_impacts(&self, _: &dyn mod_api::Host, event: &mut mod_api::HearsProjectileImpactsEvent) {
+        event.hears = true;
+    }
+    /// Arrows and snowballs knock targets over too.
+    fn projectile_impact(&self, host: &mut dyn ServerHost, event: &mut mod_api::ProjectileImpactEvent<'_>) -> Flow {
+        if let Some(level) = host.level(event.dimension) {
+            let by = host.entity(event.owner).and_then(|o| host.player(o.known_uuid(host)?));
+            let side = strike::side_of(event.face.map(f64::from));
+            let shot = props::Shot { at: event.at, side, by, damage: None };
+            match event.entity.and_then(|e| host.entity(e)) {
+                Some(cart) if event.entity_kind == props::ENTITY_TARGET_MINECART_ID => {
+                    props::cart_struck(host, cart, shot);
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(name) =
+                        level.block_state(host, event.block).and_then(|s| host.block_state_string(s))
+                    {
+                        props::target_struck(host, level, event.block, &name, shot);
+                    }
+                }
+            }
+        }
+        Flow::Continue
+    }
+
+    fn data_pack_files(&self, host: &mut dyn ServerHost, event: &mut mod_api::DataPackFilesEvent<'_>) {
+        self.runtime.load_once(host.instance_dir().join("tacz"));
+        advancements::files(&self.runtime.store.load_full().advancements, event.files);
+    }
+
+    fn container_loot_filled(&self, _: &dyn mod_api::LevelHost, event: &mut mod_api::ContainerLootFilledEvent<'_>) {
+        event.drops.extend(advancements::loot(&self.runtime, event.context.table));
+    }
+    fn loot_drops(&self, _: &mut dyn ServerHost, event: &mut mod_api::LootDropsEvent<'_>) {
+        event.drops.extend(advancements::loot(&self.runtime, event.context.table));
+    }
+
+    fn item_crafted(&self, host: &mut dyn ServerHost, event: &mut mod_api::ItemCraftedEvent<'_>) {
+        if let Some(player) = host.player(event.player) {
+            advancements::crafted(host, player, event.recipe);
+        }
+    }
+
+    fn living_death(&self, host: &mut dyn ServerHost, event: &mut mod_api::LivingDeathEvent<'_>) -> Flow {
+        if event.source.causing > 0
+            && let Some(by) = host.entity(event.source.causing as u32)
+            && let Some(player) = by.known_uuid(host).and_then(|u| host.player(u))
+            && let Some(victim) = host.entity(event.entity)
+        {
+            advancements::killed(host, player, victim, event.kind);
+        }
+        Flow::Continue
+    }
+
+    fn register_entity_renderers(
+        &self,
+        _: &RegistrationContext,
+        event: &mut mod_api::RegisterEntityRenderersEvent<'_>,
+    ) {
+        event.renderers.register(
+            props::ENTITY_TARGET_MINECART_ID.to_owned(),
+            Arc::new(crate::client_render::props::CartRender { runtime: self.runtime.clone() }),
+        );
     }
 
     fn right_click_block(&self, host: HostSide<'_>, event: &mut RightClickBlockEvent<'_>) -> Flow {

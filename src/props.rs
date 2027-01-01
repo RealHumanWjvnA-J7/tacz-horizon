@@ -1,527 +1,479 @@
-//! Server-side blocks, items, and entities for TaCZ props: `target`, `statue`,
-//! `gun_pegboard`, `glow_gun_pegboard`, `gun_display_case`, and `target_minecart`.
+//! The shooting target, the statue and the target minecart (`TargetBlock`, `StatueBlock`,
+//! `TargetMinecart` and their block entities).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use mod_api::{
-    BlockPart, BlockPos, BlockState, BlockUpdateFlags, Compound, Direction, EntitySpawn,
-    ItemPart, LevelHost, LevelTicksHost, OnBlockPlacedByEvent, ServerHost, SpawnBody,
-    StateForPlacementEvent, Tag, UpdateShapeEvent,
+    BlockEntityPart, BlockFace, BlockPart, BlockSignalEvent, BlockState, BlockUpdateFlags, Compound, EntityPart,
+    EntityRef, EntitySpawn, GeneralEntityTickEvent, Hand, Identifier, InteractionResult, IsSignalSourceEvent,
+    ItemStack, LevelHost, LevelRandomHost, LevelRef, LevelTicksHost, LevelWriteHost, PlayerRef,
+    PreRemoveSideEffectsEvent, RailShape, RandomSource, ServerHost, SetPlacedByEvent, SoundSource, SpawnBody,
+    StateForPlacementEvent, SupportType, Tag, Text, TickBlockEvent, UpdateShapeEvent, UseItemOnEvent,
+    UseWithoutItemEvent,
 };
 
-use crate::workbench::FACINGS;
+use crate::display::{facing_of, looking, property, step};
+use crate::runtime::TaczRuntime;
+use crate::strike::with;
+use crate::workbench::{FACINGS, replaceable};
 
 pub const BLOCK_TARGET: &str = "tacz:target";
 pub const BLOCK_STATUE: &str = "tacz:statue";
-pub const BLOCK_GUN_PEGBOARD: &str = "tacz:gun_pegboard";
-pub const BLOCK_GLOW_GUN_PEGBOARD: &str = "tacz:glow_gun_pegboard";
-pub const BLOCK_GUN_DISPLAY_CASE: &str = "tacz:gun_display_case";
-
-pub const ITEM_TARGET_MINECART: &str = "target_minecart";
 pub const ENTITY_TARGET_MINECART: &str = "target_minecart";
 pub const ENTITY_TARGET_MINECART_ID: &str = "tacz:target_minecart";
 
-/// `TargetMinecart.getMaxCartSpeedOnRail()` in the original JAR bytecode (`0.2f`).
-pub const TARGET_MINECART_MAX_RAIL_SPEED: f32 = 0.2;
-/// `TargetMinecart.canBeRidden()` in the original JAR bytecode (`false`).
-pub const TARGET_MINECART_CAN_BE_RIDDEN: bool = false;
+/// How long a target lies down once hit, in ticks.
+const RESET: i32 = 5 * 20;
 
-/// Mirrors `TargetMinecart.isInvulnerableTo(DamageSource)`: immune to explosions.
-#[inline]
-pub const fn target_minecart_is_invulnerable_to(is_explosion: bool) -> bool {
-    is_explosion
-}
-
-pub const PROP_BLOCKS: [&str; 5] = [
-    BLOCK_TARGET,
-    BLOCK_STATUE,
-    BLOCK_GUN_PEGBOARD,
-    BLOCK_GLOW_GUN_PEGBOARD,
-    BLOCK_GUN_DISPLAY_CASE,
-];
-
-/// Parses `facing=<dir>` index into `FACINGS` (`south`, `west`, `north`, `east`).
-pub fn parse_facing(state: &str) -> usize {
-    let rest = state.split_once('[').map(|(_, r)| r).unwrap_or("");
-    FACINGS
-        .iter()
-        .position(|f| rest.contains(&format!("facing={f}")))
-        .unwrap_or(2)
-}
-
-/// Parses `part=main|other` (returns `true` for `main` or missing property).
-pub fn parse_is_main(state: &str) -> bool {
-    let rest = state.split_once('[').map(|(_, r)| r).unwrap_or("");
-    !rest.contains("part=other")
-}
-
-/// Parses a boolean blockstate property (`prop=true`).
-pub fn parse_bool_prop(state: &str, prop: &str) -> bool {
-    let rest = state.split_once('[').map(|(_, r)| r).unwrap_or("");
-    rest.contains(&format!("{prop}=true"))
-}
-
-/// Parses `(is_glow, facing, dyed)` for a pegboard state string.
-pub fn parse_pegboard(state: &str) -> Option<(bool, usize, bool)> {
-    let block = state.split('[').next()?;
-    let glow = match block {
-        BLOCK_GUN_PEGBOARD => false,
-        BLOCK_GLOW_GUN_PEGBOARD => true,
-        _ => return None,
-    };
-    Some((glow, parse_facing(state), parse_bool_prop(state, "dyed")))
-}
-
-/// Pegboard shape matching `com.tacz.guns.block.PegboardShape`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PegboardShape {
-    #[default]
-    Straight,
-    CornerLeft,
-    CornerRight,
-}
-
-impl PegboardShape {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Straight => "straight",
-            Self::CornerLeft => "corner_left",
-            Self::CornerRight => "corner_right",
-        }
-    }
-
-    pub fn parse(state: &str) -> Self {
-        let rest = state.split_once('[').map(|(_, r)| r).unwrap_or("");
-        if rest.contains("shape=corner_left") {
-            Self::CornerLeft
-        } else if rest.contains("shape=corner_right") {
-            Self::CornerRight
-        } else {
-            Self::Straight
-        }
-    }
-
-    /// Returns the facing index of the corner panel (`FACINGS = ["south", "west", "north", "east"]`),
-    /// matching `PegboardShape.getCornerFacing(Direction)` (`counterClockWise` / `clockWise`).
-    pub fn corner_facing(self, facing: usize) -> usize {
-        let f = facing % 4;
-        match self {
-            Self::Straight => f,
-            // FACINGS order is clockwise: south(0) -> west(1) -> north(2) -> east(3).
-            Self::CornerLeft => (f + 3) % 4,
-            Self::CornerRight => (f + 1) % 4,
-        }
-    }
-}
-
-/// Slot geometry constants from `GunPegboardSlotHelper` / `GunDisplayCaseSlotHelper` bytecode.
-pub const PANEL_THICKNESS: f64 = 0.1875;
-pub const SLOT_LINE_OFFSET: f64 = 0.1915;
-pub const SLOT_LINE_DEPTH: f64 = 0.0125;
-pub const DISPLAY_CASE_SLOTS: usize = 16;
-pub const PEGBOARD_SLOTS: usize = 32;
-
-/// Returns `true` when the pegboard shape has a secondary corner panel (`16..32`).
-pub const fn pegboard_has_corner(shape: PegboardShape) -> bool {
-    !matches!(shape, PegboardShape::Straight)
-}
-
-/// Returns the facing index for pegboard slot `slot` (`0..16` front, `16..32` corner).
-pub fn pegboard_slot_facing(facing: usize, shape: PegboardShape, slot: usize) -> usize {
-    if slot >= 16 && pegboard_has_corner(shape) {
-        shape.corner_facing(facing)
-    } else {
-        facing % 4
-    }
-}
-
-/// Mirrors `GunPegboardSlotHelper.isSlotActive(BlockState, int)` from the JAR bytecode.
-pub fn pegboard_is_slot_active(shape: PegboardShape, slot: usize) -> bool {
-    if slot >= PEGBOARD_SLOTS {
-        return false;
-    }
-    let is_corner = slot >= 16;
-    if !pegboard_has_corner(shape) {
-        return !is_corner;
-    }
-    let col = slot % 4;
-    let is_left = matches!(shape, PegboardShape::CornerLeft);
-    let blocked_col = if is_left == is_corner { 0 } else { 3 };
-    col != blocked_col
-}
-
-/// Computes local horizontal coordinate `u in [0, 1]` and vertical `v in [0, 1]` on a block face
-/// given its `FACINGS` index (`south=0, west=1, north=2, east=3`).
-fn face_uv(facing: usize, local: [f64; 3]) -> (f64, f64, f64) {
-    let [lx, ly, lz] = local;
-    let (u, depth) = match facing % 4 {
-        0 => (1.0 - lx, lz),       // south (+Z)
-        1 => (1.0 - lz, 1.0 - lx), // west (-X)
-        2 => (lx, 1.0 - lz),       // north (-Z)
-        _ => (lz, lx),             // east (+X)
-    };
-    (u.clamp(0.0, 0.9999), ly.clamp(0.0, 0.9999), depth)
-}
-
-/// Mirrors `GunDisplayCaseSlotHelper.getSlot` (4x4 grid, slots `0..16`).
-pub fn display_case_get_slot(facing: usize, local: [f64; 3]) -> usize {
-    let (u, v, _) = face_uv(facing, local);
-    let col = (u * 4.0).floor().clamp(0.0, 3.0) as usize;
-    let row = ((1.0 - v) * 4.0).floor().clamp(0.0, 3.0) as usize;
-    row * 4 + col
-}
-
-/// Mirrors `GunDisplayCaseSlotHelper.getSlotAabb` returning `[min_x, min_y, min_z, max_x, max_y, max_z]`.
-pub fn display_case_slot_aabb(pos: [i32; 3], facing: usize, slot: usize) -> [f64; 6] {
-    let slot = slot.min(DISPLAY_CASE_SLOTS - 1);
-    let col = (slot % 4) as f64;
-    let row = (slot / 4) as f64;
-    let u0 = col * 0.25;
-    let u1 = u0 + 0.25;
-    let y1 = 1.0 - row * 0.25;
-    let y0 = y1 - 0.25;
-    let d0 = SLOT_LINE_OFFSET;
-    let d1 = SLOT_LINE_OFFSET + SLOT_LINE_DEPTH;
-    let (x0, z0, x1, z1) = match facing % 4 {
-        0 => (1.0 - u1, d0, 1.0 - u0, d1),
-        1 => (1.0 - d1, 1.0 - u1, 1.0 - d0, 1.0 - u0),
-        2 => (u0, 1.0 - d1, u1, 1.0 - d0),
-        _ => (d0, u0, d1, u1),
-    };
-    let [bx, by, bz] = [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])];
-    [bx + x0, by + y0, bz + z0, bx + x1, by + y1, bz + z1]
-}
-
-/// Mirrors `GunPegboardSlotHelper.getSlot` (4x4 main face `0..16`, corner face `16..32`).
-pub fn pegboard_get_slot(facing: usize, shape: PegboardShape, local: [f64; 3]) -> Option<usize> {
-    let (u, v, depth) = face_uv(facing, local);
-    if depth <= PANEL_THICKNESS + 0.05 {
-        let col = (u * 4.0).floor().clamp(0.0, 3.0) as usize;
-        let row = ((1.0 - v) * 4.0).floor().clamp(0.0, 3.0) as usize;
-        let slot = row * 4 + col;
-        if pegboard_is_slot_active(shape, slot) {
-            return Some(slot);
-        }
-    }
-    if pegboard_has_corner(shape) {
-        let cf = shape.corner_facing(facing);
-        let (cu, cv, cdepth) = face_uv(cf, local);
-        if cdepth <= PANEL_THICKNESS + 0.05 {
-            let col = (cu * 4.0).floor().clamp(0.0, 3.0) as usize;
-            let row = ((1.0 - cv) * 4.0).floor().clamp(0.0, 3.0) as usize;
-            let slot = 16 + row * 4 + col;
-            if pegboard_is_slot_active(shape, slot) {
-                return Some(slot);
-            }
-        }
-    }
-    None
-}
-
-/// Mirrors `GunPegboardSlotHelper.getSlotAabb`.
-pub fn pegboard_slot_aabb(pos: [i32; 3], facing: usize, shape: PegboardShape, slot: usize) -> [f64; 6] {
-    let sf = pegboard_slot_facing(facing, shape, slot);
-    display_case_slot_aabb(pos, sf, slot % 16)
-}
-
-/// `GunDisplayCaseBlock.java:56-57`: max BFS group size and block update flags (`18`).
-pub const GUN_DISPLAY_CASE_MAX_GROUP_TOGGLE: usize = 512;
-pub const GUN_DISPLAY_CASE_LOCK_UPDATE_FLAGS: i32 = 18;
-
-/// BFS flood-fill collecting connected display cases sharing the same facing, capped at
-/// [`GUN_DISPLAY_CASE_MAX_GROUP_TOGGLE`] (`GunDisplayCaseBlock.java:320-338`).
-pub fn collect_connected_display_cases(
-    start: [i32; 3],
-    neighbors: impl Fn([i32; 3]) -> Vec<[i32; 3]>,
-) -> Vec<[i32; 3]> {
-    let mut queue = std::collections::VecDeque::from([start]);
-    let mut visited = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    while let Some(pos) = queue.pop_front() {
-        if visited.len() >= GUN_DISPLAY_CASE_MAX_GROUP_TOGGLE {
-            break;
-        }
-        if visited.insert(pos) {
-            out.push(pos);
-            for next in neighbors(pos) {
-                if !visited.contains(&next) {
-                    queue.push_back(next);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Parses `(facing, locked, open)` for a display case state string.
-pub fn parse_display_case(state: &str) -> Option<(usize, bool, bool)> {
-    let block = state.split('[').next()?;
-    if block != BLOCK_GUN_DISPLAY_CASE {
-        return None;
-    }
-    Some((
-        parse_facing(state),
-        parse_bool_prop(state, "locked"),
-        parse_bool_prop(state, "open"),
-    ))
-}
-
-/// Maps vanilla `yaw` (deg) to facing index facing *towards* the placer.
-fn facing_towards_placer(yaw: f32) -> usize {
-    let looking = ((yaw / 90.0).round() as i32).rem_euclid(4) as usize;
-    (looking + 2) % 4
-}
-
-/// All 16 vanilla dye item IDs with their `DyeColor` `0xRRGGBB` values.
-pub const DYE_COLORS: [(&str, u32); 16] = [
-    ("minecraft:white_dye", 0xF9FFFE),
-    ("minecraft:orange_dye", 0xF9801D),
-    ("minecraft:magenta_dye", 0xC74EBD),
-    ("minecraft:light_blue_dye", 0x3AB3DA),
-    ("minecraft:yellow_dye", 0xFED83D),
-    ("minecraft:lime_dye", 0x80C71F),
-    ("minecraft:pink_dye", 0xF38BAA),
-    ("minecraft:gray_dye", 0x474F52),
-    ("minecraft:light_gray_dye", 0x9D9D97),
-    ("minecraft:cyan_dye", 0x169C9C),
-    ("minecraft:purple_dye", 0x8932B8),
-    ("minecraft:blue_dye", 0x3C44AA),
-    ("minecraft:brown_dye", 0x835432),
-    ("minecraft:green_dye", 0x5E7C16),
-    ("minecraft:red_dye", 0xB02E26),
-    ("minecraft:black_dye", 0x1D1D21),
-];
-
-/// Maps vanilla dye item IDs to `0xRRGGBB` colors matching `DyeColor`.
-pub fn dye_color_rgb(item_id: &str) -> Option<u32> {
-    DYE_COLORS.iter().find(|(id, _)| *id == item_id).map(|(_, rgb)| *rgb)
-}
-
-/// Reads optional `Color` (`0xRRGGBB`) from a pegboard block entity NBT compound.
-pub fn read_pegboard_color(nbt: &Compound) -> Option<u32> {
-    match nbt.get(&"Color".into()) {
-        Some(Tag::Int(c)) => Some((*c as u32) & 0xFF_FFFF),
-        _ => None,
-    }
-}
-
-/// Reads optional stored gun id (`DisplayedGunId`) from a display case / pegboard NBT compound.
-pub fn read_displayed_gun_id(nbt: &Compound) -> Option<String> {
-    match nbt.get(&"DisplayedGunId".into()) {
-        Some(Tag::String(s)) => {
-            let v = s.to_string_lossy().to_owned();
-            (!v.is_empty()).then_some(v)
-        }
-        _ => None,
-    }
-}
-
-/// Reads optional serialized [`crate::gun_fsm::item_state::GunItemState`] JSON from block entity NBT.
-pub fn read_displayed_gun_state(nbt: &Compound) -> Option<String> {
-    match nbt.get(&"DisplayedGunState".into()) {
-        Some(Tag::String(s)) => {
-            let v = s.to_string_lossy().to_owned();
-            (!v.is_empty()).then_some(v)
-        }
-        _ => None,
-    }
-}
-
-/// Writes or clears displayed gun id and serialized state on a block entity NBT compound.
-pub fn write_displayed_gun(nbt: &mut Compound, gun_id: Option<&str>) {
-    match gun_id {
-        Some(id) => {
-            nbt.insert("DisplayedGunId".into(), Tag::String(id.into()));
-        }
-        None => {
-            nbt.insert("DisplayedGunId".into(), Tag::String("".into()));
-            nbt.insert("DisplayedGunState".into(), Tag::String("".into()));
-        }
-    }
-}
-
-/// Mod-tracked `tacz:target_minecart` fallback used when the engine does not expose
-/// `declare_general_entity` entries in `minecraft:entity_type`.
-#[derive(Clone, Copy, Debug)]
-pub struct TrackedCart {
-    pub id: i64,
-    pub level: mod_api::LevelRef,
-    pub pos: [f64; 3],
-    pub yaw: f32,
-}
-
-/// Computes redstone power output (`1..=15`) matching `TargetBlock.java:83-105`.
-/// `direction` uses standard face order (`0=down, 1=up, 2=north, 3=south, 4=west, 5=east`).
-pub fn target_redstone_strength(hit: [f64; 3], direction: u8, is_upper: bool) -> i32 {
-    if !is_upper {
+/// The power a hit gives: 15 in the middle of the disc, 1 at its edge or on the post. `side` is the
+/// struck side, counted as the game does.
+pub fn target_power(at: [f64; 3], side: u8, upper: bool) -> i32 {
+    if !upper {
         return 1;
     }
-    let frac = |v: f64| v - v.floor();
-    let d0 = (frac(hit[0]) - 0.5).abs();
-    let d1 = (frac(hit[1]) - 0.32).abs();
-    let d2 = (frac(hit[2]) - 0.5).abs();
-    let d3 = match direction {
-        0 | 1 => d0.max(d2),
-        2 | 3 => d0.max(d1),
-        _ => d1.max(d2),
+    let off = |v: f64, middle: f64| (v - v.floor() - middle).abs();
+    let (x, y, z) = (off(at[0], 0.5), off(at[1], 0.32), off(at[2], 0.5));
+    let from_middle = match side {
+        0 | 1 => x.max(z),
+        2 | 3 => x.max(y),
+        _ => y.max(z),
     };
-    let d4 = ((0.25 - d3) / 0.25).clamp(0.0, 1.0);
-    (15.0 * d4).ceil().max(1.0) as i32
+    ((15.0 * ((0.25 - from_middle) / 0.25).clamp(0.0, 1.0)).ceil() as i32).max(1)
 }
 
-/// Single-block directional placement (`target`).
+/// A shot at a target, and who it was by.
+#[derive(Clone, Copy, Debug)]
+pub struct Shot {
+    pub at: [f64; 3],
+    pub side: u8,
+    pub by: Option<PlayerRef>,
+    /// What it would have hurt. Only bullets know.
+    pub damage: Option<f32>,
+}
+fn tell(host: &mut dyn ServerHost, shot: &Shot, from: [f64; 3]) {
+    let Some(player) = shot.by else { return };
+    let Some(there) = player.entity().position(host) else { return };
+    let far = (0..3).map(|i| (from[i] - there[i]).powi(2)).sum::<f64>().sqrt();
+    if let Some(damage) = shot.damage {
+        let words = [format!("{damage:.1}"), format!("{far:.2}")].map(Text::literal);
+        let _ = player.action_bar(host, Text::translate_with_fallback(
+            "message.tacz.target_minecart.hit",
+            "Damage: %s, distance: %s",
+            words.to_vec(),
+        ));
+    }
+    crate::advancements::target_hit(host, player, far);
+}
+fn ring(host: &mut dyn ServerHost, level: LevelRef, at: [f64; 3]) {
+    let volume = crate::config::TARGET_SOUND_DISTANCE.get() / 16.0;
+    let pitch = 0.9 + level.with_random(host, |r| r.next_float()).unwrap_or(0.5) * 0.1;
+    let _ = level.play_sound(host, "tacz:target_block_hit", at, SoundSource::Blocks, volume, pitch);
+}
+
+/// A projectile met a standing target's face: it falls and gives its signal.
+pub fn target_struck(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], name: &str, shot: Shot) {
+    let faces = step(facing_of(name));
+    let from = crate::strike::normal(shot.side);
+    if !name.starts_with(BLOCK_TARGET) || from != faces.map(|v| -v) || property(name, "stand") != Some("true") {
+        return;
+    }
+    tell(host, &shot, shot.at);
+    let upper = property(name, "half") == Some("upper");
+    let post = if upper { [pos[0], pos[1] - 1, pos[2]] } else { pos };
+    let Some(name) = level.block_state(host, post).and_then(|s| host.block_state_string(s)) else { return };
+    let power = target_power(shot.at, shot.side, upper);
+    let Some(state) = with(&name, "stand", "false")
+        .and_then(|n| with(&n, "power", &power.to_string()))
+        .and_then(|n| host.block_state_id(&n))
+    else {
+        return;
+    };
+    let _ = level.set_block(host, post, state, BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS);
+    if let Some(key) = Identifier::parse(BLOCK_TARGET).ok().and_then(|_| host.block_key(BLOCK_TARGET)) {
+        level.schedule_block_tick(host, post, key, RESET);
+    }
+    ring(host, level, post.map(|v| f64::from(v) + 0.5));
+}
+
+/// The other half of a two-block thing: `low` and `high` are its property's values.
+fn halves(name: &str, key: &str, low: &str) -> [i32; 3] {
+    if property(name, key) == Some(low) { [0, 1, 0] } else { [0, -1, 0] }
+}
+/// Places the upper half.
+fn stand_up(host: &mut dyn ServerHost, event: &SetPlacedByEvent<'_>, key: &str, high: &str) {
+    let [x, y, z] = event.pos;
+    if let Some(state) = host
+        .block_state_string(event.state)
+        .and_then(|n| with(&n, key, high))
+        .and_then(|n| host.block_state_id(&n))
+    {
+        let flags = BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS;
+        let _ = event.level.set_block(host, [x, y + 1, z], state, flags);
+    }
+}
+fn room_above(level: &dyn LevelHost, event: &StateForPlacementEvent<'_>) -> bool {
+    let p = event.context.pos;
+    level.block_state([p.x, p.y + 1, p.z]).and_then(|s| level.state_string(s)).is_some_and(|n| replaceable(&n))
+}
+
 #[derive(Clone)]
-pub struct FacingPropBlock;
+pub struct TargetBlock;
 
 #[mod_api::horizon_part]
-impl BlockPart for FacingPropBlock {
-    fn state_for_placement(
-        &self,
-        level: &dyn LevelHost,
-        event: &mut StateForPlacementEvent<'_>,
-    ) -> Option<Option<BlockState>> {
+impl BlockPart for TargetBlock {
+    fn state_for_placement(&self, level: &dyn LevelHost, event: &mut StateForPlacementEvent<'_>) -> Option<Option<BlockState>> {
+        if !room_above(level, event) {
+            return Some(None);
+        }
+        // Its back to whoever places it, as they will shoot at it from there.
+        let name = with(&level.state_string(event.state)?, "facing", FACINGS[looking(event.context)])?;
+        level.block_state_id(&name).map(Some)
+    }
+
+    fn set_placed_by(&self, host: &mut dyn ServerHost, event: &mut SetPlacedByEvent<'_>) {
+        stand_up(host, event, "half", "upper");
+    }
+
+    fn update_shape(&self, level: &mut dyn LevelTicksHost, event: &mut UpdateShapeEvent) -> Option<BlockState> {
         let name = level.state_string(event.state)?;
-        let base = name.split('[').next()?;
-        // Match `TargetBlock.java:185`: `context.getHorizontalDirection()` (faces away from placer).
-        let facing_idx = ((crate::workbench::placement_yaw(event.context) / 90.0).round() as i32)
-            .rem_euclid(4) as usize;
-        let facing = FACINGS[facing_idx];
-        level.block_state_id(&format!("{base}[facing={facing}]")).map(Some)
+        let (pos, by) = (event.pos, event.neighbour_pos);
+        if [by.x - pos.x, by.y - pos.y, by.z - pos.z] != halves(&name, "half", "lower") {
+            return None;
+        }
+        let other = level.state_string(event.neighbour).filter(|n| n.starts_with(BLOCK_TARGET));
+        let Some(other) = other else { return level.block_state_id("minecraft:air") };
+        let stands = property(&other, "stand")?;
+        if property(&name, "stand") == Some(stands) {
+            return None;
+        }
+        level.block_state_id(&with(&with(&name, "stand", stands)?, "power", property(&other, "power")?)?)
+    }
+
+    fn tick_block(&self, level: &mut dyn LevelWriteHost, event: &mut TickBlockEvent) -> mod_api::Flow {
+        let pos = [event.pos.x, event.pos.y, event.pos.z];
+        if let Some(name) = level.state_string(event.state)
+            && property(&name, "stand") == Some("false")
+            && let Some(state) = with(&name, "stand", "true")
+                .and_then(|n| with(&n, "power", "0"))
+                .and_then(|n| level.block_state_id(&n))
+        {
+            level.set_block(pos, state, BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS);
+        }
+        mod_api::Flow::Cancel
+    }
+
+    fn is_signal_source(&self, _: &dyn LevelHost, event: &mut IsSignalSourceEvent) {
+        event.source = true;
+    }
+    fn block_signal(&self, level: &dyn LevelHost, event: &mut BlockSignalEvent) {
+        if !event.direct {
+            event.signal = level.state_property(event.state, "power").and_then(|p| p.parse().ok()).unwrap_or(0);
+        }
     }
 }
 
-/// Two-block-tall directional statue (`tacz:statue`).
-#[derive(Clone)]
-pub struct StatueBlock;
+// ---- the statue
 
-fn replaceable(state: &str) -> bool {
-    let name = state.split('[').next().unwrap_or_default();
-    ["air", "cave_air", "water", "lava", "short_grass", "tall_grass", "fern", "snow", "dead_bush"]
-        .iter()
-        .any(|b| name.strip_prefix("minecraft:") == Some(*b))
+const GUN: &str = "Gun";
+
+/// The gun a statue holds up, as the game saves a stack.
+pub fn statue_gun(data: &Compound) -> Option<&Compound> {
+    match data.get(&GUN.into())? {
+        Tag::Compound(gun) if gun.contains_key(&"id".into()) => Some(gun),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+pub struct StatueBlock {
+    pub runtime: Arc<TaczRuntime>,
+}
+impl StatueBlock {
+    fn used(&self, host: &mut dyn ServerHost, click: &mod_api::BlockClick<'_>, state: BlockState) -> Option<InteractionResult> {
+        let name = host.block_state_string(state)?;
+        let [x, y, z] = click.pos;
+        let foot = if property(&name, "part") == Some("other") { [x, y - 1, z] } else { [x, y, z] };
+        let player = host.player(click.player)?;
+        let level = player.entity().level(host)?;
+        let gun = click.stack.filter(|s| Some(&s.item()) == self.runtime.gun_key.get());
+        if gun.is_none() && click.stack.is_some() {
+            return Some(InteractionResult::Consume);
+        }
+        let entity = host.block_entity(level, foot)?;
+        let data = entity.data(host)?;
+        if let Some(stack) = statue_gun(&data).and_then(|g| ItemStack::from_saved_nbt(host, g)) {
+            let to = step(facing_of(&name));
+            let _ = level.pop_resource(host, [foot[0] + to[0], foot[1] + 1, foot[2] + to[2]], stack);
+        }
+        let shown = gun.and_then(|g| g.to_saved_nbt(host)).unwrap_or_default();
+        if let Some(stack) = gun
+            && let Some(living) = host.living(player.entity())
+        {
+            let _ = living.set_hand_item(host, click.hand, stack.clone().shrink(1));
+        }
+        let _ = entity.replace_data(host, [(GUN.into(), Tag::Compound(shown))].into());
+        if gun.is_some() {
+            crate::advancements::placed(host, player, BLOCK_STATUE);
+        }
+        Some(InteractionResult::Success)
+    }
 }
 
 #[mod_api::horizon_part]
 impl BlockPart for StatueBlock {
-    fn state_for_placement(
-        &self,
-        level: &dyn LevelHost,
-        event: &mut StateForPlacementEvent<'_>,
-    ) -> Option<Option<BlockState>> {
-        let at: BlockPos = event.context.pos;
-        let above = [at.x, at.y + 1, at.z];
-        if !level
-            .block_state(above)
-            .and_then(|s| level.state_string(s))
-            .is_some_and(|n| replaceable(&n))
-        {
+    fn state_for_placement(&self, level: &dyn LevelHost, event: &mut StateForPlacementEvent<'_>) -> Option<Option<BlockState>> {
+        if !room_above(level, event) {
             return Some(None);
         }
-        let facing = FACINGS[facing_towards_placer(crate::workbench::placement_yaw(event.context))];
-        level
-            .block_state_id(&format!("{BLOCK_STATUE}[facing={facing},part=main]"))
-            .map(Some)
+        let facing = FACINGS[(looking(event.context) + 2) % 4];
+        level.block_state_id(&with(&level.state_string(event.state)?, "facing", facing)?).map(Some)
     }
 
-    fn update_shape(
-        &self,
-        level: &mut dyn LevelTicksHost,
-        event: &mut UpdateShapeEvent,
-    ) -> Option<BlockState> {
+    fn set_placed_by(&self, host: &mut dyn ServerHost, event: &mut SetPlacedByEvent<'_>) {
+        stand_up(host, event, "part", "other");
+    }
+
+    fn update_shape(&self, level: &mut dyn LevelTicksHost, event: &mut UpdateShapeEvent) -> Option<BlockState> {
         let name = level.state_string(event.state)?;
-        if !name.starts_with(BLOCK_STATUE) {
-            return None;
-        }
-        let main = parse_is_main(&name);
-        let pos = [event.pos.x, event.pos.y, event.pos.z];
-        let partner = if main {
-            [pos[0], pos[1] + 1, pos[2]]
-        } else {
-            [pos[0], pos[1] - 1, pos[2]]
-        };
-        let _: Direction = event.direction;
-        if [event.neighbour_pos.x, event.neighbour_pos.y, event.neighbour_pos.z] != partner {
-            return None;
-        }
-        let ok = level
-            .state_string(event.neighbour)
-            .is_some_and(|n| n.starts_with(BLOCK_STATUE) && parse_is_main(&n) != main);
-        if ok { None } else { level.block_state_id("minecraft:air") }
-    }
-}
-
-#[mod_api::horizon_part]
-impl ItemPart for StatueBlock {
-    fn on_block_placed_by(&self, host: &mut dyn ServerHost, event: &mut OnBlockPlacedByEvent<'_>) {
-        let Some(name) = host.block_state_string(event.state) else { return };
-        if !name.starts_with(BLOCK_STATUE) || !parse_is_main(&name) {
-            return;
-        }
-        let facing = FACINGS[parse_facing(&name)];
-        let above = [event.pos[0], event.pos[1] + 1, event.pos[2]];
-        if let Some(state) = host.block_state_id(&format!("{BLOCK_STATUE}[facing={facing},part=other]"))
-            && let Some(level) = event.placer.and_then(|p| p.entity().level(host))
+        let (pos, by) = (event.pos, event.neighbour_pos);
+        if [by.x - pos.x, by.y - pos.y, by.z - pos.z] != halves(&name, "part", "main")
+            || level.state_string(event.neighbour).is_some_and(|n| n.starts_with(BLOCK_STATUE))
         {
-            let _ = level.set_block(
-                host,
-                above,
-                state,
-                BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
-            );
+            return None;
+        }
+        level.block_state_id("minecraft:air")
+    }
+
+    fn use_item_on(&self, host: &mut dyn ServerHost, event: &mut UseItemOnEvent<'_>) -> Option<InteractionResult> {
+        if event.click.stack.is_none() {
+            return Some(InteractionResult::TryWithEmptyHand);
+        }
+        self.used(host, event.click, event.state)
+    }
+    fn use_without_item(&self, host: &mut dyn ServerHost, event: &mut UseWithoutItemEvent<'_>) -> Option<InteractionResult> {
+        self.used(host, event.click, event.state)
+    }
+}
+
+/// The gun falls out when the statue goes.
+#[derive(Clone)]
+pub struct StatueEntity {
+    pub runtime: Arc<TaczRuntime>,
+}
+
+#[mod_api::horizon_part]
+impl BlockPart for StatueEntity {}
+#[mod_api::horizon_part]
+impl BlockEntityPart for StatueEntity {
+    fn pre_remove_side_effects(&self, _: &mut dyn LevelRandomHost, event: &mut PreRemoveSideEffectsEvent<'_>) {
+        if let Some(gun) = statue_gun(&event.entity.nbt)
+            && let Some(mut stack) = self.runtime.gun_key.get().and_then(|k| ItemStack::new(*k, 1))
+        {
+            if let Some(Tag::Compound(components)) = gun.get(&"components".into()) {
+                let _ = stack.set_components(components.clone());
+            }
+            event.drops.push(stack);
         }
     }
 }
 
-/// Wall-mountable gun pegboard (`gun_pegboard` and `glow_gun_pegboard`).
+// ---- the minecart
+
+/// The fastest it goes on rails, in blocks a tick.
+const CART_SPEED: f64 = 0.2;
+
+/// A rail's shape, and for a powered rail whether it is on.
+fn rail_at(host: &dyn ServerHost, level: LevelRef, pos: [i32; 3]) -> Option<(RailShape, Option<bool>)> {
+    let name = level.block_state(host, pos).and_then(|s| host.block_state_string(s))?;
+    let block = name.split('[').next()?;
+    if !crate::interact::block_in(host, block, "minecraft:rails") {
+        return None;
+    }
+    let power = (block == "minecraft:powered_rail").then(|| property(&name, "powered") == Some("true"));
+    Some((RailShape::from_name(property(&name, "shape")?)?, power))
+}
+/// The two ends of a track, from the middle of its block's floor.
+fn ends(shape: RailShape) -> [[f64; 3]; 2] {
+    let (n, s, e, w) = ([0.0, 0.0, -0.5], [0.0, 0.0, 0.5], [0.5, 0.0, 0.0], [-0.5, 0.0, 0.0]);
+    let up = |v: [f64; 3]| [v[0], 1.0, v[2]];
+    match shape {
+        RailShape::NorthSouth => [n, s],
+        RailShape::EastWest => [w, e],
+        RailShape::AscendingEast => [w, up(e)],
+        RailShape::AscendingWest => [up(w), e],
+        RailShape::AscendingNorth => [up(n), s],
+        RailShape::AscendingSouth => [n, up(s)],
+        RailShape::SouthEast => [s, e],
+        RailShape::SouthWest => [s, w],
+        RailShape::NorthWest => [n, w],
+        RailShape::NorthEast => [n, e],
+    }
+}
+/// Where a cart on a track at `rail` is after a tick, and how fast. `full` tells whether a block
+/// stands before the track's ends, off which a powered rail pushes.
+fn roll(rail: [i32; 3], shape: RailShape, power: Option<bool>, at: [f64; 3], v: [f64; 3], full: [bool; 2]) -> ([f64; 3], [f64; 3]) {
+    let base = [f64::from(rail[0]) + 0.5, f64::from(rail[1]) + 0.0625, f64::from(rail[2]) + 0.5];
+    let [a, b] = ends(shape);
+    let (dx, dz) = (b[0] - a[0], b[2] - a[2]);
+    let long = dx.hypot(dz);
+    // Along the track, from its first end to its second.
+    let (ux, uz) = (dx / long, dz / long);
+    let speed = v[0].hypot(v[2]);
+    let along = v[0] * ux + v[2] * uz;
+    let mut s = if along < 0.0 { -speed } else { speed };
+    s -= (b[1] - a[1]) * 0.0078125;
+    match power {
+        Some(false) => s = if s.abs() < 0.03 { 0.0 } else { s * 0.5 },
+        Some(true) if s.abs() > 0.01 => s += 0.06 * s.signum(),
+        Some(true) => s += if full[0] { 0.02 } else if full[1] { -0.02 } else { 0.0 },
+        None => {}
+    }
+    s = s.clamp(-CART_SPEED, CART_SPEED);
+    let on = ((at[0] - base[0] - a[0]) * ux + (at[2] - base[2] - a[2]) * uz).clamp(0.0, long) + s;
+    let t = on / long;
+    let to = [base[0] + a[0] + ux * on, base[1] + a[1] + (b[1] - a[1]) * t.clamp(0.0, 1.0), base[2] + a[2] + uz * on];
+    let kept = s * 0.96;
+    (to, [ux * kept, 0.0, uz * kept])
+}
+
+/// How battered each cart is, and when it was last struck.
+static BATTERED: Mutex<Option<HashMap<EntityRef, (f32, i64)>>> = Mutex::new(None);
+
 #[derive(Clone)]
-pub struct PegboardBlock;
+pub struct TargetCart;
 
 #[mod_api::horizon_part]
-impl BlockPart for PegboardBlock {
-    fn state_for_placement(
-        &self,
-        level: &dyn LevelHost,
-        event: &mut StateForPlacementEvent<'_>,
-    ) -> Option<Option<BlockState>> {
-        let name = level.state_string(event.state)?;
-        let base = name.split('[').next()?;
-        let facing = FACINGS[facing_towards_placer(crate::workbench::placement_yaw(event.context))];
-        level
-            .block_state_id(&format!("{base}[facing={facing},dyed=false]"))
-            .map(Some)
+impl EntityPart for TargetCart {
+    fn general_entity_tick(&self, host: &mut dyn ServerHost, event: &mut GeneralEntityTickEvent<'_>) {
+        let cart = event.entity;
+        let (Some(level), Some(at), Some(box_)) = (cart.level(host), cart.position(host), cart.bounding_box(host)) else {
+            return;
+        };
+        let mut v = cart.velocity(host).unwrap_or_default();
+        // Whoever walks into it pushes it.
+        for other in level.entities_in(host, box_[0], box_[1]).unwrap_or_default() {
+            if other == cart || host.living(other).is_none() {
+                continue;
+            }
+            let Some(p) = other.position(host) else { continue };
+            let (dx, dz) = (at[0] - p[0], at[2] - p[2]);
+            let most = dx.abs().max(dz.abs());
+            if most >= 0.01 {
+                let by = 0.05 * (1.0 / most.sqrt()).min(1.0) / most.sqrt();
+                v[0] += dx * by;
+                v[2] += dz * by;
+            }
+        }
+        let mut block = at.map(|c| c.floor() as i32);
+        let below = [block[0], block[1] - 1, block[2]];
+        let mut rail = rail_at(host, level, below);
+        if rail.is_some() {
+            block = below;
+        } else {
+            rail = rail_at(host, level, block);
+        }
+        if let Some((shape, power)) = rail {
+            let full = ends(shape).map(|e| {
+                let beside = [block[0] + (e[0] * 2.0) as i32, block[1], block[2] + (e[2] * 2.0) as i32];
+                power == Some(true)
+                    && level.block_face_sturdy(host, beside, BlockFace::Up, SupportType::Full) == Some(true)
+            });
+            let (to, kept) = roll(block, shape, power, at, v, full);
+            let yaw = match kept[0].hypot(kept[2]) > 1e-3 {
+                true => (-kept[0]).atan2(kept[2]).to_degrees() as f32,
+                false => cart.rotation(host).map_or(0.0, |r| r[0]),
+            };
+            // Turning round on the spot would only look odd.
+            let old = cart.rotation(host).map_or(yaw, |r| r[0]);
+            let yaw = if (yaw - old + 540.0).rem_euclid(360.0) - 180.0 > 90.0
+                || (yaw - old + 540.0).rem_euclid(360.0) - 180.0 < -90.0
+            {
+                yaw + 180.0
+            } else {
+                yaw
+            };
+            if to != at || yaw != old {
+                cart.teleport_to(host, to, Some([yaw, 0.0]));
+            }
+            cart.set_velocity(host, kept);
+        } else {
+            v[1] -= 0.04;
+            cart.move_self(host, v);
+            let slow = if cart.on_ground(host) == Some(true) { 0.5 } else { 0.95 };
+            let fall = if cart.on_ground(host) == Some(true) { 0.0 } else { v[1] * 0.95 };
+            cart.set_velocity(host, [v[0] * slow, fall, v[2] * slow]);
+        }
     }
 }
 
-/// Display case block (`gun_display_case`) with `facing`, `locked`, and `open` properties.
-#[derive(Clone)]
-pub struct DisplayCaseBlock;
-
-#[mod_api::horizon_part]
-impl BlockPart for DisplayCaseBlock {
-    fn state_for_placement(
-        &self,
-        level: &dyn LevelHost,
-        event: &mut StateForPlacementEvent<'_>,
-    ) -> Option<Option<BlockState>> {
-        let facing = FACINGS[facing_towards_placer(crate::workbench::placement_yaw(event.context))];
-        level
-            .block_state_id(&format!(
-                "{BLOCK_GUN_DISPLAY_CASE}[facing={facing},locked=false,open=false]"
-            ))
-            .map(Some)
-    }
+/// A projectile struck the cart: it says how hard and from where, and stays whole.
+pub fn cart_struck(host: &mut dyn ServerHost, cart: EntityRef, shot: Shot) {
+    let (Some(level), Some(at)) = (cart.level(host), cart.position(host)) else { return };
+    tell(host, &shot, at);
+    ring(host, level, at);
 }
-
-/// Spawns a `tacz:target_minecart` general entity at `pos` facing `yaw` degrees.
-pub fn spawn_target_minecart(
-    host: &mut dyn ServerHost,
-    level: mod_api::LevelRef,
-    pos: [f64; 3],
-    yaw: f32,
-) -> bool {
+/// A player hits the cart by hand: a few blows take it apart, as any minecart.
+pub fn cart_beaten(runtime: &TaczRuntime, host: &mut dyn ServerHost, cart: EntityRef, player: PlayerRef) {
+    let free = player.has_infinite_materials(host) == Some(true);
+    let Some(level) = cart.level(host) else { return };
+    let now = level.game_time(host).unwrap_or(0);
+    let broken = free
+        || BATTERED.lock().is_ok_and(|mut all| {
+            let all = all.get_or_insert_default();
+            all.retain(|_, v| now - v.1 < 100);
+            let (hurt, last) = all.entry(cart).or_insert((0.0, now));
+            *hurt = (*hurt - (now - *last) as f32).max(0.0) + 10.0;
+            *last = now;
+            *hurt > 40.0
+        });
+    if !broken {
+        return;
+    }
+    if !free
+        && let Some(at) = cart.position(host)
+        && let Some(mut stack) = runtime.target_minecart_item_key.get().and_then(|k| ItemStack::new(*k, 1))
+    {
+        if let Ok(Some(name)) = cart.custom_name(host) {
+            let _ = stack.set_display(host, Some(&name), &[]);
+        }
+        let _ = level.pop_resource(host, at.map(|c| c.floor() as i32), stack);
+    }
+    cart.discard(host);
+}
+/// Sets a cart on the rail at `pos`. False when there is none.
+pub fn cart_placed(host: &mut dyn ServerHost, player: PlayerRef, pos: [i32; 3], stack: &ItemStack) -> bool {
+    let Some(level) = player.entity().level(host) else { return false };
+    let Some((shape, _)) = rail_at(host, level, pos) else { return false };
+    let up = if shape.is_slope() { 0.5 } else { 0.0 };
+    let at = [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 0.0625 + up, f64::from(pos[2]) + 0.5];
+    let [a, b] = ends(shape);
     let mut spawn = EntitySpawn::new(SpawnBody::General);
-    spawn.rotation = Some([yaw, 0.0]);
-    level
-        .spawn_entity(host, ENTITY_TARGET_MINECART_ID, pos, &spawn)
-        .is_some()
+    spawn.rotation = Some([(a[0] - b[0]).atan2(b[2] - a[2]).to_degrees() as f32, 0.0]);
+    let Some(cart) = level.spawn_entity(host, ENTITY_TARGET_MINECART_ID, at, &spawn) else {
+        log::warn!("[tacz] the game refused a target minecart");
+        return false;
+    };
+    if let Some(name) = name_of(stack) {
+        let _ = cart.set_custom_name(host, Some(Text::literal(name)));
+    }
+    if player.has_infinite_materials(host) != Some(true)
+        && let Some(living) = host.living(player.entity())
+    {
+        let _ = living.set_hand_item(host, Hand::Main, stack.clone().shrink(1));
+    }
+    true
+}
+/// The name an anvil gave a stack, without its style.
+fn name_of(stack: &ItemStack) -> Option<String> {
+    match stack.components()?.as_nbt().get(&"minecraft:custom_name".into())? {
+        Tag::String(s) => Some(s.to_string_lossy().to_string()),
+        Tag::Compound(c) => match c.get(&"text".into())? {
+            Tag::String(s) => Some(s.to_string_lossy().to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -529,58 +481,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_prop_blockstates_and_dye_colors() {
-        assert_eq!(parse_facing("tacz:target[facing=west]"), 1);
-        assert!(parse_is_main("tacz:statue[facing=north,part=main]"));
-        assert!(!parse_is_main("tacz:statue[facing=north,part=other]"));
-        assert_eq!(
-            parse_pegboard("tacz:glow_gun_pegboard[facing=east,dyed=true]"),
-            Some((true, 3, true))
-        );
-        assert_eq!(
-            parse_display_case("tacz:gun_display_case[facing=south,locked=true,open=false]"),
-            Some((0, true, false))
-        );
-        assert_eq!(dye_color_rgb("minecraft:red_dye"), Some(0xB02E26));
-        assert_eq!(dye_color_rgb("minecraft:stick"), None);
+    fn the_middle_of_the_disc_is_worth_most_and_the_post_least() {
+        assert_eq!(target_power([0.5, 65.32, 0.5], 2, false), 1);
+        assert_eq!(target_power([0.5, 65.32, 0.5], 2, true), 15);
+        assert_eq!(target_power([-0.5, 65.32, 7.41], 5, true), 10);
+        assert_eq!(target_power([0.9, 65.9, 0.5], 2, true), 1);
     }
 
     #[test]
-    fn pegboard_shape_and_slot_helpers_match_jar_rules() {
-        assert_eq!(PegboardShape::parse("tacz:gun_pegboard[facing=north,shape=straight]"), PegboardShape::Straight);
-        assert_eq!(PegboardShape::parse("tacz:gun_pegboard[facing=north,shape=corner_left]"), PegboardShape::CornerLeft);
-        assert_eq!(PegboardShape::parse("tacz:gun_pegboard[facing=north,shape=corner_right]"), PegboardShape::CornerRight);
+    fn a_cart_keeps_to_the_track_round_bends_and_over_hills() {
+        // East along a straight, round to the south.
+        let (mut at, mut v) = ([0.1, 64.0625, 0.5], [0.15, 0.0, 0.0]);
+        let world = |p: [i32; 3]| match p {
+            [0, 64, 0] => RailShape::EastWest,
+            [1, 64, 0] => RailShape::SouthWest,
+            _ => RailShape::NorthSouth,
+        };
+        for _ in 0..16 {
+            let block = at.map(|c: f64| c.floor() as i32);
+            (at, v) = roll(block, world(block), None, at, v, [false; 2]);
+        }
+        assert!(v[2] > 0.05 && v[0].abs() < 1e-9 && (at[0] - 1.5).abs() < 1e-9, "{at:?} {v:?}");
 
-        // North(2) -> CornerLeft(CCW)=West(1), CornerRight(CW)=East(3)
-        assert_eq!(PegboardShape::CornerLeft.corner_facing(2), 1);
-        assert_eq!(PegboardShape::CornerRight.corner_facing(2), 3);
-
-        // Straight only allows 0..16.
-        assert!(pegboard_is_slot_active(PegboardShape::Straight, 0));
-        assert!(!pegboard_is_slot_active(PegboardShape::Straight, 16));
-
-        // CornerLeft disables column 3 on front (0..16) and column 0 on corner (16..32).
-        assert!(pegboard_is_slot_active(PegboardShape::CornerLeft, 0));
-        assert!(!pegboard_is_slot_active(PegboardShape::CornerLeft, 3));
-        assert!(!pegboard_is_slot_active(PegboardShape::CornerLeft, 16));
-        assert!(pegboard_is_slot_active(PegboardShape::CornerLeft, 19));
-
-        // Display case 4x4 grid & slot AABB bounds.
-        let slot = display_case_get_slot(2, [0.1, 0.9, 0.1]);
-        assert_eq!(slot, 0);
-        let aabb = display_case_slot_aabb([10, 64, 20], 2, slot);
-        assert!(aabb[0] >= 10.0 && aabb[3] <= 11.0);
-        assert!(aabb[1] >= 64.0 && aabb[4] <= 65.0);
-        assert!(aabb[2] >= 20.0 && aabb[5] <= 21.0);
-        assert!(pegboard_get_slot(2, PegboardShape::Straight, [0.6, 0.9, 0.9]).is_some());
-        assert!((TARGET_MINECART_MAX_RAIL_SPEED - 0.2).abs() < 1e-6);
-        assert!(!TARGET_MINECART_CAN_BE_RIDDEN);
-        assert!(target_minecart_is_invulnerable_to(true));
-        assert!(!target_minecart_is_invulnerable_to(false));
-
-        // Match `TargetBlock.java:83-105`.
-        assert_eq!(target_redstone_strength([0.5, 0.32, 0.5], 2, false), 1);
-        assert_eq!(target_redstone_strength([0.5, 0.32, 0.5], 2, true), 15);
-        assert_eq!(target_redstone_strength([0.9, 0.9, 0.5], 2, true), 1);
+        // Left alone on a slope, it rolls down.
+        let (mut at, mut v) = ([0.5, 64.5625, 0.5], [0.0; 3]);
+        for _ in 0..10 {
+            (at, v) = roll([0, 64, 0], RailShape::AscendingEast, None, at, v, [false; 2]);
+        }
+        assert!(v[0] < -0.02 && at[1] < 64.5 && at[0] < 0.5);
+        // It never goes faster than it may, and brakes on a rail without power.
+        let (_, fast) = roll([0, 64, 0], RailShape::EastWest, Some(true), [0.5; 3], [3.0, 0.0, 0.0], [false; 2]);
+        assert!(fast[0] <= CART_SPEED);
+        let (_, slow) = roll([0, 64, 0], RailShape::EastWest, Some(false), [0.5; 3], [0.02, 0.0, 0.0], [false; 2]);
+        assert_eq!(slow[0], 0.0);
     }
 }

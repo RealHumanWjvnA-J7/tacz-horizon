@@ -1,0 +1,24 @@
+{
+  "type": "minecraft:block",
+  "pools": [
+    {
+      "condition": {
+        "type": "minecraft:survives_explosion"
+      },
+      "entries": [
+        {
+          "type": "minecraft:item",
+          "name": "tacz:statue",
+          "condition": {
+            "type": "minecraft:match_block",
+            "blocks": "tacz:statue",
+            "state": {
+              "part": "main"
+            }
+          }
+        }
+      ],
+      "rolls": 1
+    }
+  ]
+}

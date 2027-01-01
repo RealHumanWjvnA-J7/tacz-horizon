@@ -1,6 +1,10 @@
 //! Base content registration for TaCZ items, workbench blocks, and projectile entities.
 
-use mod_api::{BlockStateProperty, RenderShape};
+use std::collections::BTreeMap;
+
+use mod_api::{BlockShapes, BlockStateProperty, PushReaction, RenderShape, Tag};
+
+use crate::workbench::FACINGS;
 
 use crate::client_render::slot_icon::SlotKind;
 use mod_api::{
@@ -72,61 +76,152 @@ pub fn declare_blocks(event: &mut BlocksEvent<'_>) {
         block.state_properties.insert("part".into(), values(&["main", "other"]));
         block.default_state.insert("facing".into(), "north".into());
         block.default_state.insert("part".into(), "main".into());
-        block.properties.render_shape = Some(RenderShape::Invisible);
-        block.properties.occludes = Some(false);
+        made(&mut block, 2.0, 3.0, "oak_planks");
+        named(
+            &mut block,
+            match block_id {
+                BLOCK_GUN_SMITH_TABLE => "Gun Smith Table",
+                BLOCK_AMMO_WORKBENCH => "Ammo Workbench",
+                _ => "Attachment Workbench",
+            },
+        );
         event.blocks.push(block);
     }
 
-    let mut target = Block::new(BLOCK_TARGET, "minecraft:target").with_item(true);
-    target.state_properties.insert(
-        "facing".into(),
-        BlockStateProperty::Enum {
-            values: ["north", "south", "west", "east"].iter().map(|s| (*s).to_owned()).collect(),
-        },
-    );
-    target.default_state.insert("facing".into(), "north".into());
-    target.properties.render_shape = Some(RenderShape::Invisible);
-    target.properties.occludes = Some(false);
-    event.blocks.push(target);
 }
 
-/// Declares the decorative/interactive TaCZ prop blocks (`statue`, `gun_pegboard`,
-/// `glow_gun_pegboard`, `gun_display_case`).
+fn one_of(values: &[&str]) -> BlockStateProperty {
+    BlockStateProperty::Enum { values: values.iter().map(|s| (*s).to_owned()).collect() }
+}
+/// How hard a block is, what it sounds like, and that it draws nothing by itself: the mod does.
+fn made(block: &mut Block, hard: f32, tough: f32, sounds: &str) {
+    let p = &mut block.properties;
+    p.render_shape = Some(RenderShape::Invisible);
+    p.occludes = Some(false);
+    p.hardness = Some(hard);
+    p.explosion_resistance = Some(tough);
+    p.requires_tool = Some(false);
+    p.sounds = Some(format!("minecraft:{sounds}"));
+    p.push_reaction = Some(PushReaction::Popped);
+}
+/// The item's name. Languages without one get the English one.
+fn named(block: &mut Block, name: &str) {
+    let key = format!("block.tacz.{}", block.id);
+    let text = [("translate".into(), Tag::String(key.as_str().into())), ("fallback".into(), Tag::String(name.into()))];
+    block.components.push(("minecraft:item_name".to_owned(), Some(Tag::Compound(text.into()))));
+}
+fn boxed(b: [f64; 6]) -> [f64; 6] {
+    b.map(|v| v / 16.0)
+}
+/// A box given for a thing that faces north, turned to each of `FACINGS`.
+fn turned(b: [f64; 6]) -> [[f64; 6]; 4] {
+    let [x0, y0, z0, x1, y1, z1] = boxed(b);
+    [
+        [1.0 - x1, y0, 1.0 - z1, 1.0 - x0, y1, 1.0 - z0],
+        [z0, y0, 1.0 - x1, z1, y1, 1.0 - x0],
+        [x0, y0, z0, x1, y1, z1],
+        [1.0 - z1, y0, x0, 1.0 - z0, y1, x1],
+    ]
+}
+
+/// The target, statue, pegboards and display case.
 pub fn declare_props(event: &mut BlocksEvent<'_>) {
-    let enum_prop = |vals: &[&str]| BlockStateProperty::Enum {
-        values: vals.iter().map(|s| (*s).to_owned()).collect(),
-    };
-    let bool_prop = || BlockStateProperty::Boolean;
+    let facing = || one_of(&FACINGS);
+
+    let mut target = Block::new(BLOCK_TARGET, "minecraft:oak_planks").with_item(true);
+    made(&mut target, 2.0, 3.0, "oak_planks");
+    named(&mut target, "Shooting Target");
+    let power: Vec<String> = (0..16).map(|n| n.to_string()).collect();
+    for (key, values, default) in [
+        ("facing", facing(), "north"),
+        ("half", one_of(&["lower", "upper"]), "lower"),
+        ("stand", BlockStateProperty::Boolean, "true"),
+        ("power", BlockStateProperty::Enum { values: power }, "0"),
+    ] {
+        target.state_properties.insert(key.into(), values);
+        target.default_state.insert(key.into(), default.into());
+    }
+    let mut shapes = BTreeMap::new();
+    for (f, name) in FACINGS.iter().enumerate() {
+        let turn = |b: [f64; 6]| turned(b)[f];
+        shapes.insert(format!("{name},upper,true"), vec![turn([2.0, 0.0, 6.0, 14.0, 16.0, 10.0])]);
+        let post = vec![turn([6.0, 0.0, 6.0, 10.0, 16.0, 10.0]), turn([2.0, 13.0, 6.0, 14.0, 16.0, 10.0])];
+        shapes.insert(format!("{name},lower,true"), post);
+        shapes.insert(format!("{name},lower,false"), vec![boxed([6.0, 0.0, 6.0, 10.0, 4.0, 10.0])]);
+        shapes.insert(format!("{name},upper,false"), Vec::new());
+    }
+    let keys = ["facing", "half", "stand"].map(str::to_owned).to_vec();
+    target.shapes = Some(BlockShapes { properties: keys, values: shapes, default: None });
+    event.blocks.push(target);
 
     let mut statue = Block::new("statue", "minecraft:stone").with_item(true);
-    statue.state_properties.insert("facing".into(), enum_prop(&["south", "west", "north", "east"]));
-    statue.state_properties.insert("part".into(), enum_prop(&["main", "other"]));
+    made(&mut statue, 2.0, 3.0, "stone");
+    named(&mut statue, "Statue");
+    statue.state_properties.insert("facing".into(), facing());
+    statue.state_properties.insert("part".into(), one_of(&["main", "other"]));
     statue.default_state.insert("facing".into(), "north".into());
     statue.default_state.insert("part".into(), "main".into());
-    statue.properties.render_shape = Some(RenderShape::Invisible);
-    statue.properties.occludes = Some(false);
     event.blocks.push(statue);
 
-    for id in ["gun_pegboard", "glow_gun_pegboard"] {
+    for (id, name, glows) in
+        [("gun_pegboard", "Gun Pegboard", false), ("glow_gun_pegboard", "Glowing Gun Pegboard", true)]
+    {
         let mut board = Block::new(id, "minecraft:iron_block").with_item(true);
-        board.state_properties.insert("facing".into(), enum_prop(&["south", "west", "north", "east"]));
-        board.state_properties.insert("dyed".into(), bool_prop());
-        board.default_state.insert("facing".into(), "north".into());
-        board.default_state.insert("dyed".into(), "false".into());
-        board.properties.render_shape = Some(RenderShape::Invisible);
-        board.properties.occludes = Some(false);
+        made(&mut board, 5.0, 6.0, "iron_block");
+        named(&mut board, name);
+        board.properties.light = glows.then_some(10);
+        for (key, values, default) in [
+            ("facing", facing(), "north"),
+            ("dyed", BlockStateProperty::Boolean, "false"),
+            ("shape", one_of(&["straight", "corner_left", "corner_right"]), "straight"),
+        ] {
+            board.state_properties.insert(key.into(), values);
+            board.default_state.insert(key.into(), default.into());
+        }
+        let plate = turned([0.0, 0.0, 13.0, 16.0, 16.0, 16.0]);
+        let mut shapes = BTreeMap::new();
+        for (f, name) in FACINGS.iter().enumerate() {
+            shapes.insert(format!("{name},straight"), vec![plate[f]]);
+            shapes.insert(format!("{name},corner_left"), vec![plate[f], plate[(f + 3) % 4]]);
+            shapes.insert(format!("{name},corner_right"), vec![plate[f], plate[(f + 1) % 4]]);
+        }
+        let keys = vec!["facing".to_owned(), "shape".to_owned()];
+        board.shapes = Some(BlockShapes { properties: keys, values: shapes, default: None });
         event.blocks.push(board);
     }
 
     let mut case = Block::new("gun_display_case", "minecraft:iron_block").with_item(true);
-    case.state_properties.insert("facing".into(), enum_prop(&["south", "west", "north", "east"]));
-    case.state_properties.insert("locked".into(), bool_prop());
-    case.state_properties.insert("open".into(), bool_prop());
+    made(&mut case, 0.5, 1200.0, "glass");
+    named(&mut case, "Gun Display Case");
+    case.state_properties.insert("facing".into(), facing());
     case.default_state.insert("facing".into(), "north".into());
-    case.default_state.insert("locked".into(), "false".into());
-    case.default_state.insert("open".into(), "false".into());
-    case.properties.render_shape = Some(RenderShape::Invisible);
-    case.properties.occludes = Some(false);
+    // `open` does nothing any more: the block's own model file still asks for it.
+    for (key, default) in
+        [("locked", "true"), ("left", "false"), ("right", "false"), ("up", "false"), ("down", "false"), ("open", "false")]
+    {
+        case.state_properties.insert(key.into(), BlockStateProperty::Boolean);
+        case.default_state.insert(key.into(), default.into());
+    }
+    let (mut seen, mut solid) = (BTreeMap::new(), BTreeMap::new());
+    for (f, name) in FACINGS.iter().enumerate() {
+        let turn = |b: [f64; 6]| turned(b)[f];
+        let back = turn([0.0, 0.0, 13.0, 16.0, 16.0, 16.0]);
+        let whole = turn([0.0, 0.0, 4.0, 16.0, 16.0, 16.0]);
+        seen.insert(format!("{name},true"), vec![whole]);
+        solid.insert(format!("{name},true"), vec![whole]);
+        // Open, only its back is there to click on, but its sides still stand in the way.
+        seen.insert(format!("{name},false"), vec![back]);
+        let sides = [
+            [0.0, 0.0, 4.0, 1.0, 16.0, 16.0],
+            [15.0, 0.0, 4.0, 16.0, 16.0, 16.0],
+            [0.0, 0.0, 4.0, 16.0, 1.0, 16.0],
+            [0.0, 15.0, 4.0, 16.0, 16.0, 16.0],
+        ];
+        solid.insert(format!("{name},false"), std::iter::once(back).chain(sides.map(turn)).collect());
+    }
+    let keys = || vec!["facing".to_owned(), "locked".to_owned()];
+    case.shapes = Some(BlockShapes { properties: keys(), values: seen, default: None });
+    case.collision_shapes = Some(BlockShapes { properties: keys(), values: solid, default: None });
     event.blocks.push(case);
 }
 
@@ -137,8 +232,7 @@ pub fn declare_storages(event: &mut BlocksEvent<'_>) {
         let facing = crate::workbench::FACINGS.iter().map(|s| (*s).to_owned()).collect();
         block.state_properties.insert("facing".into(), BlockStateProperty::Enum { values: facing });
         block.default_state.insert("facing".into(), "north".into());
-        block.properties.render_shape = Some(RenderShape::Invisible);
-        block.properties.occludes = Some(false);
+        made(&mut block, 2.0, 2.0, "iron_block");
         event.blocks.push(block);
     }
 }
@@ -170,9 +264,14 @@ pub fn declare_items(event: &mut ItemsEvent<'_>) {
     event.items.push(attachment);
 
     let mut minecart = Item::default();
-    minecart.id = crate::props::ITEM_TARGET_MINECART.into();
+    minecart.id = crate::props::ENTITY_TARGET_MINECART.into();
     minecart.template = "minecraft:minecart".into();
     minecart.max_stack_size = Some(1);
+    let text = [
+        ("translate".into(), Tag::String("item.tacz.target_minecart".into())),
+        ("fallback".into(), Tag::String("Target Minecart".into())),
+    ];
+    minecart.components.push(("minecraft:item_name".to_owned(), Some(Tag::Compound(text.into()))));
     event.items.push(minecart);
 
     // Creative tab buttons: a tab icon is a bare item id, so each picture needs its own item.
@@ -204,8 +303,8 @@ pub fn register_content(registrar: &mut dyn Registrar) {
     if let Err(e) = registrar.declare_general_entity(
         crate::props::ENTITY_TARGET_MINECART,
         GeneralEntityCategory::Misc,
-        0.98,
-        2.15,
+        0.75,
+        2.4,
         GeneralSavePolicy::Save,
         true,
         KINETIC_BULLET_TRACKING_CHUNKS,
@@ -232,6 +331,23 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for b in &blocks {
             assert!(seen.insert(b.id.as_str()), "duplicate block id declared: {}", b.id);
+        }
+        // Every shape is of a state there is, and lies within its block.
+        for b in &blocks {
+            for shapes in [&b.shapes, &b.collision_shapes].into_iter().flatten() {
+                for (states, boxes) in &shapes.values {
+                    for (value, key) in states.split(',').zip(&shapes.properties) {
+                        let known = match &b.state_properties[key] {
+                            BlockStateProperty::Enum { values } => values.iter().any(|v| v == value),
+                            BlockStateProperty::Boolean => matches!(value, "true" | "false"),
+                        };
+                        assert!(known, "{} {states}", b.id);
+                    }
+                    for [x0, y0, z0, x1, y1, z1] in boxes {
+                        assert!(x0 < x1 && y0 < y1 && z0 < z1 && *x0 >= 0.0 && *z1 <= 1.0 && *x1 <= 1.0, "{} {states}", b.id);
+                    }
+                }
+            }
         }
         assert!(seen.contains(BLOCK_TARGET));
         assert!(seen.contains("statue"));

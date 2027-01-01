@@ -11,7 +11,7 @@ use super::packets::*;
 use super::sync_packets::*;
 
 /// Protocol version namespace passed to `r.payload_handlers().registrar(...)`.
-pub const NETWORK_PROTOCOL_VERSION: &str = "7";
+pub const NETWORK_PROTOCOL_VERSION: &str = "8";
 
 /// Typed send handles returned when TaCZ registers its network protocol in `Hooks::register`.
 pub struct RegisteredPayloads {
@@ -126,6 +126,8 @@ pub trait NetworkPacketDispatcher: Send + Sync + 'static {
     fn on_s2c_gun_state(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunState) {}
     fn on_s2c_update_entity_data(&self, _host: &mut dyn ClientHost, _msg: ServerMessageUpdateEntityData) {}
     fn on_s2c_player_action(&self, _host: &mut dyn ClientHost, _msg: ServerMessagePlayerAction) {}
+    /// A part of what the server's gun packs say of their guns.
+    fn on_s2c_gunpack_part(&self, _msg: GunPackSyncPart) {}
 }
 
 fn noop_handler<T>(_packet: T, _ctx: &mut dyn IPayloadContext) -> Result<(), String> {
@@ -484,9 +486,15 @@ pub fn register_payloads_with_dispatcher(
         PayloadId(ID_S2C_CRAFT.into()),
         noop_handler::<ServerMessageCraft>,
     );
+    let d_s2c_packs = dispatcher.clone();
     let s2c_gunpack_sync_part = reg.play_to_client_typed(
         PayloadId(ID_S2C_GUNPACK_SYNC_PART.into()),
-        noop_handler::<GunPackSyncPart>,
+        move |pkt: GunPackSyncPart, _: &mut dyn IPayloadContext| {
+            if let Some(d) = &d_s2c_packs {
+                d.on_s2c_gunpack_part(pkt);
+            }
+            Ok(())
+        },
     );
     let d_s2c_storage = dispatcher.clone();
     let s2c_ammo_storage_contents = reg.play_to_client_typed(

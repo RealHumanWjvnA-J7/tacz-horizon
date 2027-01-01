@@ -38,7 +38,9 @@ pub struct NetworkGunPackCache {
 impl NetworkGunPackCache {
     /// Serializes and GZIP-compresses `store`, enforcing [`MAX_SYNC_PAYLOAD_BYTES`].
     pub fn encode(store: &GunPackStore) -> Result<Self, GunPackError> {
-        let raw = serde_json::to_vec(store)?;
+        // Scripts stay at home, as in TaCZ: nobody runs what a server sends.
+        let sent = GunPackStore { scripts: Default::default(), ..store.clone() };
+        let raw = serde_json::to_vec(&sent)?;
         if raw.len() > MAX_SYNC_PAYLOAD_BYTES {
             return Err(GunPackError::SyncLimitExceeded(format!(
                 "uncompressed gunpack cache ({} bytes) exceeds 64 MiB limit",
@@ -204,10 +206,8 @@ mod tests {
                 sort: 1,
             },
         );
-        store.scripts.insert(
-            ResourceId::parse("tacz:demo_logic").unwrap(),
-            "return { value = 42 }".into(),
-        );
+        let plain = store.clone();
+        store.scripts.insert(ResourceId::parse("tacz:demo_logic").unwrap(), "return { value = 42 }".into());
 
         let cache = store.to_network_cache().unwrap();
         assert!(!cache.compressed_bytes.is_empty());
@@ -218,7 +218,7 @@ mod tests {
 
         let reassembled = NetworkGunPackCache::reassemble_chunks(&chunks).unwrap();
         let restored = GunPackStore::from_network_cache(&reassembled).unwrap();
-        assert_eq!(restored, store);
+        assert_eq!(restored, plain);
 
         let shared = SharedGunPackStore::default();
         shared.swap(restored);

@@ -133,6 +133,8 @@ pub static EXPLOSION_SEEN: Number =
     Number::new("explosive_ammo_visible_distance", 192.0, 0.0, 512.0, 16.0, AMMO);
 pub static HIT_EFFECT_DISTANCE: Number =
     Number::new("bullet_hit_block_effect_send_distance", 128.0, 0.0, 512.0, 16.0, AMMO);
+pub static TARGET_SOUND_DISTANCE: Number =
+    Number::new("target_sound_distance", 128.0, 0.0, 512.0, 16.0, GUN);
 pub static TABLE_FILTER_BY_HAND: Flag = Flag::new("auto_select_gun_smith_table_filter", true, RENDER);
 
 pub static DEFAULT_TABLE_LIMIT: Flag = Flag::new("defaultTableLimit", true, GUN);
@@ -168,8 +170,8 @@ const FLAGS: [&Flag; 32] = [
     &IGNORE_TEAM_FRIENDLY_FIRE, &DEBUG_MODE, &OVERWRITE_PACK, &DEFAULT_TABLE_LIMIT,
     &SERVER_SHOOT_NETWORK_CHECK, &SERVER_SHOOT_COOLDOWN_CHECK,
 ];
-const NUMBERS: [&Number; 27] = [
-    &BULLET_HOLE_LIFE, &BULLET_HOLE_FADE, &GUN_HURT_BOB, &SCREEN_DISTANCE, &ZOOM_SENSITIVITY, &HIT_SOUNDS, &DEFAULT_SOUNDS, &SHOT_SOUNDS, &FIRE_SOUND_DISTANCE, &SILENCE_SOUND_DISTANCE, &OTHER_SOUND_DISTANCE, &NEUTRAL_ANGER_DISTANCE, &HOSTILE_ANGER_DISTANCE, &WEIGHT_SPEED, &CRAWL_MAX_UP, &CRAWL_MAX_DOWN, &EXPLOSION_SEEN, &HIT_EFFECT_DISTANCE,
+const NUMBERS: [&Number; 28] = [
+    &BULLET_HOLE_LIFE, &BULLET_HOLE_FADE, &GUN_HURT_BOB, &SCREEN_DISTANCE, &ZOOM_SENSITIVITY, &HIT_SOUNDS, &DEFAULT_SOUNDS, &SHOT_SOUNDS, &FIRE_SOUND_DISTANCE, &SILENCE_SOUND_DISTANCE, &OTHER_SOUND_DISTANCE, &NEUTRAL_ANGER_DISTANCE, &HOSTILE_ANGER_DISTANCE, &WEIGHT_SPEED, &CRAWL_MAX_UP, &CRAWL_MAX_DOWN, &EXPLOSION_SEEN, &HIT_EFFECT_DISTANCE, &TARGET_SOUND_DISTANCE,
     &HIT_PARTICLE_DISTANCE,
     &HIT_MARKER_START, &CROSSHAIR_TYPE, &KILL_AMOUNT_DURATION_SECOND, &DAMAGE_MULTIPLIER,
     &HEADSHOT_MULTIPLIER, &ARMOR_IGNORE_MULTIPLIER, &BULLET_SPEED, &HIP_SPREAD,
@@ -177,6 +179,7 @@ const NUMBERS: [&Number; 27] = [
 
 /// Names and explanations by key.
 const WORDS: &[(&str, &str, &str)] = &[
+    ("target_sound_distance", "Target sound distance", "How far off, in blocks, a hit on a target or target minecart is heard"),
     ("auto_select_gun_smith_table_filter", "Filter workbenches by hand", "A workbench opened with a gun, an attachment or ammo in hand shows only what goes with it"),
     ("hip_fire_spread", "Hip-fire spread", "How far shots stray when you aren't aiming: 1 is TaCZ's own, 0 is none"),
     ("interact_hint", "Show the interact key", "With a gun in hand, names the key that opens what you look at: doors, chests, levers"),

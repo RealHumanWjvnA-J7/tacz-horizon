@@ -35,6 +35,11 @@ pub struct GunPackStore {
     pub recipe_filters: BTreeMap<ResourceId, RecipeFilter>,
     pub allow_attachment_tags: AllowAttachmentTagMatcher,
     pub scripts: BTreeMap<ResourceId, String>,
+    /// Only a server needs these: they are not sent.
+    #[serde(skip)]
+    pub advancements: BTreeMap<ResourceId, serde_json::Value>,
+    #[serde(skip)]
+    pub loot_injectors: BTreeMap<ResourceId, serde_json::Value>,
 }
 
 impl GunPackStore {
@@ -54,6 +59,8 @@ impl GunPackStore {
             recipe_filters: loaded.recipe_filters,
             allow_attachment_tags: loaded.allow_attachment_tags,
             scripts: loaded.scripts,
+            advancements: loaded.advancements,
+            loot_injectors: loaded.loot_injectors,
         }
     }
 

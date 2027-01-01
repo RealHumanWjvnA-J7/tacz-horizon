@@ -33,6 +33,7 @@ use crate::network::sync_packets::{
     ID_C2S_LASER_COLOR, ID_C2S_REFIT_GUN,
     ID_C2S_SET_SLOT_ADAPTER, ID_C2S_UNLOAD_ATTACHMENT, LaserColorEntry,
 };
+use crate::workshop::{group_of, offers};
 use crate::workshop::{ATTACHMENT_TYPES, fits, ingredient_matches, representative_item};
 
 #[derive(Clone, PartialEq)]
@@ -68,6 +69,7 @@ struct PackInfo {
 
 #[derive(Default)]
 struct Smith {
+    block: String,
     tabs: Vec<Tab>,
     tab: usize,
     tab_page: usize,
@@ -379,6 +381,7 @@ pub fn open(
         s.smith = match &screen {
             Screen::Refit => None,
             Screen::SmithTable(block) => Some(Smith {
+                block: block.clone(),
                 // TaCZ shows only the tabs that have something in them.
                 tabs: read_tabs(&tacz_dir, block)
                     .into_iter()
@@ -442,28 +445,6 @@ fn tr(host: &dyn ClientHost, key: &str) -> String {
     host.translate(key).or_else(|| crate::gunpack::lang::translate(key)).unwrap_or_else(|| key.to_owned())
 }
 
-/// The recipe's workbench tab, as TaCZ's `GunSmithTableResult.getGroup`.
-fn group_of(store: &GunPackStore, recipe: &GunSmithTableRecipe) -> String {
-    let result = &recipe.result;
-    let group = result.group.clone().or_else(|| {
-        let id = result.id.as_ref()?;
-        match result.result_type.as_str() {
-            "gun" => store.guns_index.get(id).map(|i| i.gun_type.to_ascii_lowercase()),
-            "attachment" => store
-                .attachments_index
-                .get(id)
-                .and_then(|i| serde_json::to_value(i.attachment_type).ok()?.as_str().map(str::to_owned)),
-            "ammo" => Some("ammo".into()),
-            _ => None,
-        }
-    });
-    match group {
-        Some(g) if g.contains(':') => g,
-        Some(g) => format!("tacz:{g}"),
-        None => "tacz:misc".into(),
-    }
-}
-
 /// Whether the result goes with what the player holds (the "by hand" filter).
 fn goes_with(store: &GunPackStore, recipe: &GunSmithTableRecipe, hand: &ItemStack) -> bool {
     let Some(id) = recipe.result.id.as_ref() else { return false };
@@ -491,7 +472,7 @@ fn listed<'a>(host: &dyn ClientHost, store: &'a GunPackStore, smith: &Smith) -> 
     let mut out: Vec<(i32, &ResourceId)> = store
         .recipes
         .iter()
-        .filter(|(_, r)| group_of(store, r) == tab.id)
+        .filter(|(id, r)| group_of(store, r) == tab.id && offers(store, &smith.block, id, r))
         .filter(|(_, r)| !smith.by_hand || hand.as_ref().is_none_or(|h| goes_with(store, r, h)))
         .filter_map(|(recipe_id, r)| {
             let id = r.result.id.as_ref()?;

@@ -50,7 +50,7 @@ fn state_name(bench: usize, facing: usize, main: bool) -> String {
 }
 
 /// Whether the second half may take this block's place.
-fn replaceable(state: &str) -> bool {
+pub(crate) fn replaceable(state: &str) -> bool {
     let name = state.split('[').next().unwrap_or_default();
     ["air", "cave_air", "water", "lava", "short_grass", "tall_grass", "fern", "snow", "dead_bush"]
         .iter()

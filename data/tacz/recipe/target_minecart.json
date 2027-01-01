@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "A",
+    "B"
+  ],
+  "key": {
+    "A": "tacz:target",
+    "B": "minecraft:minecart"
+  },
+  "result": {
+    "id": "tacz:target_minecart",
+    "count": 1
+  }
+}

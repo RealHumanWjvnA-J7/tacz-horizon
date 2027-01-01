@@ -40,6 +40,7 @@ impl TaczMod {
             .load(std::sync::atomic::Ordering::Relaxed);
         let store = self.runtime.store.load_full();
         let Some(player) = host.local_player() else {
+            self.runtime.leave_server(&tacz_dir);
             if let Ok(mut local) = self.runtime.local.lock() {
                 *local = Default::default();
             }
@@ -1402,26 +1403,7 @@ impl TaczMod {
                 if !cr.scratch_world_quads.is_empty() {
                     let _ = event.draw.quads(&cr.scratch_world_quads);
                 }
-                if let Some(props) = cr.props.as_ref().cloned() {
-                    let cart_key = *self.runtime.target_minecart_entity_key.get_or_init(|| {
-                        host.registry_entry("minecraft:entity_type", crate::props::ENTITY_TARGET_MINECART_ID)
-                            .and_then(|re| re.as_entity_type_key(host))
-                    });
-                    let tracked = self
-                        .runtime
-                        .target_carts
-                        .lock()
-                        .map(|v| v.clone())
-                        .unwrap_or_default();
-                    crate::client_render::props::draw_target_minecarts(
-                        host,
-                        &props,
-                        cart_key,
-                        &tracked,
-                        &mut cr.scratch_world_quads,
-                        event.draw,
-                    );
-                }
+                crate::client_render::props::outline(host, event.draw);
                 crate::client_render::pip_scope::sync_world_effects(&cr.bullet_holes, &cr.dust);
             }
             return;
@@ -1568,225 +1550,23 @@ impl TaczMod {
             let Some(level) = player.entity().level(shost) else {
                 return Flow::Continue;
             };
-            let held_stack = shost
-                .living(player.entity())
-                .and_then(|l| l.hand_item(shost, Hand::Main));
-            let held_key = held_stack.as_ref().map(|s| s.item());
-            let sneaking = player.entity().is_crouching(shost).unwrap_or(false);
-            if held_key.is_some() && held_key == self.runtime.target_minecart_item_key.get().copied() {
-                let face = event.click.hit.face;
-                let spawn_pos = [
-                    pos[0] as f64 + 0.5 + f64::from(face[0]),
-                    pos[1] as f64 + if face[1] > 0 { 1.0 } else { 0.05 },
-                    pos[2] as f64 + 0.5 + f64::from(face[2]),
-                ];
-                if sneaking
-                    && self
-                        .runtime
-                        .remove_tracked_cart_near(level, [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5], 2.0)
-                {
-                    return Flow::Cancel;
-                }
-                let yaw = player.entity().rotation(shost).map(|r| r[0] + 180.0).unwrap_or(0.0);
-                if !crate::props::spawn_target_minecart(shost, level, spawn_pos, yaw) {
-                    self.runtime.spawn_tracked_cart(level, spawn_pos, yaw);
-                    if !self.runtime.is_creative(shost, player)
-                        && let Some(l) = shost.living(player.entity())
-                    {
-                        let _ = l.set_hand_item(shost, Hand::Main, None);
-                    }
-                }
-                return Flow::Cancel;
-            }
-            if sneaking
-                && held_stack.is_none()
-                && self.runtime.remove_tracked_cart_near(
-                    level,
-                    [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5],
-                    2.0,
-                )
+            let main = shost.living(player.entity()).and_then(|l| l.hand_item(shost, Hand::Main));
+            if let Some(stack) = event.click.stack
+                && Some(&stack.item()) == self.runtime.target_minecart_item_key.get()
             {
-                if !self.runtime.is_creative(shost, player)
-                    && let Some(&k) = self.runtime.target_minecart_item_key.get()
-                    && let Some(st) = ItemStack::new(k, 1)
-                {
-                    let _ = player.give_stack(shost, st);
+                if event.click.hand == Hand::Main && crate::props::cart_placed(shost, player, pos, stack) {
+                    *event.cancellation_result = mod_api::InteractionResult::Success;
                 }
                 return Flow::Cancel;
             }
-            let Some(state) = level.block_state(shost, pos) else {
-                return Flow::Continue;
-            };
-            let Some(name) = shost.block_state_string(state) else {
-                return Flow::Continue;
-            };
-            let gun_key = self.runtime.gun_key.get().copied();
-            let place_or_take_gun = |shost: &mut dyn mod_api::ServerHost, be: mod_api::BlockEntityRef, current_nbt: &mod_api::Compound| -> bool {
-                let displayed = crate::props::read_displayed_gun_id(current_nbt);
-                if displayed.is_none()
-                    && let Some(st) = held_stack.as_ref()
-                    && Some(st.item()) == gun_key
-                    && let Some(gun_state) = GunItemState::read_from_stack(st)
-                {
-                    let mut nbt = mod_api::Compound::new();
-                    nbt.insert("DisplayedGunId".into(), mod_api::Tag::String(gun_state.gun_id.to_string().as_str().into()));
-                    if let Ok(json) = serde_json::to_string(&gun_state) {
-                        nbt.insert("DisplayedGunState".into(), mod_api::Tag::String(json.as_str().into()));
-                    }
-                    let _ = be.merge_data(shost, nbt);
-                    if let Some(l) = shost.living(player.entity()) {
-                        let _ = l.set_hand_item(shost, Hand::Main, None);
-                    }
-                    true
-                } else if let Some(gid_str) = displayed
-                    && held_stack.is_none()
-                {
-                    if let Some(gk) = gun_key
-                        && let Some(mut restored) = ItemStack::new(gk, 1)
-                    {
-                        let store = self.runtime.store.load_full();
-                        let state_opt = crate::props::read_displayed_gun_state(current_nbt)
-                            .and_then(|j| serde_json::from_str::<GunItemState>(&j).ok());
-                        if let Some(gs) = state_opt {
-                            let max = store
-                                .get_gun_data(&gs.gun_id)
-                                .map(|g| crate::gun_fsm::reload_bolt::effective_max_ammo(g, &gs, Some(&store)))
-                                .unwrap_or(gs.ammo_count);
-                            gs.write_to_stack(Some(shost), &mut restored, max);
-                        } else if let Ok(gid) = crate::gunpack::ResourceId::parse(&gid_str) {
-                            crate::gun_fsm::item_state::write_gun_request(Some(shost), &mut restored, &gid);
-                        }
-                        if let Some(l) = shost.living(player.entity()) {
-                            let _ = l.set_hand_item(shost, Hand::Main, Some(restored));
-                        }
-                    }
-                    let mut nbt = mod_api::Compound::new();
-                    crate::props::write_displayed_gun(&mut nbt, None);
-                    let _ = be.merge_data(shost, nbt);
-                    true
-                } else {
-                    false
-                }
-            };
-            if let Some((facing, locked, open)) = crate::props::parse_display_case(&name) {
-                // Match `GunDisplayCaseBlock.java:190-196, 320-338`: sneak + empty hand toggles
-                // `locked` across all connected display cases sharing the same facing (up to 512).
-                if sneaking && held_key.is_none() {
-                    let target_locked = !locked;
-                    let group = crate::props::collect_connected_display_cases(pos, |p| {
-                        let mut out = Vec::new();
-                        for d in [
-                            [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
-                        ] {
-                            let np = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
-                            if let Some(ns) = level.block_state(shost, np)
-                                && let Some(nname) = shost.block_state_string(ns)
-                                && let Some((nf, _, _)) = crate::props::parse_display_case(&nname)
-                                && nf == facing
-                            {
-                                out.push(np);
-                            }
-                        }
-                        out
-                    });
-                    let mut changed = false;
-                    for gp in group {
-                        if let Some(gs) = level.block_state(shost, gp)
-                            && let Some(gname) = shost.block_state_string(gs)
-                            && let Some((gf, _gl, go)) = crate::props::parse_display_case(&gname)
-                        {
-                            let next = format!(
-                                "{}[facing={},locked={},open={}]",
-                                crate::props::BLOCK_GUN_DISPLAY_CASE,
-                                crate::workbench::FACINGS[gf],
-                                target_locked,
-                                go
-                            );
-                            if let Some(next_id) = shost.block_state_id(&next) {
-                                let _ = level.set_block(
-                                    shost,
-                                    gp,
-                                    next_id,
-                                    mod_api::BlockUpdateFlags::CLIENTS
-                                        | mod_api::BlockUpdateFlags::KNOWN_SHAPE,
-                                );
-                                changed = true;
-                            }
-                        }
-                    }
-                    if changed {
-                        return Flow::Cancel;
-                    }
-                }
-                if !locked {
-                    if !sneaking
-                        && open
-                        && let Some(be) = shost.block_entity(level, pos)
-                    {
-                        let nbt = be.data(shost).unwrap_or_default();
-                        if place_or_take_gun(shost, be, &nbt) {
-                            return Flow::Cancel;
-                        }
-                    }
-                    let next = format!(
-                        "{}[facing={},locked={},open={}]",
-                        crate::props::BLOCK_GUN_DISPLAY_CASE,
-                        crate::workbench::FACINGS[facing],
-                        locked,
-                        !open
-                    );
-                    if let Some(next_id) = shost.block_state_id(&next) {
-                        let _ = level.set_block(
-                            shost,
-                            pos,
-                            next_id,
-                            mod_api::BlockUpdateFlags::CLIENTS
-                                | mod_api::BlockUpdateFlags::KNOWN_SHAPE,
-                        );
-                        return Flow::Cancel;
-                    }
-                }
-            } else if let Some((glow, facing, _dyed)) = crate::props::parse_pegboard(&name) {
-                if let Some(item_key) = held_key
-                    && let Some(rgb) = self
-                        .runtime
-                        .dye_keys
-                        .get()
-                        .and_then(|v| v.iter().find(|(k, _)| *k == item_key).map(|(_, c)| *c))
-                {
-                    let base = if glow {
-                        crate::props::BLOCK_GLOW_GUN_PEGBOARD
-                    } else {
-                        crate::props::BLOCK_GUN_PEGBOARD
-                    };
-                    let next = format!("{base}[facing={},dyed=true]", crate::workbench::FACINGS[facing]);
-                    if let Some(next_id) = shost.block_state_id(&next) {
-                        let _ = level.set_block(
-                            shost,
-                            pos,
-                            next_id,
-                            mod_api::BlockUpdateFlags::CLIENTS
-                                | mod_api::BlockUpdateFlags::KNOWN_SHAPE,
-                        );
-                        if let Some(be) = shost.block_entity(level, pos) {
-                            let mut nbt = mod_api::Compound::new();
-                            nbt.insert("Color".into(), mod_api::Tag::Int(rgb as i32));
-                            let _ = be.merge_data(shost, nbt);
-                        }
-                        if player.has_infinite_materials(shost) != Some(true)
-                            && let Some(living) = shost.living(player.entity())
-                            && let Some(hand_stack) = living.hand_item(shost, Hand::Main)
-                        {
-                            let _ = living.set_hand_item(shost, Hand::Main, hand_stack.shrink(1));
-                        }
-                        return Flow::Cancel;
-                    }
-                } else if let Some(be) = shost.block_entity(level, pos) {
-                    let nbt = be.data(shost).unwrap_or_default();
-                    if place_or_take_gun(shost, be, &nbt) {
-                        return Flow::Cancel;
-                    }
-                }
+            let name = level.block_state(shost, pos).and_then(|s| shost.block_state_string(s)).unwrap_or_default();
+            // An empty main hand turns a case's lock while sneaking, whatever is in the other.
+            if name.starts_with(crate::display::CASE)
+                && event.click.hand == Hand::Main
+                && main.is_none()
+                && player.entity().is_crouching(shost) == Some(true)
+            {
+                *event.use_block = mod_api::TriState::True;
             }
             return Flow::Continue;
         }

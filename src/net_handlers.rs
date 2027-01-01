@@ -3,33 +3,29 @@
 use std::collections::BTreeMap;
 
 use mod_api::{
-    BlockUpdateFlags, ClientHost, Command, CommandArgumentValue, CommandSource, Compound, Flow,
-    GameMode, Hand, PayloadBytes, PayloadId, PlayerRef, RegisterCommandsEvent, RunModCommandEvent,
-    ServerHost, Tag, Text, encode_payload,
+    BlockUpdateFlags, ClientHost, Command, CommandArgumentValue, CommandSource, Flow, Hand, ItemStack,
+    PayloadBytes, PayloadId, PlayerRef, RegisterCommandsEvent, RunModCommandEvent, ServerHost, Text, encode_payload,
 };
 
-use crate::config;
+use crate::{config, display};
 use crate::gun_fsm::item_state::{GunItemState, convert_legacy_stack};
 use crate::gunpack::store::GunPackStore;
 use crate::network::sync_packets::{ClientMessageStorage, ID_C2S_STORAGE};
-use crate::props::BLOCK_GUN_PEGBOARD;
 use crate::runtime::TaczRuntime;
 
 pub(crate) fn register_commands(event: &mut RegisterCommandsEvent<'_>) {
     event.commands.push(Command::op("tacz download_default", 2));
     event.commands.push(Command::op("tacz reload", 2));
     event.commands.push(Command::op("tacz list_pack", 2));
-    event.commands.push(Command::op("tacz attachment_lock <enabled:boolean>", 2));
-    event.commands.push(Command::op("tacz dummy_ammo <amount:integer>", 2));
-    event.commands.push(Command::op("tacz hide_tooltip_part <mask:integer>", 2));
+    event.commands.push(Command::op("tacz attachment_lock <target:entities> <locked:boolean>", 2));
+    event.commands.push(Command::op("tacz dummy <target:entities> <amount:integer>", 2));
+    event.commands.push(Command::op("tacz hide_tooltip_part <target:entities> <mask:integer>", 2));
     event.commands.push(Command::op("tacz config [key:word] [state:boolean]", 2));
     event.commands.push(Command::op("tacz debug [enable:boolean]", 2));
     event.commands.push(Command::op("tacz convert", 2));
     event.commands.push(Command::op("tacz universal_convert [mode:word]", 2));
     event.commands.push(Command::op("tacz overwrite <enable:boolean>", 2));
-    event
-        .commands
-        .push(Command::op("tacz pegboard_stress <count:integer> [mode:word] [pos:block_pos]", 2));
+    event.commands.push(Command::op("tacz debug pegboard <count:integer> <mode:word> [pos:block_pos]", 2));
 }
 
 fn source_player(source: &CommandSource) -> Option<PlayerRef> {
@@ -44,17 +40,6 @@ fn has_op_level_2(source: &CommandSource) -> bool {
         CommandSource::Player { permission, .. } | CommandSource::Console { permission } => {
             permission.level() >= 2
         }
-        _ => false,
-    }
-}
-
-#[allow(dead_code)]
-fn has_op_or_creative(host: &dyn ServerHost, source: &CommandSource) -> bool {
-    match source {
-        CommandSource::Player { player, permission } => {
-            permission.level() >= 2 || player.game_mode(host) == Some(GameMode::Creative)
-        }
-        CommandSource::Console { permission } => permission.level() >= 2,
         _ => false,
     }
 }
@@ -143,30 +128,103 @@ pub(crate) fn format_gun_debug(state: &GunItemState, store: &GunPackStore) -> St
     )
 }
 
-fn mutate_held_gun(
-    runtime: &TaczRuntime,
+/// Changes the gun in each target's hand, and says how many there were.
+fn change_guns(
     host: &mut dyn ServerHost,
-    source: &CommandSource,
-    f: impl FnOnce(&mut GunItemState) -> String,
+    event: &RunModCommandEvent<'_>,
+    what: &str,
+    change: impl Fn(&mut GunItemState),
 ) -> String {
-    let Some(player) = source_player(source) else {
+    let targets = match event.command.argument("target") {
+        Some(CommandArgumentValue::Entities(all)) => all.clone(),
+        _ => Vec::new(),
+    };
+    let mut count = 0;
+    for target in targets {
+        let Some(living) = host.living(target) else { continue };
+        let Some(mut stack) = living.hand_item(host, Hand::Main) else { continue };
+        let Some(mut gun) = GunItemState::read_from_stack(&stack) else { continue };
+        change(&mut gun);
+        gun.write_to_stack(Some(&*host), &mut stack, 0);
+        let _ = living.set_hand_item(host, Hand::Main, Some(stack));
+        count += 1;
+    }
+    match count {
+        0 => "[TaCZ] None of them holds a gun.".to_owned(),
+        1 => format!("[TaCZ] {what} on 1 gun."),
+        n => format!("[TaCZ] {what} on {n} guns."),
+    }
+}
+
+/// Guns to each board of the display wall, and the places they get.
+const WALL_PLACES: [usize; 4] = [1, 3, 9, 11];
+/// A wall of pegboards with `count` guns on it, to see how the game copes (`PegboardStressCommand`).
+fn build_wall(runtime: &TaczRuntime, host: &mut dyn ServerHost, event: &RunModCommandEvent<'_>) -> String {
+    let count = arg_int(event, "count").unwrap_or(0).clamp(0, 16_384) as usize;
+    let same = arg_word(event, "mode") == Some("same");
+    let store = runtime.store.load_full();
+    let mut ids: Vec<_> = store.guns_index.iter().map(|(id, i)| (i.sort, id.clone())).collect();
+    ids.sort();
+    let guns: Vec<ItemStack> = ids
+        .into_iter()
+        .filter_map(|(_, id)| {
+            let gun = store.get_gun_data(&id)?;
+            let mut stack = ItemStack::new(*runtime.gun_key.get()?, 1)?;
+            GunItemState::new_for_gun(id, gun).write_to_stack(Some(&*host), &mut stack, 0);
+            Some(stack)
+        })
+        .collect();
+    let Some(player) = source_player(event.source) else {
         return "[TaCZ] Only a player can use this command.".to_owned();
     };
-    let Some(living) = host.living(player.entity()) else {
-        return "[TaCZ] The player isn't available.".to_owned();
+    let Some(level) = player.entity().level(host) else { return String::new() };
+    if guns.is_empty() || count == 0 {
+        return "[TaCZ] There are no guns to hang up.".to_owned();
+    }
+    let boards = count.div_ceil(WALL_PLACES.len());
+    let wide = boards.min(32);
+    let yaw = player.entity().rotation(host).map_or(0.0, |r| r[0]);
+    let ahead = ((yaw / 90.0).round() as i32).rem_euclid(4) as usize;
+    let (forward, right) = (display::step(ahead), display::step(ahead + 1));
+    let origin = arg_pos(event, "pos").unwrap_or_else(|| {
+        let at = event.command.position.map(|v| v.floor() as i32);
+        let back = (wide as i32 - 1) / 2;
+        [0, 1, 2].map(|i| at[i] + forward[i] * 4 - right[i] * back + i32::from(i == 1))
+    });
+    let places: Vec<[i32; 3]> = (0..boards)
+        .map(|n| {
+            let (across, up) = ((n % wide) as i32, (n / wide) as i32);
+            [0, 1, 2].map(|i| origin[i] + right[i] * across + if i == 1 { up } else { 0 })
+        })
+        .collect();
+    let free = |host: &dyn ServerHost, at: [i32; 3]| {
+        let name = level.block_state(host, at).and_then(|s| host.block_state_string(s));
+        name.is_some_and(|n| n.ends_with("air"))
     };
-    let Some(mut stack) = living.hand_item(host, Hand::Main) else {
-        return "[TaCZ] Your main hand is empty.".to_owned();
+    if let Some(at) = places.iter().find(|at| !free(host, **at)) {
+        return format!("[TaCZ] There is no room for the wall: {} {} {} isn't free.", at[0], at[1], at[2]);
+    }
+    let facing = crate::workbench::FACINGS[(ahead + 2) % 4];
+    let Some(state) =
+        host.block_state_id(&format!("{}[dyed=false,facing={facing},shape=straight]", display::PEGBOARD))
+    else {
+        return String::new();
     };
-    let Some(mut state) = GunItemState::read_from_stack(&stack) else {
-        return "[TaCZ] Hold a TaCZ gun in your main hand.".to_owned();
-    };
-    let msg = f(&mut state);
-    let store = runtime.store.load_full();
-    let max_ammo = store.get_gun_data(&state.gun_id).map(|g| g.ammo_amount).unwrap_or(0);
-    state.write_to_stack(Some(&*host), &mut stack, max_ammo);
-    let _ = living.set_hand_item(host, Hand::Main, Some(stack));
-    msg
+    let mut hung = 0;
+    for at in &places {
+        let _ = level.set_block(host, *at, state, BlockUpdateFlags::CLIENTS);
+        let here: Vec<(usize, ItemStack)> = WALL_PLACES
+            .iter()
+            .take(count - hung)
+            .enumerate()
+            .map(|(i, slot)| (*slot, guns[if same { 0 } else { (hung + i) % guns.len() }].clone()))
+            .collect();
+        if !display::fill(host, level, *at, &here) {
+            return format!("[TaCZ] The game refused a board at {} {} {}; {hung} guns hang.", at[0], at[1], at[2]);
+        }
+        hung += here.len();
+    }
+    format!("[TaCZ] {hung} guns hang on {boards} boards.")
 }
 
 pub(crate) fn handle_mod_command(
@@ -174,7 +232,16 @@ pub(crate) fn handle_mod_command(
     host: &mut dyn ServerHost,
     event: &mut RunModCommandEvent<'_>,
 ) -> Flow {
-    if event.command.literals.len() != 2 || event.command.literals[0] != "tacz" {
+    let words = &event.command.literals;
+    if words.len() < 2 || words[0] != "tacz" {
+        return Flow::Continue;
+    }
+    if words[1..] == ["debug", "pegboard"] {
+        let msg = build_wall(runtime, host, event);
+        let _ = host.commands().feedback(Text::literal(msg));
+        return Flow::Cancel;
+    }
+    if words.len() != 2 {
         return Flow::Continue;
     }
     let tacz_dir = host.instance_dir().join("tacz");
@@ -229,38 +296,20 @@ pub(crate) fn handle_mod_command(
             format_pack_list(&store)
         }
         "attachment_lock" => {
-            let enabled = arg_bool(event, "enabled").unwrap_or(true);
-            mutate_held_gun(runtime, host, event.source, |state| {
-                state.attachment_lock = enabled;
-                format!(
-                    "[TaCZ] Attachment lock of {}: {}.",
-                    state.gun_id,
-                    if enabled { "ON" } else { "OFF" }
-                )
-            })
+            let locked = arg_bool(event, "locked").unwrap_or(true);
+            let what = if locked { "Attachments locked" } else { "Attachments unlocked" };
+            change_guns(host, event, what, |gun| gun.attachment_lock = locked)
         }
-        "dummy_ammo" => {
+        "dummy" => {
             let amount = arg_int(event, "amount").unwrap_or(0).max(0) as u32;
-            mutate_held_gun(runtime, host, event.source, |state| {
-                state.dummy_ammo = amount;
-                if state.max_dummy_ammo < amount {
-                    state.max_dummy_ammo = amount;
-                }
-                format!(
-                    "[TaCZ] Virtual ammo reserve of {} set to {amount}.",
-                    state.gun_id
-                )
+            change_guns(host, event, &format!("{amount} rounds of spare ammo set"), |gun| {
+                gun.dummy_ammo = amount;
+                gun.max_dummy_ammo = gun.max_dummy_ammo.max(amount);
             })
         }
         "hide_tooltip_part" => {
             let mask = arg_int(event, "mask").unwrap_or(0).max(0) as u32;
-            mutate_held_gun(runtime, host, event.source, |state| {
-                state.hide_tooltip_part = mask;
-                format!(
-                    "[TaCZ] Hidden tooltip parts of {} set to 0x{mask:X} ({mask}).",
-                    state.gun_id
-                )
-            })
+            change_guns(host, event, "Tooltip changed", |gun| gun.hide_tooltip_part = mask)
         }
         "config" => {
             let key = arg_word(event, "key");
@@ -355,62 +404,6 @@ pub(crate) fn handle_mod_command(
                     "[TaCZ] Overwriting of gun pack data: {}.",
                     if enable { "ON" } else { "OFF" }
                 )
-            }
-        }
-        "pegboard_stress" => {
-            if !has_op_level_2(event.source) {
-                "[TaCZ] You need operator level 2 for this.".to_owned()
-            } else {
-                let count = arg_int(event, "count").unwrap_or(1).clamp(1, 64) as usize;
-                let mode = arg_word(event, "mode").unwrap_or("different");
-                let same = mode.eq_ignore_ascii_case("same");
-                let store = runtime.store.load_full();
-                let gun_ids: Vec<String> = store.guns_index.keys().map(ToString::to_string).collect();
-                if gun_ids.is_empty() {
-                    "[TaCZ PegboardStress] No guns are loaded to test with.".to_owned()
-                } else {
-                    let base_pos = arg_pos(event, "pos").unwrap_or([
-                        event.command.position[0].floor() as i32,
-                        event.command.position[1].floor() as i32,
-                        event.command.position[2].floor() as i32,
-                    ]);
-                    let level = source_player(event.source).and_then(|p| p.entity().level(host));
-                    let mut placed = 0usize;
-                    if let (Some(level), Some(state_id)) = (
-                        level,
-                        host.block_state_id(&format!("{BLOCK_GUN_PEGBOARD}[facing=south,dyed=false]")),
-                    ) {
-                        for i in 0..count {
-                            let target = [base_pos[0] + i as i32, base_pos[1], base_pos[2]];
-                            if level
-                                .set_block(
-                                    host,
-                                    target,
-                                    state_id,
-                                    BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
-                                )
-                                .is_ok()
-                            {
-                                if let Some(be) = host.block_entity(level, target) {
-                                    let gun_id = if same {
-                                        &gun_ids[0]
-                                    } else {
-                                        &gun_ids[i % gun_ids.len()]
-                                    };
-                                    let mut nbt = Compound::new();
-                                    nbt.insert("DisplayedGunId".into(), Tag::String(gun_id.as_str().into()));
-                                    let _ = be.merge_data(host, nbt);
-                                }
-                                placed += 1;
-                            }
-                        }
-                    }
-                    format!(
-                        "[TaCZ PegboardStress] Pegboards placed: {placed}/{count} (mode={}, origin={:?}).",
-                        if same { "same" } else { "different" },
-                        base_pos
-                    )
-                }
             }
         }
         _ => return Flow::Continue,
