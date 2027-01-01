@@ -553,6 +553,8 @@ fn pictures() {
     };
     let mut render = ClientRenderState::default();
     render.assets.load_from_dir(std::path::Path::new(&dir));
+    // How far the gun is aimed, 0 to 1.
+    let ads: f32 = std::env::var("TACZ_ADS").ok().and_then(|n| n.parse().ok()).unwrap_or(0.0);
     let every: u32 = std::env::var("TACZ_EVERY").ok().and_then(|n| n.parse().ok()).unwrap_or(3);
     for name in std::env::var("TACZ_GUNS").unwrap_or("m870".into()).split(',') {
         let id = ResourceId::parse(&format!("tacz:{name}")).unwrap();
@@ -572,7 +574,7 @@ fn pictures() {
             for t in 0..600u32 {
                 if t % every == 0 {
                     let item = sim.seen.0.clone();
-                    all.push(sim.anim.as_mut().unwrap().picture(store, &item, &skins, 0.0));
+                    all.push(sim.anim.as_mut().unwrap().picture(store, &item, &skins, ads));
                 }
                 sim.step();
                 if t > 10 && !sim.local.busy() && !sim.anim.as_ref().unwrap().anim_fsm.is_reloading() {
