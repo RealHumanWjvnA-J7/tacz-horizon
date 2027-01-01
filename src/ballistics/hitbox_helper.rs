@@ -321,6 +321,21 @@ impl HitboxHelper {
         (((clamped_ms as f64) / 1000.0) * 20.0 + 0.5).floor() as usize
     }
 
+    /// For a shooter who plays on the machine the world runs on. They see a thing between where it
+    /// was a tick ago and where it is, and a shot counts a tick after it was fired: nothing like
+    /// the delay that [`Self::resolve_hitbox`] makes up for, which would put the box of whatever
+    /// walks behind it.
+    pub fn as_seen_here(current: HitboxSnapshot) -> ResolvedHitbox {
+        let mut bbox = current.bbox;
+        if current.is_player && !current.is_crouching {
+            bbox = bbox.expand_towards([0.0, STANDING_TOP_EXPANSION_Y, 0.0]);
+        }
+        ResolvedHitbox {
+            bbox: bbox.expand_towards(current.velocity.map(|v| v * -2.0)),
+            entity_pos: current.pos,
+        }
+    }
+
     /// Computes the lag-compensated [`ResolvedHitbox`] matching `HitboxHelper.java:80-106`
     /// and `EntityUtil.java:91`:
     ///
@@ -396,6 +411,27 @@ impl HitboxHelper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_walks_is_hit_where_the_player_here_sees_it() {
+        let at = |x: f64| HitboxSnapshot {
+            pos: [x, 64.0, 0.0],
+            bbox: Aabb::from_feet_and_size([x, 64.0, 0.0], 0.6, 1.95),
+            velocity: [0.3, 0.0, 0.0],
+            is_player: false,
+            is_crouching: false,
+            on_vehicle_or_target: false,
+        };
+        let hits = |x: f64| {
+            HitboxHelper::as_seen_here(at(10.0)).bbox.clip_ray([x, 65.0, -5.0], [x, 65.0, 5.0]).is_some()
+        };
+        // Its middle now, a tick ago and half-way between.
+        assert!(hits(10.0) && hits(9.7) && hits(9.85));
+        assert!(!hits(10.5) && !hits(8.9));
+        // Five ticks behind, as over a network, its middle would be missed.
+        let far = HitboxHelper::default().resolve_hitbox(1, at(10.0), 0).bbox;
+        assert!(far.clip_ray([10.0, 65.0, -5.0], [10.0, 65.0, 5.0]).is_none());
+    }
 
     #[test]
     fn ring_buffer_rolls_back_hitbox_by_ping_and_evicts_old_ticks() {

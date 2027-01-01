@@ -6,7 +6,7 @@ use mod_api::{ClientHost, DynamicTextureError, Identifier, SCENE_MAX_TEXTURED_QU
 
 use super::ClientRenderState;
 use super::bedrock_geo::{BakedGeoModel, bake_model, parse_bedrock_geo};
-use super::first_person::should_skip_bone;
+use super::parts::{Part, Seen};
 use crate::gunpack::ResourceId;
 use crate::gunpack::store::GunPackStore;
 
@@ -56,16 +56,14 @@ type Quads = Vec<([[f32; 3]; 4], [[f32; 2]; 4])>;
 fn gather(model: &BakedGeoModel) -> (Quads, f32) {
     let mut posed = model.clone();
     super::reticle::flatten(&mut posed);
+    let seen = Seen::outside(1, true, &[]);
     let mut quads = Quads::new();
     let mut stack = posed.root_bones.clone();
     while let Some(i) = stack.pop() {
         let bone = &posed.bones[i];
-        let name = bone.name.as_str();
-        // Locators, loose rounds, hands, reticles and the flash are not part of the thing itself.
-        if should_skip_bone(name, false, 1, false)
-            || name.ends_with("hand_pos")
-            || super::reticle::is_division(name)
-        {
+        let parent = bone.parent_idx.map(|p| posed.bones[p].name.as_str());
+        // Locators, hands, reticles and the flash are not part of the thing itself.
+        if seen.part(&bone.name, parent) != Part::Seen || super::reticle::is_division(&bone.name) {
             continue;
         }
         stack.extend_from_slice(&bone.children);

@@ -11,7 +11,7 @@ use super::packets::*;
 use super::sync_packets::*;
 
 /// Protocol version namespace passed to `r.payload_handlers().registrar(...)`.
-pub const NETWORK_PROTOCOL_VERSION: &str = "6";
+pub const NETWORK_PROTOCOL_VERSION: &str = "7";
 
 /// Typed send handles returned when TaCZ registers its network protocol in `Hooks::register`.
 pub struct RegisteredPayloads {
@@ -40,6 +40,8 @@ pub struct RegisteredPayloads {
     pub s2c_gun_hurt: ToClient<ServerMessageGunHurt>,
     pub s2c_gun_kill: ToClient<ServerMessageGunKill>,
     pub s2c_bullet_hit_block: ToClient<ServerMessageBulletHitBlock>,
+    pub s2c_bullets: ToClient<ServerMessageBullets>,
+    pub s2c_bullet_end: ToClient<ServerMessageBulletEnd>,
     pub s2c_sound: ToClient<ServerMessageSound>,
     pub s2c_refresh_refit_screen: ToClient<ServerMessageRefreshRefitScreen>,
     pub s2c_craft: ToClient<ServerMessageCraft>,
@@ -114,6 +116,8 @@ pub trait NetworkPacketDispatcher: Send + Sync + 'static {
     fn on_s2c_gun_hurt(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunHurt) {}
     fn on_s2c_gun_kill(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunKill) {}
     fn on_s2c_bullet_hit_block(&self, _host: &mut dyn ClientHost, _msg: ServerMessageBulletHitBlock) {}
+    fn on_s2c_bullets(&self, _host: &mut dyn ClientHost, _msg: ServerMessageBullets) {}
+    fn on_s2c_bullet_end(&self, _host: &mut dyn ClientHost, _msg: ServerMessageBulletEnd) {}
     fn on_s2c_sound(&self, _host: &mut dyn ClientHost, _msg: ServerMessageSound) {}
     fn on_s2c_ammo_storage_contents(&self, _host: &mut dyn ClientHost, _msg: ServerMessageAmmoStorageContents) {}
     fn on_s2c_gun_unload(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunUnload) {}
@@ -436,6 +440,30 @@ pub fn register_payloads_with_dispatcher(
             Ok(())
         },
     );
+    let d_s2c_bullets = dispatcher.clone();
+    let s2c_bullets = reg.play_to_client_typed(
+        PayloadId(ID_S2C_BULLETS.into()),
+        move |pkt: ServerMessageBullets, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d_s2c_bullets
+                && let Ok(host) = ctx.client_host()
+            {
+                d.on_s2c_bullets(host, pkt);
+            }
+            Ok(())
+        },
+    );
+    let d_s2c_bullet_end = dispatcher.clone();
+    let s2c_bullet_end = reg.play_to_client_typed(
+        PayloadId(ID_S2C_BULLET_END.into()),
+        move |pkt: ServerMessageBulletEnd, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d_s2c_bullet_end
+                && let Ok(host) = ctx.client_host()
+            {
+                d.on_s2c_bullet_end(host, pkt);
+            }
+            Ok(())
+        },
+    );
     let d_s2c_sound = dispatcher.clone();
     let s2c_sound = reg.play_to_client_typed(
         PayloadId(ID_S2C_SOUND.into()),
@@ -593,6 +621,8 @@ pub fn register_payloads_with_dispatcher(
         s2c_gun_hurt,
         s2c_gun_kill,
         s2c_bullet_hit_block,
+        s2c_bullets,
+        s2c_bullet_end,
         s2c_sound,
         s2c_refresh_refit_screen,
         s2c_craft,

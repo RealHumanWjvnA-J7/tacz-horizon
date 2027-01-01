@@ -13,16 +13,21 @@ pub mod display_data;
 // pub mod dropped_item;
 pub mod dynamics;
 pub mod first_person;
+pub mod flights;
 pub mod attach_tip;
 pub mod bench;
 pub mod storage_screen;
 pub mod gui;
 pub mod gui_preview;
+pub mod hits;
 pub mod hud;
 pub mod molang;
 pub mod mounted;
 pub mod particles;
+pub mod parts;
 pub mod pip_scope;
+#[cfg(test)]
+pub mod picture;
 pub mod player_anim;
 pub mod props;
 pub mod rangefinder;
@@ -43,7 +48,6 @@ pub mod sway;
 pub mod third_person;
 pub mod workbench_gui;
 pub mod world_atlas;
-pub mod world_effects;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -62,7 +66,6 @@ use recoil::RecoilController;
 use shells_decals::{BulletHolePool, HandShellPool, ShellPool};
 use sound::SoundPlayManager;
 use sway::WeaponSwayController;
-use world_effects::TracerPool;
 
 use crate::gunpack::ResourceId;
 use crate::gunpack::store::GunPackStore;
@@ -182,7 +185,9 @@ pub struct ClientRenderState {
     /// Effective ADS transition duration in seconds (`AdsModifier`, matching `LocalPlayerAim.java:105-111`).
     pub active_aim_time_s: f32,
     pub sound: SoundPlayManager,
-    pub tracers: TracerPool,
+    pub flights: flights::Flights,
+    /// Step sounds of bullets already played this tick: one of a kind.
+    pub step_sounds: std::collections::HashSet<String>,
     pub shells: ShellPool,
     pub hand_shells: HandShellPool,
     /// Shell texture id -> uploaded sprite id.
@@ -310,7 +315,8 @@ impl Default for ClientRenderState {
             aim_progress: 0.0,
             active_aim_time_s: 0.2,
             sound: SoundPlayManager::default(),
-            tracers: TracerPool::default(),
+            flights: Default::default(),
+            step_sounds: Default::default(),
             shells: ShellPool::default(),
             hand_shells: HandShellPool::default(),
             shell_sprites: Default::default(),
@@ -1063,7 +1069,6 @@ impl ClientRenderState {
         };
         self.last_tick_ms = now_ms;
 
-        self.tracers.tick(dt_s);
         self.shells.tick(dt_s);
         self.bullet_holes.tick(dt_s);
         self.dust.tick(dt_s);

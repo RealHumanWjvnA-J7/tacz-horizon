@@ -541,3 +541,49 @@ fn buttons_are_read_as_they_are_pressed() {
     b.read(false, 1);
     assert!(!b.down && b.pressed);
 }
+
+/// Not a check but a tool: `TACZ_PICTURES=<folder> TACZ_GUNS=m870,db_short cargo test --lib pictures`
+/// writes how a reload of each gun looks to its player, from empty and with a round left.
+#[test]
+fn pictures() {
+    let (Some(store), Some(dir), Ok(to)) =
+        (pack(), std::env::var_os("TACZ_PACK_DIR"), std::env::var("TACZ_PICTURES"))
+    else {
+        return;
+    };
+    let mut render = ClientRenderState::default();
+    render.assets.load_from_dir(std::path::Path::new(&dir));
+    let every: u32 = std::env::var("TACZ_EVERY").ok().and_then(|n| n.parse().ok()).unwrap_or(3);
+    for name in std::env::var("TACZ_GUNS").unwrap_or("m870".into()).split(',') {
+        let id = ResourceId::parse(&format!("tacz:{name}")).unwrap();
+        let skins = render.skins(store, &id);
+        for left in [0, 1] {
+            let mut sim = Sim::new(store, &id, 1);
+            sim.item.ammo_count = left;
+            sim.item.has_bullet_in_barrel = left > 0 && sim.gun.bolt != BoltType::OpenBolt;
+            sim.seen.0 = sim.item.clone();
+            render.set_held_item_env(&sim.item, sim.max());
+            render.switch_held_gun(None, store, &id);
+            sim.anim = Some(&mut render);
+            sim.draw();
+            sim.run(20);
+            sim.local.ask_reload(sim.now);
+            let mut all = Vec::new();
+            for t in 0..600u32 {
+                if t % every == 0 {
+                    let item = sim.seen.0.clone();
+                    all.push(sim.anim.as_mut().unwrap().picture(store, &item, &skins, 0.0));
+                }
+                sim.step();
+                if t > 10 && !sim.local.busy() && !sim.anim.as_ref().unwrap().anim_fsm.is_reloading() {
+                    break;
+                }
+            }
+            let missing: Vec<_> = all.iter().flat_map(|c| c.missing.clone()).collect();
+            println!("{name} {left}: {} pictures, no texture for {missing:?}", all.len());
+            let path = std::path::Path::new(&to).join(format!("{name}_{left}.png"));
+            crate::client_render::picture::sheet(&path, &all, 6);
+            drop(sim);
+        }
+    }
+}

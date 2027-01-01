@@ -350,7 +350,7 @@ fn parse_face_uv(v: Option<&Value>) -> Option<FaceUv> {
     Some(FaceUv { uv, uv_size })
 }
 
-fn parse_cube(v: &Value, bone_mirror: bool) -> BedrockCube {
+fn parse_cube(v: &Value) -> BedrockCube {
     let origin = as_vec3(v.get("origin"), [0.0; 3]);
     let size = as_vec3(v.get("size"), [0.0; 3]);
     let pivot = v.get("pivot").map(|p| as_vec3(Some(p), [0.0; 3]));
@@ -359,7 +359,7 @@ fn parse_cube(v: &Value, bone_mirror: bool) -> BedrockCube {
     let mirror = v
         .get("mirror")
         .and_then(|x| x.as_bool())
-        .unwrap_or(bone_mirror);
+        .unwrap_or(false);
 
     let uv = match v.get("uv") {
         Some(uv_val) if uv_val.is_array() => BedrockUv::Box(as_vec2(Some(uv_val), [0.0, 0.0])),
@@ -395,11 +395,10 @@ fn parse_bones(bones_val: Option<&Value>) -> Vec<BedrockBone> {
             let parent = b.get("parent").and_then(|p| p.as_str()).map(str::to_owned);
             let pivot = as_vec3(b.get("pivot"), [0.0; 3]);
             let rotation = as_vec3(b.get("rotation"), [0.0; 3]);
-            let bone_mirror = b.get("mirror").and_then(|m| m.as_bool()).unwrap_or(false);
             let cubes = b
                 .get("cubes")
                 .and_then(|c| c.as_array())
-                .map(|list| list.iter().map(|c| parse_cube(c, bone_mirror)).collect())
+                .map(|list| list.iter().map(|c| parse_cube(c)).collect())
                 .unwrap_or_default();
             Some(BedrockBone {
                 name,
@@ -467,90 +466,100 @@ pub fn parse_bedrock_geo(json_text: &str) -> Result<BedrockGeoModel, String> {
     Err("unrecognized Bedrock geometry format".to_owned())
 }
 
-pub fn compute_face_uv(
-    uv_spec: &BedrockUv,
-    face_name: &str,
-    size: [f32; 3],
-    mirror: bool,
-    tex_w: f32,
-    tex_h: f32,
-) -> Option<[f32; 4]> {
-    let scale_uv = |u: f32, v: f32, uw: f32, vh: f32| -> [f32; 4] {
-        [
-            u / tex_w * 16.0,
-            v / tex_h * 16.0,
-            (u + uw) / tex_w * 16.0,
-            (v + vh) / tex_h * 16.0,
-        ]
-    };
-
-    match uv_spec {
-        BedrockUv::PerFace(pf) => {
-            let fuv = match face_name {
-                "north" => pf.north,
-                "south" => pf.south,
-                "east" => pf.east,
-                "west" => pf.west,
-                "up" => pf.up,
-                "down" => pf.down,
-                _ => None,
-            }?;
-            if fuv.uv_size[0].abs() < 1e-5 || fuv.uv_size[1].abs() < 1e-5 {
-                return None;
-            }
-            Some(scale_uv(
-                fuv.uv[0],
-                fuv.uv[1],
-                fuv.uv_size[0],
-                fuv.uv_size[1],
-            ))
-        }
-        BedrockUv::Box([u, v]) => {
-            let (fw, fh, fd) = (size[0].abs(), size[1].abs(), size[2].abs());
-            let (u0, v0, uw, vh) = match face_name {
-                "up" => (u + fd, *v, fw, fd),
-                "down" => (u + fd + fw, v + fd, fw, -fd),
-                "west" => {
-                    if mirror {
-                        (u + fd + fw, v + fd, fd, fh)
-                    } else {
-                        (*u, v + fd, fd, fh)
+/// A cube's face as TaCZ builds it (`BedrockCubeBox`, `BedrockCubePerFace`): which of the cube's
+/// corners it has, from the top left of its picture counterclockwise, and that picture's
+/// `[left, top, right, bottom]` in the texture's own units.
+///
+/// Corners are numbered around the lower z face and then the higher: `(x0, y0)`, `(x1, y0)`,
+/// `(x1, y1)`, `(x0, y1)`.
+pub(crate) fn cube_faces(uv: &BedrockUv, size: [f32; 3], mirror: bool) -> Vec<(&'static str, [usize; 4], [f32; 4])> {
+    // Of each name: the side of the cube it is, seen with x to the left as the format has it.
+    const SIDES: [(&str, [usize; 4]); 6] = [
+        ("north", [3, 0, 1, 2]),
+        ("south", [6, 5, 4, 7]),
+        ("east", [2, 1, 5, 6]),
+        ("west", [7, 4, 0, 3]),
+        ("up", [7, 3, 2, 6]),
+        ("down", [0, 4, 5, 1]),
+    ];
+    match uv {
+        BedrockUv::PerFace(f) => SIDES
+            .into_iter()
+            .filter_map(|(side, corners)| {
+                // The format names east and west from inside the model.
+                let face = match side {
+                    "north" => f.north,
+                    "south" => f.south,
+                    "east" => f.west,
+                    "west" => f.east,
+                    "up" => f.up,
+                    _ => f.down,
+                }?;
+                let ([u, v], [w, h]) = (face.uv, face.uv_size);
+                Some((side, corners, [u, v, u + w, v + h]))
+            })
+            .collect(),
+        &BedrockUv::Box([u, v]) => {
+            // A box's texture is laid out in whole texels.
+            let [w, h, d] = size.map(f32::trunc);
+            SIDES
+                .into_iter()
+                .map(|(side, corners)| {
+                    let [u0, v0, u1, v1] = match side {
+                        "up" => [d, 0.0, d + w, d],
+                        "down" => [d + w, d, d + w + w, 0.0],
+                        "west" => [0.0, d, d, d + h],
+                        "north" => [d, d, d + w, d + h],
+                        "east" => [d + w, d, d + w + d, d + h],
+                        _ => [d + w + d, d, d + w + d + w, d + h],
+                    };
+                    let at = [u + u0, v + v0, u + u1, v + v1];
+                    if !mirror {
+                        return (side, corners, at);
                     }
-                }
-                "north" => (u + fd, v + fd, fw, fh),
-                "east" => {
-                    if mirror {
-                        (*u, v + fd, fd, fh)
-                    } else {
-                        (u + fd + fw, v + fd, fd, fh)
-                    }
-                }
-                "south" => (u + fd + fw + fd, v + fd, fw, fh),
-                _ => return None,
-            };
-            if uw.abs() < 1e-5 || vh.abs() < 1e-5 {
-                return None;
-            }
-            let mut rect = scale_uv(u0, v0, uw, vh);
-            if mirror {
-                rect.swap(0, 2);
-            }
-            Some(rect)
+                    // The same with x turned about, and then told from the other end to stay
+                    // counterclockwise.
+                    let other = corners.map(|c| [1, 0, 3, 2, 5, 4, 7, 6][c]);
+                    let side = match side {
+                        "east" => "west",
+                        "west" => "east",
+                        same => same,
+                    };
+                    (side, [other[3], other[2], other[1], other[0]], [at[2], at[1], at[0], at[3]])
+                })
+                .collect()
         }
     }
 }
 
-/// The arm box every other gun puts on its hand bones: 4x12x4 beside the pivot.
-fn locator_arm_cube(pivot: [f32; 3], left: bool) -> BedrockCube {
-    BedrockCube {
-        origin: [pivot[0] + if left { -8.0 } else { 4.0 }, pivot[1], pivot[2] - 2.0],
-        size: [4.0, 12.0, 4.0],
-        pivot: None,
-        rotation: None,
-        inflate: 0.0,
-        mirror: false,
-        uv: BedrockUv::Box([0.0, 0.0]),
-    }
+/// The player's arm where a hand bone puts it, about the bone's pivot in blocks: the skin and the
+/// sleeve (`PlayerRenderer.renderHand`). Its texture is a 64 by 64 skin.
+pub fn player_arm(left: bool, slim: bool) -> [Vec<BakedFace>; 2] {
+    // The arm's own frame, which the gun's draws the same way round: y runs down to the hand.
+    let (x, width) = match (left, slim) {
+        (true, false) => (-1.0, 4.0),
+        (true, true) => (-1.0, 3.0),
+        (false, false) => (-3.0, 4.0),
+        (false, true) => (-2.0, 3.0),
+    };
+    let (side, lean) = if left { (1.0, -0.1f32) } else { (-1.0, 0.1f32) };
+    let shoulder = [5.0 * side, if slim { 2.5 } else { 2.0 }, 0.0];
+    let skins = if left { [[32.0, 48.0], [48.0, 48.0]] } else { [[40.0, 16.0], [40.0, 32.0]] };
+    [(skins[0], 0.0), (skins[1], 0.25)].map(|(uv, more)| {
+        let (lo, hi) = ([x - more, -2.0 - more, -2.0 - more], [x + width + more, 10.0 + more, 2.0 + more]);
+        let corner = |c: usize| {
+            let (right, high) = ([1, 2, 5, 6].contains(&c), [2, 3, 6, 7].contains(&c));
+            // `cube_faces` counts y upwards, this frame down.
+            let p = [if right { hi[0] } else { lo[0] }, if high { lo[1] } else { hi[1] }, if c > 3 { hi[2] } else { lo[2] }];
+            let (s, c) = lean.sin_cos();
+            let turned = [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]];
+            std::array::from_fn(|i| (turned[i] + shoulder[i]) / 16.0)
+        };
+        cube_faces(&BedrockUv::Box(uv), [width, 12.0, 4.0], false)
+            .into_iter()
+            .map(|(dir, corners, at)| BakedFace { corners: corners.map(corner), uv: at.map(|v| v / 4.0), dir })
+            .collect()
+    })
 }
 
 /// Bakes a [`BedrockGeoModel`] into bone-local UV-mapped quads in Horizon block coordinates.
@@ -620,9 +629,6 @@ pub fn bake_model(model: &BedrockGeoModel) -> BakedGeoModel {
             scope_views.push((lower, resolve_view(bone_idx)));
         }
 
-        let is_left_hand = bone.name.eq_ignore_ascii_case("lefthand_pos");
-        let is_right_hand = bone.name.eq_ignore_ascii_case("righthand_pos");
-
         let mut faces = Vec::new();
         struct PriorFace {
             unit_normal: [f32; 3],
@@ -632,23 +638,13 @@ pub fn bake_model(model: &BedrockGeoModel) -> BakedGeoModel {
             cube_idx: usize,
         }
         let mut prev_faces: Vec<PriorFace> = Vec::new();
-        // Some guns (M870) mark a hand with an empty locator; TaCZ draws the arm there all the same.
-        let locator_arm;
-        let cubes = if bone.cubes.is_empty() && (is_left_hand || is_right_hand) {
-            locator_arm = [locator_arm_cube(bone.pivot, is_left_hand)];
-            &locator_arm[..]
-        } else {
-            &bone.cubes[..]
-        };
-        for (cube_idx, cube) in cubes.iter().enumerate() {
+        for (cube_idx, cube) in bone.cubes.iter().enumerate() {
             let [ox, oy, oz] = cube.origin;
             let [w, h, d] = cube.size;
             let inf = cube.inflate;
-            let (ax0, ax1) = if w >= 0.0 { (ox, ox + w) } else { (ox + w, ox) };
-            let (ay0, ay1) = if h >= 0.0 { (oy, oy + h) } else { (oy + h, oy) };
-            let (az0, az1) = if d >= 0.0 { (oz, oz + d) } else { (oz + d, oz) };
-            let (x0, y0, z0) = (ax0 - inf, ay0 - inf, az0 - inf);
-            let (x1, y1, z1) = (ax1 + inf, ay1 + inf, az1 + inf);
+            let (x0, y0, z0) = (ox - inf, oy - inf, oz - inf);
+            let (x1, y1, z1) = (ox + w + inf, oy + h + inf, oz + d + inf);
+            let flipped = (w < 0.0) ^ (h < 0.0) ^ (d < 0.0);
 
             let mut corners = [
                 to_horizon_pos([x0, y0, z0]), // 0: min
@@ -667,58 +663,14 @@ pub fn bake_model(model: &BedrockGeoModel) -> BakedGeoModel {
                 }
             }
 
-            // 6 faces in CCW outward winding for Horizon's right-handed frame (+X right, +Y up, +Z back):
-            // [top_left, bottom_left, bottom_right, top_right] so (c[1]-c[0]) x (c[2]-c[0]) points outward.
-            let face_defs: [(&'static str, [usize; 4]); 6] = [
-                ("north", [3, 0, 1, 2]),
-                ("south", [6, 5, 4, 7]),
-                ("east", [2, 1, 5, 6]),
-                ("west", [7, 4, 0, 3]),
-                ("up", [2, 6, 7, 3]),
-                ("down", [5, 1, 0, 4]),
-            ];
-
-            for (face_name, idxs) in face_defs {
-                let uv = if is_left_hand || is_right_hand {
-                    // Standard 64x64 Minecraft wide player skin arm UVs (4x12x4).
-                    // TaCZ hand animations rotate arms by ~180° around Z so Y_max sits at the grip
-                    // and Y_min extends toward the shoulder, so we flip V (and swap up/down) so the
-                    // bare fist grips the weapon and the sleeve runs back toward the camera.
-                    let arm_uv = if is_left_hand {
-                        BedrockUv::Box([32.0, 48.0])
-                    } else {
-                        BedrockUv::Box([40.0, 16.0])
-                    };
-                    let mapped_face = match face_name {
-                        "up" => "down",
-                        "down" => "up",
-                        other => other,
-                    };
-                    compute_face_uv(&arm_uv, mapped_face, [4.0, 12.0, 4.0], false, 64.0, 64.0).map(
-                        |mut r| {
-                            if !matches!(face_name, "up" | "down") {
-                                r.swap(1, 3);
-                            }
-                            r
-                        },
-                    )
-                } else {
-                    compute_face_uv(
-                        &cube.uv,
-                        match face_name {
-                            "east" => "west",
-                            "west" => "east",
-                            other => other,
-                        },
-                        cube.size,
-                        cube.mirror,
-                        model.texture_width,
-                        model.texture_height,
-                    )
-                };
-                let Some(uv) = uv else {
-                    continue;
-                };
+            let (tw, th) = (model.texture_width, model.texture_height);
+            for (face_name, mut idxs, at) in cube_faces(&cube.uv, cube.size, cube.mirror) {
+                let mut uv = [at[0] / tw, at[1] / th, at[2] / tw, at[3] / th].map(|v| v * 16.0);
+                // A side below 0 turns the cube inside out: its faces are told from the other end.
+                if flipped {
+                    idxs = [idxs[3], idxs[2], idxs[1], idxs[0]];
+                    uv.swap(0, 2);
+                }
                 let mut quad = [
                     corners[idxs[0]],
                     corners[idxs[1]],
@@ -1073,40 +1025,88 @@ mod tests {
         };
         let baked = bake_model(&geo);
         assert_eq!(baked.bones[0].faces.len(), 6);
-        let expected_normals = [
-            [0.0, 0.0, -1.0], // north
-            [0.0, 0.0, 1.0],  // south
-            [-1.0, 0.0, 0.0], // east
-            [1.0, 0.0, 0.0],  // west
-            [0.0, 1.0, 0.0],  // up
-            [0.0, -1.0, 0.0], // down
-        ];
-        for (face, exp) in baked.bones[0].faces.iter().zip(expected_normals.iter()) {
+        let faces = &baked.bones[0].faces;
+        let mut middle = [0.0; 3];
+        for c in faces.iter().flat_map(|f| f.corners) {
+            middle = [0, 1, 2].map(|i| middle[i] + c[i] / 24.0);
+        }
+        for face in faces {
             let n = cross(
                 sub(face.corners[1], face.corners[0]),
                 sub(face.corners[2], face.corners[0]),
             );
-            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            assert!(len > 1e-6);
-            let n = [n[0] / len, n[1] / len, n[2] / len];
-            let dot = n[0] * exp[0] + n[1] * exp[1] + n[2] * exp[2];
-            assert!(
-                dot > 0.999,
-                "face {} normal {n:?} did not match outward {exp:?}",
-                face.dir
-            );
+            let out = sub(face.corners[0], middle);
+            assert!((0..3).map(|i| n[i] * out[i]).sum::<f32>() > 1e-6, "face {} looks inwards", face.dir);
         }
     }
 
+    /// `(x, y, z) -> (u, v)` of every corner TaCZ gives a cube from 0 to (1, 2, 3), worked out by hand
+    /// from `BedrockCubeBox` and `BedrockCubePerFace`, y counted upwards.
     #[test]
-    fn empty_hand_locators_still_get_an_arm() {
-        let parsed = parse_bedrock_geo(
-            r#"{"minecraft:geometry":[{"description":{"identifier":"geometry.t","texture_width":64,"texture_height":64},
-               "bones":[{"name":"lefthand_pos","pivot":[0,8,0]},{"name":"righthand_pos","pivot":[0,8,0]},
-                        {"name":"other","pivot":[0,0,0]}]}]}"#,
-        )
-        .unwrap();
-        let faces: Vec<usize> = bake_model(&parsed).bones.iter().map(|b| b.faces.len()).collect();
-        assert_eq!(faces, [6, 6, 0]);
+    fn faces_carry_their_pictures_the_way_round_tacz_has_them() {
+        let of = |uv: &str, more: &str| -> Vec<BakedFace> {
+            let text = format!(
+                r#"{{"minecraft:geometry":[{{"description":{{"identifier":"g","texture_width":16,"texture_height":16}},
+                   "bones":[{{"name":"b","pivot":[0,0,0],"cubes":[{{"origin":[0,0,0],"size":[1,2,3],"uv":{uv}{more}}}]}}]}}]}}"#
+            );
+            bake_model(&parse_bedrock_geo(&text).unwrap()).bones[0].faces.clone()
+        };
+        let uv_at = |faces: &[BakedFace], dir: &str, at: [f32; 3]| {
+            let f = faces.iter().find(|f| f.dir == dir).unwrap();
+            let want = to_horizon_pos(at);
+            let n = f.corners.iter().position(|c| (0..3).all(|i| (c[i] - want[i]).abs() < 1e-4)).unwrap();
+            let [l, t, r, b] = f.uv;
+            [[l, t], [l, b], [r, b], [r, t]][n]
+        };
+        let face = r#"{"uv":[4,5],"uv_size":[2,3]}"#;
+        let all = format!(r#"{{"north":{face},"south":{face},"east":{face},"west":{face},"up":{face},"down":{face}}}"#);
+        let faces = of(&all, "");
+        // The corner with the picture's top left, and the one below it.
+        for (dir, first, below) in [
+            ("up", [0., 2., 3.], [0., 2., 0.]),
+            ("down", [0., 0., 0.], [0., 0., 3.]),
+            ("north", [0., 2., 0.], [0., 0., 0.]),
+            ("south", [1., 2., 3.], [1., 0., 3.]),
+            ("west", [0., 2., 3.], [0., 0., 3.]),
+            ("east", [1., 2., 0.], [1., 0., 0.]),
+        ] {
+            assert_eq!(uv_at(&faces, dir, first), [4.0, 5.0], "{dir}");
+            assert_eq!(uv_at(&faces, dir, below), [4.0, 8.0], "{dir}");
+        }
+        let boxed = of("[2, 1]", "");
+        assert_eq!(uv_at(&boxed, "west", [0., 2., 3.]), [2.0, 4.0]);
+        assert_eq!(uv_at(&boxed, "east", [1., 2., 0.]), [6.0, 4.0]);
+        assert_eq!(uv_at(&boxed, "up", [0., 2., 3.]), [5.0, 1.0]);
+        assert_eq!(uv_at(&boxed, "down", [0., 0., 0.]), [6.0, 4.0]);
+        assert_eq!(uv_at(&boxed, "down", [0., 0., 3.]), [6.0, 1.0]);
+        // Mirrored, x0 and x1 change places.
+        let mirrored = of("[2, 1]", r#","mirror":true"#);
+        assert_eq!(uv_at(&mirrored, "east", [1., 2., 3.]), [2.0, 4.0]);
+        assert_eq!(uv_at(&mirrored, "north", [1., 2., 0.]), [5.0, 4.0]);
+        assert_eq!(uv_at(&mirrored, "north", [0., 0., 0.]), [6.0, 6.0]);
+        // Only the faces the file names are there; an area of nothing is still a face.
+        assert_eq!(of(r#"{"north":{"uv":[1,1],"uv_size":[0,0]}}"#, "").len(), 1);
+    }
+
+    #[test]
+    fn the_players_arm_reaches_up_from_its_bone() {
+        for (left, slim) in [(true, false), (false, false), (true, true), (false, true)] {
+            let [skin, sleeve] = player_arm(left, slim);
+            assert_eq!((skin.len(), sleeve.len()), (6, 6));
+            let all: Vec<[f32; 3]> = skin.iter().flat_map(|f| f.corners).collect();
+            let side = |p: &[f32; 3]| if left { p[0] > 0.0 } else { p[0] < 0.0 };
+            assert!(all.iter().all(side), "{all:?}");
+            let middle = all.iter().map(|p| p[1]).sum::<f32>() / all.len() as f32;
+            assert!((middle * 16.0 - 6.0).abs() < 0.7, "{middle}");
+            for f in skin.iter().chain(&sleeve) {
+                let n = face_normal(f.corners);
+                let c: [f32; 3] = std::array::from_fn(|i| f.corners.iter().map(|c| c[i]).sum::<f32>() / 4.0);
+                let m: [f32; 3] = std::array::from_fn(|i| all.iter().map(|c| c[i]).sum::<f32>() / all.len() as f32);
+                assert!((0..3).map(|i| n[i] * (c[i] - m[i])).sum::<f32>() > 0.0, "{} looks inwards", f.dir);
+            }
+            // The hand, the picture's lower end, is at the far end.
+            let hand = skin.iter().find(|f| f.dir == "north").unwrap();
+            assert!(hand.corners[1][1] > hand.corners[0][1]);
+        }
     }
 }

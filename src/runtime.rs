@@ -21,7 +21,7 @@ use crate::ballistics::damage::DamageTargetBackend;
 use crate::ballistics::explosion::{ExplosionEntityCandidate, ExplosionWorldBackend};
 use crate::ballistics::hitbox_helper::Aabb;
 use crate::ballistics::raycast::{
-    BlockClipWorld, BlockRayHit, RaycastEntityCandidate, is_fragile_destructible_block, is_pot_block,
+    BlockClipWorld, BlockRayHit, RaycastEntityCandidate,
 };
 use crate::ballistics::{BallisticsService, BulletImpactOutcome, ShooterLaunchContext};
 use crate::client_render::ClientRenderState;
@@ -53,6 +53,8 @@ use crate::network::packets::*;
 
 /// Fake owner id used so the shooter can be excluded from bullet hits.
 const OWNER_ENTITY_ID: i64 = -1;
+/// From how far off players see bullets fly.
+const SEEN_FROM: f64 = 192.0;
 /// Minecraft version used for gunpack overlay selection.
 pub(crate) const MC_VERSION: &str = "1.21.1";
 /// Ammo stacks (of 64) given together with an auto-initialised gun.
@@ -95,6 +97,7 @@ struct InFlight {
     owner_player: Option<PlayerRef>,
     trail: Option<AmmoTrail>,
     age_ticks: u32,
+    gun_id: ResourceId,
 }
 
 #[derive(Clone, Copy)]
@@ -157,10 +160,6 @@ pub struct TaczRuntime {
     /// `(selected_slot, gun_id, put_away_time_s)` for draw carry-over and same-`gun_id` swap detection.
     last_held_guns: Mutex<HashMap<PlayerRef, (Option<usize>, ResourceId, f32)>>,
     last_positions: Mutex<HashMap<PlayerRef, [f64; 3]>>,
-    /// Previous-tick world position per entity id for `HitboxHelper` (`pos - posO`).
-    entity_old_pos: Mutex<HashMap<i64, [f64; 3]>>,
-    /// Client-side monotonic shot counter for tracer interval parity (`LivingEntityMixin.java:230-233`).
-    client_shoot_count: AtomicU64,
     rng: AtomicU64,
     pub gun_key: OnceLock<ItemKey>,
     pub ammo_key: OnceLock<ItemKey>,
@@ -689,7 +688,27 @@ impl TaczRuntime {
             return;
         };
         let ids = b.spawn_bullet(&launch, spec, spec.gun_id.clone());
+        let fired: Vec<_> = ids.iter().filter_map(|id| b.get_bullet(*id)).collect();
+        let word = fired.first().map(|first| ServerMessageBullets {
+            first_id: first.bullet_id as i32,
+            shooter: entity.id() as i32,
+            gun_id: spec.gun_id.to_string(),
+            ammo_id: first.ammo_id.to_string(),
+            x: first.pos[0],
+            y: first.pos[1],
+            z: first.pos[2],
+            velocities: fired.iter().flat_map(|f| f.vel.map(|v| v as f32)).collect(),
+            tracers: fired.iter().map(|f| f.is_tracer).collect(),
+            gravity: first.gravity,
+            friction: first.friction,
+            life: first.life_ticks,
+        });
         drop(b);
+        if let (Some(word), Some(net)) = (word, self.payloads.get()) {
+            for p in crate::strike::near(host, level, [word.x, word.y, word.z], SEEN_FROM, Some(player)) {
+                let _ = net.s2c_bullets.send(host, p, &word);
+            }
+        }
         let trail = self.resolve_ammo_trail(&gun_data.ammo);
         if let Ok(mut fl) = self.in_flight.lock() {
             fl.extend(ids.into_iter().map(|bullet_id| InFlight {
@@ -699,6 +718,7 @@ impl TaczRuntime {
                 owner_player: Some(player),
                 trail,
                 age_ticks: 0,
+                gun_id: spec.gun_id.clone(),
             }));
         }
         // Match `GunSoundAngerEvent.java:27-93`: alert nearby neutral and hostile mobs when no silencer is installed.
@@ -1152,6 +1172,7 @@ impl TaczRuntime {
             };
             let (a, c) = bullet.current_segment();
             let round_damage = bullet.base_damage * bullet.shot_damage_multiplier;
+            let incendiary = bullet.ignite.ignite_entity;
             let blast_radius = bullet.explosion.filter(|e| e.explode).map(|e| e.radius);
             b.age_ticks = b.age_ticks.saturating_add(1);
             if b.age_ticks >= 2
@@ -1195,6 +1216,7 @@ impl TaczRuntime {
 
             let mut ents: Vec<(i64, EntityRef)> = Vec::new();
             let mut cands: Vec<RaycastEntityCandidate> = Vec::new();
+            let (mut cores, mut dragons) = (Vec::new(), Vec::new());
             let cart_key = *self.target_minecart_entity_key.get_or_init(|| {
                 host.registry_entry("minecraft:entity_type", crate::props::ENTITY_TARGET_MINECART_ID)
                     .and_then(|re| re.as_entity_type_key(host))
@@ -1224,9 +1246,19 @@ impl TaczRuntime {
                 {
                     continue;
                 }
-                let is_target_cart = cart_key.is_some() && ekind == cart_key;
                 let living = host.living(e);
-                if living.is_none() && !is_target_cart {
+                // The dragon is struck in its parts, which are living only as a whole.
+                if living.is_some() && e.is_multipart(host) == Some(true) {
+                    dragons.push(e);
+                    continue;
+                }
+                if living.is_none() && !type_id.as_deref().is_some_and(crate::ballistics::damage::can_be_struck) {
+                    continue;
+                }
+                if crate::config::IGNORE_TEAM_FRIENDLY_FIRE.get()
+                    && let Some(o) = b.owner
+                    && e.entities_team_damage_allowed(host, o) == Some(false)
+                {
                     continue;
                 }
                 let Some(bb) = e.bounding_box(host) else {
@@ -1240,16 +1272,13 @@ impl TaczRuntime {
                 };
                 let e_pos = e.position(host).unwrap_or(bb[0]);
                 // `HitboxHelper.java:82`: velocity is `pos - posO`, NOT raw `deltaMovement`.
-                let pos_delta = self
-                    .entity_old_pos
-                    .lock()
-                    .ok()
-                    .and_then(|mut old| {
-                        old.insert(real_id, e_pos)
-                            .map(|prev| [e_pos[0] - prev[0], e_pos[1] - prev[1], e_pos[2] - prev[2]])
-                    })
-                    .unwrap_or([0.0; 3]);
+                let was = e.previous_position(host).unwrap_or(e_pos);
+                let pos_delta = [0, 1, 2].map(|i| e_pos[i] - was[i]);
                 ents.push((id, e));
+                let core = if living.is_some() { Some(e) } else { dragon_of(&dragons, host, e) };
+                if let Some(core) = core {
+                    cores.push((id, core));
+                }
                 cands.push(RaycastEntityCandidate {
                     entity_id: id,
                     entity_type: type_id,
@@ -1258,6 +1287,7 @@ impl TaczRuntime {
                     velocity: pos_delta,
                     eye_height: e.eye_height(host),
                     root_vehicle_id: e.root_vehicle(host).map(|v| v.id() as i64),
+                    rides: e.is_passenger(host) == Some(true),
                     is_player: player_key.is_some() && ekind == player_key,
                     is_crouching: e.is_crouching(host).unwrap_or(false),
                     is_alive: living.and_then(|l| l.health(host)).unwrap_or(1.0) > 0.0,
@@ -1291,6 +1321,7 @@ impl TaczRuntime {
                                 velocity: [0.0; 3],
                                 eye_height: None,
                                 root_vehicle_id: None,
+                                rides: false,
                                 is_player: false,
                                 is_crouching: false,
                                 is_alive: true,
@@ -1305,10 +1336,14 @@ impl TaczRuntime {
             let owner = b.owner;
             let owner_player = b.owner_player;
             let attacker_id = owner.map(|o| o.id() as i32).unwrap_or(0);
+            let ping = owner_player
+                .filter(|p| !p.is_singleplayer_owner(host))
+                .map(|p| p.latency(host).map_or(0, i64::from));
             let shared = Shared {
                 host: RefCell::new(host),
                 level: b.level,
                 ents,
+                cores,
                 owner,
                 owner_pos,
             };
@@ -1319,7 +1354,7 @@ impl TaczRuntime {
             let outcomes = ballistics.tick_bullet(
                 b.bullet_id,
                 in_water,
-                0,
+                ping,
                 shooter_root_vehicle_id,
                 &Clip(&shared),
                 &cands,
@@ -1333,7 +1368,9 @@ impl TaczRuntime {
                 &mut explosion,
             );
             drop(explosion);
-            drop(shared);
+            let cores = shared.cores;
+            // A boat or a picture gives no hit marker.
+            let is_core = |id: i64| cores.iter().any(|(c, _)| *c == id);
             let exploded = outcomes.iter().find_map(|o| match o {
                 BulletImpactOutcome::Exploded(r) => Some(r.center),
                 _ => None,
@@ -1349,6 +1386,7 @@ impl TaczRuntime {
                 });
                 crate::gore::flew(host, b.level, a, end.unwrap_or(c), round_damage);
             }
+            let mut hit_block = false;
             for outcome in outcomes {
                 match outcome {
                     BulletImpactOutcome::EntityHurt {
@@ -1358,7 +1396,7 @@ impl TaczRuntime {
                         amount,
                         is_headshot,
                         ..
-                    } => {
+                    } if is_core(entity_id) => {
                         if let (Some(p), Some(net)) = (owner_player, self.payloads.get()) {
                             let _ = net.s2c_gun_hurt.send(
                                 host,
@@ -1380,7 +1418,7 @@ impl TaczRuntime {
                         gun_id,
                         is_headshot,
                         ..
-                    } => {
+                    } if is_core(entity_id) => {
                         if let (Some(p), Some(net)) = (owner_player, self.payloads.get()) {
                             let _ = net.s2c_gun_kill.send(
                                 host,
@@ -1395,7 +1433,6 @@ impl TaczRuntime {
                             );
                         }
                     }
-                    // TaCZ leaves no bullet hole where a round explodes or shatters a fragile block.
                     BulletImpactOutcome::HitBlock {
                         ammo_id,
                         block_pos,
@@ -1404,74 +1441,23 @@ impl TaczRuntime {
                         normal,
                         ignite_block,
                         ..
-                    } if exploded.is_none() => {
-                        if ignite_block {
-                            if let Some(&key) = LAVA_PARTICLE.get() {
-                                let _ = b.level.send_particles(
-                                    host,
-                                    &ParticleOptions::simple(key),
-                                    None,
-                                    hit_pos,
-                                    [0.0; 3],
-                                    0.0,
-                                    1,
-                                );
-                            }
-                            if crate::config::IGNITE_BLOCK.get() {
-                                let fire_pos = [
-                                    block_pos[0] + normal[0].round() as i32,
-                                    block_pos[1] + normal[1].round() as i32,
-                                    block_pos[2] + normal[2].round() as i32,
-                                ];
-                                let is_air = b
-                                    .level
-                                    .block_state(host, fire_pos)
-                                    .and_then(|st| host.block_state_string(st))
-                                    .is_some_and(|s| {
-                                        let base = crate::ballistics::raycast::strip_block_properties(&s);
-                                        base == "minecraft:air" || base == "minecraft:cave_air" || base == "minecraft:void_air"
-                                    });
-                                let below_non_air = b
-                                    .level
-                                    .block_state(host, [fire_pos[0], fire_pos[1] - 1, fire_pos[2]])
-                                    .and_then(|st| host.block_state_string(st))
-                                    .is_some_and(|s| {
-                                        let base = crate::ballistics::raycast::strip_block_properties(&s);
-                                        base != "minecraft:air" && base != "minecraft:cave_air" && base != "minecraft:fire"
-                                    });
-                                if is_air
-                                    && below_non_air
-                                    && let Some(fire_state) = host.block_state_id("minecraft:fire")
-                                    && matches!(
-                                        b.level.set_block(
-                                            host,
-                                            fire_pos,
-                                            fire_state,
-                                            mod_api::BlockUpdateFlags::NEIGHBORS
-                                                | mod_api::BlockUpdateFlags::CLIENTS,
-                                        ),
-                                        Ok(true)
-                                    )
-                                    && let Some(&key) = LAVA_PARTICLE.get()
-                                {
-                                    let p = [
-                                        hit_pos[0] - 1.0 + self.next_rand() * 2.0,
-                                        hit_pos[1],
-                                        hit_pos[2] - 1.0 + self.next_rand() * 2.0,
-                                    ];
-                                    let _ = b.level.send_particles(
-                                        host,
-                                        &ParticleOptions::simple(key),
-                                        None,
-                                        p,
-                                        [0.0; 3],
-                                        0.0,
-                                        4,
-                                    );
-                                }
-                            }
+                    } => {
+                        let strike = crate::strike::Strike {
+                            level: b.level,
+                            owner,
+                            block: block_pos,
+                            at: hit_pos,
+                            side: crate::strike::side_of(normal),
+                        };
+                        let broke = strike.answer(host);
+                        // An explosion leaves no hole.
+                        if exploded.is_some() {
+                            continue;
                         }
-                        if crate::ballistics::raycast::strip_block_properties(&block_id) == "tacz:target" {
+                        hit_block = true;
+                        let target =
+                            crate::ballistics::raycast::strip_block_properties(&block_id) == "tacz:target";
+                        if target {
                             let pitch = 0.95 + self.next_rand() as f32 * 0.1;
                             let _ = b.level.play_sound(
                                 host,
@@ -1482,63 +1468,38 @@ impl TaczRuntime {
                                 pitch,
                             );
                         }
-                        if crate::config::DESTROY_GLASS.get() && is_fragile_destructible_block(&block_id) {
-                            let prev_state = b.level.block_state(host, block_pos);
-                            if matches!(b.level.destroy_block(host, block_pos, false, None, false), Ok(Some(_))) {
-                                let snd = if is_pot_block(&block_id) {
-                                    "minecraft:block.decorated_pot.shatter"
-                                } else {
-                                    "minecraft:block.glass.break"
-                                };
-                                let pitch = 0.9 + self.next_rand() as f32 * 0.2;
-                                let _ = b.level.play_sound(host, snd, hit_pos, SoundSource::Blocks, 1.0, pitch);
-                                if let (Some(&key), Some(st)) = (BLOCK_PARTICLE.get(), prev_state) {
-                                    let _ = b.level.send_particles(
-                                        host,
-                                        &ParticleOptions::simple(key),
-                                        Some(st),
-                                        hit_pos,
-                                        [0.25, 0.25, 0.25],
-                                        0.15,
-                                        10,
-                                    );
-                                }
-                                continue;
+                        let word = ServerMessageBulletHitBlock {
+                            hit_x: hit_pos[0],
+                            hit_y: hit_pos[1],
+                            hit_z: hit_pos[2],
+                            block_x: block_pos[0],
+                            block_y: block_pos[1],
+                            block_z: block_pos[2],
+                            direction: strike.side,
+                            ammo_id: ammo_id.to_string(),
+                            gun_id: b.gun_id.to_string(),
+                            bullet_id: b.bullet_id as i32,
+                            incendiary,
+                        };
+                        let reach = f64::from(crate::config::DEFAULT_BULLET_HIT_BLOCK_EFFECT_SEND_DISTANCE);
+                        if let Some(net) = self.payloads.get() {
+                            for p in crate::strike::near(host, b.level, hit_pos, reach, owner_player) {
+                                let _ = net.s2c_bullet_hit_block.send(host, p, &word);
                             }
                         }
-                        if crate::ballistics::raycast::strip_block_properties(&block_id) != "tacz:target"
-                            && let (Some(p), Some(net)) = (owner_player, self.payloads.get())
-                        {
-                            let dir = if normal[1] > 0.5 {
-                                1
-                            } else if normal[1] < -0.5 {
-                                0
-                            } else if normal[2] < -0.5 {
-                                2
-                            } else if normal[2] > 0.5 {
-                                3
-                            } else if normal[0] < -0.5 {
-                                4
-                            } else {
-                                5
-                            };
-                            let _ = net.s2c_bullet_hit_block.send(
-                                host,
-                                p,
-                                &ServerMessageBulletHitBlock {
-                                    hit_x: hit_pos[0],
-                                    hit_y: hit_pos[1],
-                                    hit_z: hit_pos[2],
-                                    block_x: block_pos[0],
-                                    block_y: block_pos[1],
-                                    block_z: block_pos[2],
-                                    direction: dir,
-                                    ammo_id: ammo_id.to_string(),
-                                },
-                            );
+                        if ignite_block && !broke {
+                            strike.ignite(host);
                         }
                     }
                     _ => {}
+                }
+            }
+            if !hit_block
+                && let (Some([x, y, z]), Some(net)) = (ballistics.stopped_at, self.payloads.get())
+            {
+                let word = ServerMessageBulletEnd { bullet_id: b.bullet_id as i32, x, y, z };
+                for p in crate::strike::near(host, b.level, [x, y, z], SEEN_FROM, owner_player) {
+                    let _ = net.s2c_bullet_end.send(host, p, &word);
                 }
             }
             if ballistics.get_bullet(b.bullet_id).is_some() {
@@ -1627,11 +1588,21 @@ struct Shared<'a> {
     host: RefCell<&'a mut dyn ServerHost>,
     level: LevelRef,
     ents: Vec<(i64, EntityRef)>,
+    /// The living thing behind each: a dragon's parts are one dragon.
+    cores: Vec<(i64, EntityRef)>,
     owner: Option<EntityRef>,
     owner_pos: Option<[f64; 3]>,
 }
 
+/// The dragon that `part` is of.
+fn dragon_of(dragons: &[EntityRef], host: &dyn ServerHost, part: EntityRef) -> Option<EntityRef> {
+    dragons.iter().copied().find(|d| d.parts(host).is_some_and(|all| all.contains(&part)))
+}
+
 impl Shared<'_> {
+    fn core(&self, id: i64) -> Option<EntityRef> {
+        self.cores.iter().find(|(eid, _)| *eid == id).map(|(_, e)| *e)
+    }
     fn entity(&self, id: i64) -> Option<EntityRef> {
         if id == OWNER_ENTITY_ID {
             self.owner
@@ -1678,6 +1649,8 @@ impl BlockClipWorld for Clip<'_, '_> {
                 .block_state(&**host, hit.block)
                 .and_then(|st| host.block_state_string(st))
                 .unwrap_or_default();
+            let name = crate::ballistics::raycast::strip_block_properties(&block_id);
+            let passes = crate::interact::block_in(&**host, name, "tacz:bullet_ignore");
             let normal = match hit.face {
                 BlockFace::Down => [0.0, -1.0, 0.0],
                 BlockFace::Up => [0.0, 1.0, 0.0],
@@ -1694,6 +1667,7 @@ impl BlockClipWorld for Clip<'_, '_> {
                 hit_pos: hit.location,
                 normal,
                 distance_sq: d[0] * d[0] + d[1] * d[1] + d[2] * d[2],
+                passes,
             });
         }
         None
@@ -1709,7 +1683,7 @@ struct Damage<'a, 'b> {
 }
 impl DamageTargetBackend for Damage<'_, '_> {
     fn reset_damage_cooldown(&mut self, target_id: i64) {
-        if let Some(e) = self.shared.entity(target_id) {
+        if let Some(e) = self.shared.core(target_id) {
             let mut h = self.shared.host.borrow_mut();
             let _ = e.set_damage_cooldown_time(&mut **h, 0);
             let _ = e.set_invulnerable_time(&mut **h, 0);
@@ -1858,8 +1832,8 @@ impl DamageTargetBackend for Damage<'_, '_> {
         ok
     }
     fn is_entity_dead(&self, target_id: i64) -> bool {
-        let Some(e) = self.shared.entity(target_id) else {
-            return true;
+        let Some(e) = self.shared.core(target_id) else {
+            return false;
         };
         let h = self.shared.host.borrow();
         h.living(e)
@@ -1888,8 +1862,10 @@ fn explosion_effects(host: &mut dyn ServerHost, level: LevelRef, at: [f64; 3]) {
     }
     let _ = level.play_sound(host, "minecraft:entity.generic.explode", at, SoundSource::Blocks, 4.0, 0.7);
     if let Some(&key) = EXPLOSION_PARTICLE.get() {
-        let _ = level.send_particles(host, &ParticleOptions::simple(key), None, at, [0.0; 3], 0.0, 1);
+        let _ = level.send_particles_forced(host, &ParticleOptions::simple(key), None, at, [0.0; 3], 0.0, 1);
     }
+    let context = mod_api::GameEventContext::default();
+    let _ = level.game_event(host, "minecraft:explode", at, context);
 }
 
 struct Explosion<'a, 'b> {
@@ -2057,7 +2033,6 @@ impl TaczRuntime {
         cr.fx_pending_shot = true;
         cr.muzzle_flash_until_ms = now + 50;
         cr.muzzle_light_until_ms = now + 55;
-        let mut shown = None;
         if let Some(gd) = store.get_gun_data(gun) {
             let gun_id = gun.clone();
             let ads = cr.aim_progress;
@@ -2091,97 +2066,6 @@ impl TaczRuntime {
             let (pitch, yaw) =
                 (of(shot.as_ref().map(|c| &c.recoil_pitch)), of(shot.as_ref().map(|c| &c.recoil_yaw)));
             cr.recoil.fire(gd, pitch, yaw);
-            shown = shot;
-        }
-        if let Some(player) = host.local_player() {
-            let e = player.entity();
-            if let (Some(pos), Some(rot)) = (e.position(host), e.rotation(host)) {
-                let eye = e.eye_height(host).unwrap_or(1.62);
-                let origin = [pos[0], pos[1] + eye, pos[2]];
-                let yaw = (rot[0] as f64).to_radians();
-                let pitch = (rot[1] as f64).to_radians();
-                let fwd = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
-                let right = [-yaw.cos(), 0.0, -yaw.sin()];
-                // up = right x forward (flipped to point skyward)
-                let mut up = [
-                    right[1] * fwd[2] - right[2] * fwd[1],
-                    right[2] * fwd[0] - right[0] * fwd[2],
-                    right[0] * fwd[1] - right[1] * fwd[0],
-                ];
-                if up[1] < 0.0 {
-                    up = [-up[0], -up[1], -up[2]];
-                }
-                let comb = |a: f64, b: f64, c: f64| {
-                    [
-                        right[0] * a + up[0] * b + fwd[0] * c,
-                        right[1] * a + up[1] * b + fwd[1] * c,
-                        right[2] * a + up[2] * b + fwd[2] * c,
-                    ]
-                };
-
-                // Gunpack data: tracer colour (gun override, then ammo) and shell look/ballistics.
-                let (gun_disp, ammo_disp) = Some(gun.clone())
-                    .map(|gid| {
-                        let gd = cr.assets.resolve_gun_display(&store, &gid).cloned();
-                        let ammo_disp = store
-                            .get_gun_data(&gid)
-                            .and_then(|g| store.ammo_index.get(&g.ammo))
-                            .and_then(|i| cr.assets.ammo_displays.get(&i.display).cloned());
-                        (gd, ammo_disp)
-                    })
-                    .unwrap_or((None, None));
-                let parse_rgb = |t: &str| u32::from_str_radix(t.trim_start_matches('#'), 16).ok();
-                let tracer_rgb = gun_disp
-                    .as_ref()
-                    .and_then(|d| d.ammo.as_ref())
-                    .and_then(|a| a.tracer_color.as_deref())
-                    .and_then(parse_rgb)
-                    .or_else(|| {
-                        ammo_disp
-                            .as_ref()
-                            .and_then(|a| a.tracer_color.as_deref())
-                            .and_then(parse_rgb)
-                    })
-                    .unwrap_or(0xFFCC66);
-
-                let gun_data_opt = Some(gun.clone())
-                    .and_then(|gid| store.get_gun_data(&gid));
-                let should_spawn_tracer = crate::config::BULLET_TRACER.get()
-                    && gun_data_opt.is_some_and(|gd| {
-                        let interval = gd.bullet.tracer_count_interval;
-                        if interval < 0 {
-                            return false;
-                        }
-                        let mut any = false;
-                        for _ in 0..shown.as_ref().map_or(gd.bullet.bullet_amount.max(1), |c| c.bullet_amount) {
-                            let c = self.client_shoot_count.fetch_add(1, Ordering::Relaxed) + 1;
-                            if c % (interval as u64 + 1) == 0 {
-                                any = true;
-                            }
-                        }
-                        any
-                    });
-                if should_spawn_tracer {
-                    let muzzle = match cr.last_muzzle_view {
-                        Some(v) => comb(v[0] as f64, v[1] as f64, -(v[2] as f64)),
-                        None => comb(0.22, -0.14, 0.7),
-                    };
-                    let start = [origin[0] + muzzle[0], origin[1] + muzzle[1], origin[2] + muzzle[2]];
-                    let end = [
-                        origin[0] + fwd[0] * 48.0,
-                        origin[1] + fwd[1] * 48.0,
-                        origin[2] + fwd[2] * 48.0,
-                    ];
-                    let speed_bps = gun_data_opt
-                        .map(|gd| {
-                            let speed = shown.as_ref().map_or(gd.bullet.speed, |c| c.ammo_speed);
-                            f64::from(speed * crate::config::BULLET_SPEED.get())
-                        })
-                        .unwrap_or(160.0);
-                    let gravity = gun_data_opt.map(|gd| gd.bullet.gravity as f64).unwrap_or(0.0);
-                    cr.tracers.push_tacz(origin, start, end, tracer_rgb, speed_bps, gravity, 1.0, true);
-                }
-            }
         }
     }
 
@@ -2575,72 +2459,48 @@ impl NetworkPacketDispatcher for TaczRuntime {
         }
     }
 
-    fn on_s2c_bullet_hit_block(
-        &self,
-        _host: &mut dyn ClientHost,
-        msg: ServerMessageBulletHitBlock,
-    ) {
+    fn on_s2c_bullet_hit_block(&self, host: &mut dyn ClientHost, msg: ServerMessageBulletHitBlock) {
+        let store = self.store.load_full();
         if let Ok(mut cr) = self.client_render.lock() {
-            cr.tracers.clip_latest([msg.hit_x, msg.hit_y, msg.hit_z]);
-            let store = self.store.load_full();
-            let (hot_rgb, hole_enabled, cfgs) = {
-                let ammo_disp = ResourceId::parse(&msg.ammo_id)
-                    .ok()
-                    .and_then(|id| store.ammo_index.get(&id).map(|i| i.display.clone()))
-                    .and_then(|d| cr.assets.ammo_displays.get(&d));
-                let gun_disp = cr
-                    .last_held_gun
-                    .as_ref()
-                    .and_then(|gid| cr.assets.resolve_gun_display(&store, gid));
-                let hole_enabled = gun_disp
-                    .and_then(|g| g.ammo.as_ref()?.enable_bullet_hole)
-                    .or_else(|| ammo_disp.and_then(|a| a.enable_bullet_hole))
-                    .unwrap_or(true);
-                let tracer_hex = gun_disp
-                    .and_then(|g| g.ammo.as_ref()?.tracer_color.as_deref())
-                    .or_else(|| ammo_disp.and_then(|a| a.tracer_color.as_deref()));
-                let hot_rgb = tracer_hex
-                    .and_then(|c| u32::from_str_radix(c.trim_start_matches('#'), 16).ok())
-                    .map(|tr| {
-                        // Blend tracer color with glowing hot red-orange so fresh impacts read as hot.
-                        let r = (((tr >> 16) & 0xFF).max(245)).min(255);
-                        let g = (((tr >> 8) & 0xFF) / 4).min(90);
-                        let b = ((tr & 0xFF) / 6).min(40);
-                        (r << 16) | (g << 8) | b
-                    })
-                    .unwrap_or(0xFF2E14);
-                let cfgs = ammo_disp
-                    .map(|a| a.hit_surface_particles.clone())
-                    .unwrap_or_default();
-                (hot_rgb, hole_enabled, cfgs)
-            };
-            if hole_enabled {
-                cr.bullet_holes
-                    .spawn_colored([msg.hit_x, msg.hit_y, msg.hit_z], msg.direction, hot_rgb);
-            }
-            if !crate::config::HIT_PARTICLES.get() {
-                return;
-            }
-            // Dust from the ammo display's `hit_surface_particles` (`HitSurfaceParticleSpawner` defaults).
-            let cfgs = if cfgs.is_empty() {
-                vec![crate::client_render::display_data::HitSurfaceParticle {
-                    name: "minecraft:cloud".into(),
-                    count: crate::client_render::shells_decals::DEFAULT_BLOCK_PARTICLE_COUNT as u32,
-                    life_time: 8.0,
-                    color: Some("#8A8175".into()),
-                    scale: 0.7,
-                    surface_offset: crate::client_render::shells_decals::DEFAULT_HIT_SURFACE_OFFSET,
-                    random_offset: crate::client_render::shells_decals::DEFAULT_HIT_RANDOM_OFFSET,
-                    normal_speed: crate::client_render::shells_decals::DEFAULT_BLOCK_NORMAL_SPEED,
-                    random_speed: crate::client_render::shells_decals::DEFAULT_BLOCK_RANDOM_SPEED,
-                    spread_angle: crate::client_render::shells_decals::DEFAULT_BLOCK_SPREAD_ANGLE_DEG,
-                }]
-            } else {
-                cfgs
-            };
-            for cfg in &cfgs {
-                cr.dust.spawn([msg.hit_x, msg.hit_y, msg.hit_z], msg.direction, cfg);
-            }
+            crate::client_render::hits::show(host, &mut cr, &store, &msg);
+        }
+    }
+
+    fn on_s2c_bullets(&self, host: &mut dyn ClientHost, msg: ServerMessageBullets) {
+        let store = self.store.load_full();
+        let (Ok(gun_id), Ok(ammo_id)) = (ResourceId::parse(&msg.gun_id), ResourceId::parse(&msg.ammo_id)) else {
+            return;
+        };
+        let Ok(mut cr) = self.client_render.lock() else { return };
+        let gun = cr.assets.resolve_gun_display(&store, &gun_id).cloned();
+        let ammo = store
+            .ammo_index
+            .get(&ammo_id)
+            .and_then(|i| cr.assets.ammo_displays.get(&i.display))
+            .cloned();
+        if !cr.flights.bodies.contains_key(&ammo_id) {
+            let body = ammo.as_ref().and_then(|a| crate::client_render::hits::body_of(&mut cr, a));
+            cr.flights.bodies.insert(ammo_id.clone(), body.map(Arc::new));
+        }
+        let rgb = crate::client_render::hits::tracer_colour(gun.as_deref(), ammo.as_ref());
+        let me = host.local_player().map(|p| p.entity());
+        let own = me.is_some_and(|e| e.id() as i32 == msg.shooter)
+            && host.camera_type() == mod_api::CameraType::FirstPerson;
+        // The barrel as the last frame drew it, turned from the view into the world.
+        let [x, y, z] = cr.last_muzzle_view.unwrap_or([0.22, -0.14, -0.7]).map(f64::from);
+        let rot = me.and_then(|e| e.rotation(host)).unwrap_or([0.0; 2]).map(|v| f64::from(v).to_radians());
+        let ((sy, cy), (sp, cp)) = (rot[0].sin_cos(), rot[1].sin_cos());
+        let ahead = [-sy * cp, -sp, cy * cp];
+        let right = [-cy, 0.0, -sy];
+        let up = [-sy * sp, cp, cy * sp];
+        let muzzle = std::array::from_fn(|i| right[i] * x + up[i] * y - ahead[i] * z);
+        let body = cr.flights.bodies[&ammo_id].clone();
+        cr.flights.fired(&msg, rgb.unwrap_or(0xFF_FFFF), own, muzzle, body.as_ref());
+    }
+
+    fn on_s2c_bullet_end(&self, _host: &mut dyn ClientHost, msg: ServerMessageBulletEnd) {
+        if let Ok(mut cr) = self.client_render.lock() {
+            cr.flights.ended(msg.bullet_id, [msg.x, msg.y, msg.z]);
         }
     }
 

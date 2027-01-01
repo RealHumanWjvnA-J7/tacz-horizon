@@ -4,10 +4,12 @@ use mod_api::BlockEntityDrawContext;
 
 use super::anim_fsm::GunAnimationStateContext;
 use super::animation::slerp_euler_zyx_deg;
-use super::bedrock_geo::{BakedBone, BakedGeoModel, BedrockUv, compute_face_uv, to_horizon_pos};
-use super::mounted::{Mounted, bone_override, mount_bone, scope_view};
+use super::bedrock_geo::{BakedBone, BakedGeoModel, player_arm, to_horizon_pos};
+use super::mounted::{Mounted, scope_view};
+use super::parts::{Part, Seen};
 use super::sway::WeaponSwayOutput;
 use crate::gunpack::ResourceId;
+use crate::gunpack::item_data::AttachmentType;
 
 /// Converts a gunpack UV texture `ResourceId` (e.g. `tacz:gun/uv/ak47`) into
 /// the dynamic texture `Identifier` string registered under the `tacz` mod namespace.
@@ -150,65 +152,9 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-pub(crate) fn shell_bone_index(name: &str) -> Option<usize> {
-    let head = name.get(..5)?;
-    if !head.eq_ignore_ascii_case("shell") {
-        return None;
-    }
-    match &name[5..] {
-        "" => Some(0),
-        rest => rest.parse::<usize>().ok(),
-    }
-}
-
-/// Positioning helpers that are never drawn.
-const HIDDEN_BONES: &[&str] = &[
-    "camera", "views", "view", "idle_view", "iron_view", "scope_view", "refit_view", "positioning",
-    "fixed", "ground", "thirdperson_hand", "constraint", "stock_pos", "muzzle_pos", "scope_pos",
-    "grip_pos", "laser_pos",
-    // Uninstalled attachment/extended-mag bones are hidden by default (TaCZ conventions).
-    // Note: keep `extend_magazine` out of this list — it is a mesh child of `mag_extended_3`
-    // (e.g. M4A1) and is already hidden whenever its parent `mag_extended_3` is skipped.
-    "mag_extended_1", "mag_extended_2", "mag_extended_3", "mag_extended_4",
-    "mount", "sight_folded", "sight_folded2", "sight_folded3", "sight_folded_illuminated",
-    "iron_sight_folded", "handguard_tactical", "handguard_tac", "laser_adapter",
-    "oem_stock_heavy", "oem_stock_light", "ar_stock_adapter",
-];
-
-fn is_any(name: &str, list: &[&str]) -> bool {
-    list.iter().any(|n| name.eq_ignore_ascii_case(n))
-}
-
 fn ends_with_ignore_case(name: &str, suffix: &str) -> bool {
     let (n, s) = (name.as_bytes(), suffix.as_bytes());
     n.len() >= s.len() && n[n.len() - s.len()..].eq_ignore_ascii_case(s)
-}
-
-pub(crate) fn should_skip_bone(
-    name: &str,
-    muzzle_flash_active: bool,
-    ammo_count: u32,
-    show_additional_mag: bool,
-) -> bool {
-    should_skip_bone_with_chamber(name, muzzle_flash_active, ammo_count, ammo_count > 0, show_additional_mag)
-}
-
-pub(crate) fn should_skip_bone_with_chamber(
-    name: &str,
-    muzzle_flash_active: bool,
-    ammo_count: u32,
-    has_bullet_in_barrel: bool,
-    show_additional_mag: bool,
-) -> bool {
-    shell_bone_index(name).is_some()
-        || is_any(name, HIDDEN_BONES)
-        || (name.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("refit_"))
-            && ends_with_ignore_case(name, "_view"))
-        || (!muzzle_flash_active && name.eq_ignore_ascii_case("muzzle_flash"))
-        || (!has_bullet_in_barrel && name.eq_ignore_ascii_case("bullet_in_barrel"))
-        || (ammo_count == 0
-            && is_any(name, &["bullet_in_mag", "bullet_chain", "bullet", "bullet2"]))
-        || (!show_additional_mag && name.eq_ignore_ascii_case("additional_magazine"))
 }
 
 /// Boosts packed block light during the ~55 ms muzzle flash window (1:1 with TaCZ
@@ -233,345 +179,270 @@ fn fullbright_like(orig: u32) -> u32 {
     if orig > 0xFFFF { 0x00F0_00F0 } else { 0xF0F0 }
 }
 
-/// Renders a static clone of the `magazine` bone subtree (matching TaCZ
-/// `BedrockGunModel.renderAdditionalMagazine`) inside `additional_magazine`'s animated pose.
-fn draw_mag_clone_recursive(
-    draw: &mut TrackedDraw<'_>,
-    model: &BakedGeoModel,
-    bone_idx: usize,
-    ammo_count: u32,
-    gun_sprite: &str,
-    gun_tint: u32,
-) {
-    let bone = &model.bones[bone_idx];
-    if should_skip_bone(&bone.name, false, ammo_count, true) {
-        return;
-    }
-    let pivot_blk = to_horizon_pos(bone.pivot);
-    let [bx, by, bz] = bone.bind_rotation;
-    let has_rot = bx.abs() > 1e-4 || by.abs() > 1e-4 || bz.abs() > 1e-4;
-    if has_rot {
-        draw.push();
-        if bz.abs() > 1e-4 {
-            draw.rotate_about([0.0, 0.0, 1.0], bz, pivot_blk);
+/// What one picture of a gun is drawn with.
+struct Look<'a> {
+    model: &'a BakedGeoModel,
+    anim: &'a GunAnimationStateContext,
+    ads: f32,
+    seen: Seen<'a>,
+    /// The old kind of muzzle flash, drawn on the muzzle itself.
+    flash: bool,
+    flash_sprite: &'a str,
+    flash_real: Option<f32>,
+    sprite: &'a str,
+    tint: u32,
+    arm: Option<(&'a str, bool)>,
+    text_show: Option<&'a std::collections::HashMap<String, crate::client_render::display_data::TextShowEntry>>,
+}
+
+/// Turns what comes next as the bone's own rotation does.
+fn bind(draw: &mut TrackedDraw<'_>, [x, y, z]: [f32; 3], pivot: [f32; 3]) {
+    for (axis, angle) in [([0.0, 0.0, 1.0], z), ([0.0, 1.0, 0.0], -y), ([1.0, 0.0, 0.0], -x)] {
+        if angle.abs() > 1e-4 {
+            draw.rotate_about(axis, angle, pivot);
         }
-        if by.abs() > 1e-4 {
-            draw.rotate_about([0.0, 1.0, 0.0], -by, pivot_blk);
-        }
-        if bx.abs() > 1e-4 {
-            draw.rotate_about([1.0, 0.0, 0.0], -bx, pivot_blk);
-        }
-    }
-    let _ = draw.bone_faces(bone, gun_sprite, gun_tint, false);
-    for &child_idx in &bone.children {
-        draw_mag_clone_recursive(draw, model, child_idx, ammo_count, gun_sprite, gun_tint);
-    }
-    if has_rot {
-        draw.pop();
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_bone_recursive(
-    draw: &mut TrackedDraw<'_>,
-    muzzle_out: &mut FpMarks,
-    model: &BakedGeoModel,
-    bone_idx: usize,
-    anim: &GunAnimationStateContext,
-    ads: f32,
-    muzzle_flash_active: bool,
-    ammo_count: u32,
-    show_additional_mag: bool,
-    gun_sprite: &str,
-    gun_tint: u32,
-    hand_sprite: Option<(&str, bool)>,
-    flash_sprite: &str,
-    flash_real: Option<f32>,
-    mounted: &[Mounted],
-    text_show: Option<&std::collections::HashMap<String, crate::client_render::display_data::TextShowEntry>>,
-) {
-    let bone = &model.bones[bone_idx];
-    let skip = match bone_override(&bone.name, mounted) {
-        Some(shown) => !shown,
-        None => should_skip_bone_with_chamber(
-            &bone.name,
-            muzzle_flash_active,
-            ammo_count,
-            anim.env.bullet_in_barrel,
-            show_additional_mag,
-        ),
-    };
-    let attached = mounted
-        .iter()
-        .find(|m| bone.name.eq_ignore_ascii_case(mount_bone(m.kind)))
-        .and_then(|m| m.model.as_ref());
-    let is_muzzle = bone.name.eq_ignore_ascii_case("muzzle_flash");
-    let shell_idx = shell_bone_index(&bone.name);
-    if skip && !is_muzzle && shell_idx.is_none() && attached.is_none() {
+/// `BedrockPart.render` and `FunctionalBedrockPart.render`.
+fn draw_bone(draw: &mut TrackedDraw<'_>, marks: &mut FpMarks, look: &Look<'_>, bone_idx: usize) {
+    let bone = &look.model.bones[bone_idx];
+    let parent = bone.parent_idx.map(|p| look.model.bones[p].name.as_str());
+    let part = look.seen.part(&bone.name, parent);
+    if part == Part::Hidden {
         return;
     }
-
-    let tf = anim.sample_bone_idx_with_ads_constraint(bone_idx, &bone.name, ads);
-    if tf.scale[0].abs() < 1e-4 || tf.scale[1].abs() < 1e-4 || tf.scale[2].abs() < 1e-4 {
+    let tf = look.anim.sample_bone_idx_with_ads_constraint(bone_idx, &bone.name, look.ads);
+    if tf.scale.iter().any(|s| s.abs() < 1e-4) {
         return;
     }
-
-    let pivot_blk = to_horizon_pos(bone.pivot);
-
+    let pivot = to_horizon_pos(bone.pivot);
     draw.push();
-
-    // Animated bone translation in Bedrock texels -> Horizon blocks
-    if tf.position != [0.0, 0.0, 0.0] {
+    if tf.position != [0.0; 3] {
         draw.translate(to_horizon_pos(tf.position));
     }
-
-    // Bind rotation first, then animated rotation around the bone's pivot (1:1 with TaCZ
-    // `BedrockPart.translateAndRotateAndScale`: bind Z->Y->X, then additionalQuaternion Z->Y->X).
-    let [bx, by, bz] = bone.bind_rotation;
-    if bz.abs() > 1e-4 {
-        draw.rotate_about([0.0, 0.0, 1.0], bz, pivot_blk);
-    }
-    if by.abs() > 1e-4 {
-        draw.rotate_about([0.0, 1.0, 0.0], -by, pivot_blk);
-    }
-    if bx.abs() > 1e-4 {
-        draw.rotate_about([1.0, 0.0, 0.0], -bx, pivot_blk);
-    }
-    let [tx, ty, tz] = tf.rotation;
-    if tz.abs() > 1e-4 {
-        draw.rotate_about([0.0, 0.0, 1.0], tz, pivot_blk);
-    }
-    if ty.abs() > 1e-4 {
-        draw.rotate_about([0.0, 1.0, 0.0], -ty, pivot_blk);
-    }
-    if tx.abs() > 1e-4 {
-        draw.rotate_about([1.0, 0.0, 0.0], -tx, pivot_blk);
-    }
-
-    // Animated scale around the bone's pivot
-    if tf.scale != [1.0, 1.0, 1.0] {
-        draw.translate(pivot_blk);
+    bind(draw, bone.bind_rotation, pivot);
+    bind(draw, tf.rotation, pivot);
+    if tf.scale != [1.0; 3] {
+        draw.translate(pivot);
         draw.scale(tf.scale);
-        draw.translate([-pivot_blk[0], -pivot_blk[1], -pivot_blk[2]]);
+        draw.translate(pivot.map(|v| -v));
     }
-
-    if is_muzzle {
-        let out: f32 = mounted.iter().map(|m| m.flash_out).sum();
-        let [x, y, z] = pivot_blk;
-        muzzle_out.muzzle = Some(draw.m.point([x, y, z - out]));
+    // What glows makes what hangs on it glow.
+    let dark = ends_with_ignore_case(&bone.name, "_illuminated").then(|| draw.draw.light());
+    if let Some(light) = dark {
+        draw.draw.set_light(fullbright_like(light));
     }
-    if let Some(sidx) = shell_idx {
-        let p = draw.m.point(pivot_blk);
-        if sidx == 0 {
-            muzzle_out.shell = Some(p);
+    match part {
+        Part::Hidden => {}
+        Part::Place(kind) => {
+            if let Some(on) = look.seen.mounted.iter().find(|m| m.kind == kind) {
+                draw_mounted(draw, marks, look, on, pivot);
+            }
         }
-        let pose = draw.m.mul(Mat::translation(pivot_blk)).0;
-        if muzzle_out.shell_poses.len() <= sidx {
-            muzzle_out.shell_poses.resize(sidx + 1, None);
+        Part::Hand { left } => {
+            if let Some((skin, slim)) = look.arm {
+                draw_arm(draw, pivot, skin, slim, left, look.tint);
+            }
         }
-        muzzle_out.shell_poses[sidx] = Some(pose);
-    }
-    if skip {
-        if let Some((attachment, sprite)) = attached {
-            // Attachment models are authored around their mount point.
-            draw.push();
-            draw.translate(pivot_blk);
-            let mount_entry = mounted
-                .iter()
-                .find(|m| bone.name.eq_ignore_ascii_case(mount_bone(m.kind)));
-            if let Some(m) = mount_entry
-                && m.adapter_y_offset.abs() > 1e-5
+        Part::Flash => {
+            let out: f32 = look.seen.mounted.iter().map(|m| m.flash_out).sum();
+            marks.muzzle = Some(draw.m.point([pivot[0], pivot[1], pivot[2] - out]));
+            if look.flash {
+                draw_flash(draw, look, pivot);
+            }
+        }
+        Part::Shell(n) => {
+            if n == 0 {
+                marks.shell = Some(draw.m.point(pivot));
+            }
+            if marks.shell_poses.len() <= n {
+                marks.shell_poses.resize(n + 1, None);
+            }
+            marks.shell_poses[n] = Some(draw.m.mul(Mat::translation(pivot)).0);
+        }
+        Part::Seen | Part::SecondMagazine => {
+            if bone.name == "scope_pos"
+                && let Some(on) = look.seen.mounted.iter().find(|m| m.kind == AttachmentType::Scope)
             {
-                draw.translate([0.0, m.adapter_y_offset, 0.0]);
+                draw_mounted(draw, marks, look, on, pivot);
             }
-            let beam = mount_entry.and_then(|m| m.beam);
-            let pip_active = super::pip_scope::is_pip_enabled()
-                && mount_entry.is_some_and(|m| m.lens_shade.is_some());
-            // Single synchronized threshold (matches TaCZ `ads > 0.88`) so opaque `ocular` glass
-            // and the PiP lens swap cleanly on the same frame with zero ghosting over the rifle.
-            let aiming = ads >= 0.88;
-            // Capture the active magnifying scope's lens circle straight from `draw.m` (O(1),
-            // zero extra bone walk) so `hand_drawn` can composite the GPU PiP target + reticle.
-            if aiming
-                && pip_active
-                && let Some(m) = mount_entry
-                && let Some((mid, half)) = m.lens_shade
+            let _ = draw.bone_faces(bone, look.sprite, look.tint, false);
+            if let Some(entry) = look.text_show.and_then(|t| t.get(&bone.name)) {
+                draw_text(draw, entry, look.seen.ammo, pivot);
+            }
+            for &child in &bone.children {
+                draw_bone(draw, marks, look, child);
+            }
+            if part == Part::SecondMagazine
+                && let Some(mag) = look.model.magazine_bone_idx
             {
-                let p_mid = draw.m.point(mid);
-                let p_edge = draw.m.point([mid[0] + half, mid[1], mid[2]]);
-                if p_mid[2] < -1e-4 && p_edge[2] < -1e-4 {
-                    let c = [p_mid[0] / -p_mid[2], p_mid[1] / -p_mid[2]];
-                    let e = [p_edge[0] / -p_edge[2], p_edge[1] / -p_edge[2]];
-                    let radius_ratio = (e[0] - c[0]).hypot(e[1] - c[1]) * 1.00;
-                    if radius_ratio > 1e-4 {
-                        muzzle_out.pip_lens = Some(super::pip_scope::PipLensCapture {
-                            center_ratio: c,
-                            radius_ratio,
-                            lens_center_view: p_mid,
-                            lens_edge_view: p_edge,
-                            scope_mat: draw.m.0,
-                        });
-                    }
-                }
-            }
-            let skip_pip_reticle = pip_active && aiming;
-            for &root in &attachment.root_bones {
-                draw_attachment_recursive(
-                    draw,
-                    attachment,
-                    root,
-                    sprite,
-                    gun_tint,
-                    aiming,
-                    beam,
-                    skip_pip_reticle,
-                );
-            }
-            if aiming && !pip_active {
-                for face in attachment.bones.iter().flat_map(|b| &b.faces) {
-                    if face.dir == super::reticle::LENS_SHADE {
-                        let thermal = mounted.iter().any(|m| m.thermal);
-                        let glass = if thermal { super::THERMAL_SPRITE } else { super::LENS_SPRITE };
-                        let _ = draw.quad(glass, face.corners, face.uv, 0xFFFFFF);
-                    }
-                }
-            }
-            draw.pop();
-        }
-        draw.pop();
-        return;
-    }
-
-    let is_hand_mesh = bone.name.eq_ignore_ascii_case("lefthand_pos")
-        || bone.name.eq_ignore_ascii_case("righthand_pos");
-    let is_additional_mag = bone.name.eq_ignore_ascii_case("additional_magazine");
-    let is_illuminated = ends_with_ignore_case(&bone.name, "_illuminated");
-
-    if bone.name.eq_ignore_ascii_case("muzzle_flash") && muzzle_flash_active {
-        let saved = draw.draw.light();
-        draw.draw.set_light(fullbright_like(saved));
-        let [px, py, pz] = pivot_blk;
-        let r = match flash_real {
-            Some(scale) => 0.6 * scale,
-            None => 0.08,
-        };
-        let q1 = [
-            [px - r, py + r, pz],
-            [px - r, py - r, pz],
-            [px + r, py - r, pz],
-            [px + r, py + r, pz],
-        ];
-        if flash_real.is_some() {
-            // Real gunpack flash texture: one camera-facing quad, untinted.
-            let _ = draw.quad(flash_sprite, q1, [0.0, 0.0, 16.0, 16.0], 0xFFFFFF);
-        } else {
-            let q2 = [
-                [px, py + r, pz - r],
-                [px, py - r, pz - r],
-                [px, py - r, pz + r],
-                [px, py + r, pz + r],
-            ];
-            let _ = draw.quad(flash_sprite, q1, [0.0, 0.0, 16.0, 16.0], 0xFFEE88);
-            let _ = draw.quad(flash_sprite, q2, [0.0, 0.0, 16.0, 16.0], 0xFFEE88);
-        }
-        draw.draw.set_light(saved);
-    } else if is_hand_mesh {
-        if let Some((skin, slim)) = hand_sprite {
-            let left = bone.name.eq_ignore_ascii_case("lefthand_pos");
-            draw_arm(draw, bone, skin, slim, left, gun_tint);
-        }
-    } else {
-        let saved = if is_illuminated {
-            let l = draw.draw.light();
-            draw.draw.set_light(fullbright_like(l));
-            Some(l)
-        } else {
-            None
-        };
-        let tint = if is_illuminated { 0xFFFFFF } else { gun_tint };
-        let _ = draw.bone_faces(bone, gun_sprite, tint, false);
-        if let Some(l) = saved {
-            draw.draw.set_light(l);
-        }
-        if let Some(map) = text_show
-            && let Some(entry) = map.get(&bone.name)
-        {
-            let label = entry.format_label(ammo_count, None);
-            if !label.trim().is_empty() {
-                let text_val = mod_api::Text::literal(label);
-                let s = (entry.scale.max(0.1)) / 64.0;
-                let glowing = entry.light.unwrap_or(0) >= 15;
-                let prev_l = if let Some(light_lv) = entry.light
-                    && !glowing
-                {
-                    let cur = draw.draw.light();
-                    let b16 = (u32::from(light_lv.min(15)) * 16) << 8;
-                    draw.draw.set_light((cur & 0x00FF) | b16);
-                    Some(cur)
-                } else {
-                    None
-                };
+                // The gun's own magazine once more, here (`renderAdditionalMagazine`).
+                let mag = &look.model.bones[mag];
+                let at = to_horizon_pos(mag.pivot);
                 draw.push();
-                draw.translate(pivot_blk);
-                draw.scale([s, -s, s]);
-                let w = draw.draw.text_width(&text_val).unwrap_or(0.0);
-                // Match `TextShowRender.java:64-68, 73` (`y = -9 / 2.0 = -4.5`, CENTER/RIGHT/LEFT align).
-                let ax = match entry.align.as_deref() {
-                    Some("right") => -w,
-                    Some("left") => 0.0,
-                    _ => -w * 0.5,
-                };
-                let _ = draw.draw.text(&text_val, [ax, -4.5], entry.color_rgb(), entry.shadow || glowing, None);
-                draw.pop();
-                if let Some(cur) = prev_l {
-                    draw.draw.set_light(cur);
+                draw.translate(std::array::from_fn(|i| pivot[i] - at[i]));
+                let _ = draw.bone_faces(mag, look.sprite, look.tint, false);
+                for &child in &mag.children {
+                    draw_bone(draw, marks, look, child);
                 }
+                draw.pop();
             }
         }
-        if is_additional_mag
-            && let Some(mag_idx) = model.magazine_bone_idx
-        {
-            // TaCZ `BedrockGunModel$1.render`: render `magazine`'s geometry inside
-            // `additional_magazine`'s transform during reload/inspect so dual-mag swaps work.
-            let mag_piv = to_horizon_pos(model.bones[mag_idx].pivot);
-            let delta = [
-                pivot_blk[0] - mag_piv[0],
-                pivot_blk[1] - mag_piv[1],
-                pivot_blk[2] - mag_piv[2],
-            ];
-            draw.push();
-            if delta[0].abs() > 1e-5 || delta[1].abs() > 1e-5 || delta[2].abs() > 1e-5 {
-                draw.translate(delta);
-            }
-            draw_mag_clone_recursive(draw, model, mag_idx, ammo_count, gun_sprite, gun_tint);
-            draw.pop();
-        }
     }
-
-    for &child_idx in &bone.children {
-        draw_bone_recursive(
-            draw,
-            muzzle_out,
-            model,
-            child_idx,
-            anim,
-            ads,
-            muzzle_flash_active,
-            ammo_count,
-            show_additional_mag,
-            gun_sprite,
-            gun_tint,
-            hand_sprite,
-            flash_sprite,
-            flash_real,
-            mounted,
-            text_show,
-        );
+    if let Some(light) = dark {
+        draw.draw.set_light(light);
     }
-
     draw.pop();
 }
 
+/// The muzzle flash as a picture on the muzzle.
+fn draw_flash(draw: &mut TrackedDraw<'_>, look: &Look<'_>, pivot_blk: [f32; 3]) {
+    let saved = draw.draw.light();
+    draw.draw.set_light(fullbright_like(saved));
+    let [px, py, pz] = pivot_blk;
+    let r = match look.flash_real {
+        Some(scale) => 0.6 * scale,
+        None => 0.08,
+    };
+    let q1 = [
+        [px - r, py + r, pz],
+        [px - r, py - r, pz],
+        [px + r, py - r, pz],
+        [px + r, py + r, pz],
+    ];
+    if look.flash_real.is_some() {
+        // Real gunpack flash texture: one camera-facing quad, untinted.
+        let _ = draw.quad(look.flash_sprite, q1, [0.0, 0.0, 16.0, 16.0], 0xFFFFFF);
+    } else {
+        let q2 = [
+            [px, py + r, pz - r],
+            [px, py - r, pz - r],
+            [px, py - r, pz + r],
+            [px, py + r, pz + r],
+        ];
+        let _ = draw.quad(look.flash_sprite, q1, [0.0, 0.0, 16.0, 16.0], 0xFFEE88);
+        let _ = draw.quad(look.flash_sprite, q2, [0.0, 0.0, 16.0, 16.0], 0xFFEE88);
+    }
+    draw.draw.set_light(saved);
+}
+
+/// Words a gun shows, such as its rounds (`TextShowRender`).
+fn draw_text(
+    draw: &mut TrackedDraw<'_>,
+    entry: &crate::client_render::display_data::TextShowEntry,
+    ammo: u32,
+    pivot_blk: [f32; 3],
+) {
+    let label = entry.format_label(ammo, None);
+    if !label.trim().is_empty() {
+        let text_val = mod_api::Text::literal(label);
+        let s = (entry.scale.max(0.1)) / 64.0;
+        let glowing = entry.light.unwrap_or(0) >= 15;
+        let prev_l = if let Some(light_lv) = entry.light
+            && !glowing
+        {
+            let cur = draw.draw.light();
+            let b16 = (u32::from(light_lv.min(15)) * 16) << 8;
+            draw.draw.set_light((cur & 0x00FF) | b16);
+            Some(cur)
+        } else {
+            None
+        };
+        draw.push();
+        draw.translate(pivot_blk);
+        draw.scale([s, -s, s]);
+        let w = draw.draw.text_width(&text_val).unwrap_or(0.0);
+        // Match `TextShowRender.java:64-68, 73` (`y = -9 / 2.0 = -4.5`, CENTER/RIGHT/LEFT align).
+        let ax = match entry.align.as_deref() {
+            Some("right") => -w,
+            Some("left") => 0.0,
+            _ => -w * 0.5,
+        };
+        let _ = draw.draw.text(&text_val, [ax, -4.5], entry.color_rgb(), entry.shadow || glowing, None);
+        draw.pop();
+        if let Some(cur) = prev_l {
+            draw.draw.set_light(cur);
+        }
+    }
+}
+
+/// An attachment on the gun, at the bone that holds it.
+fn draw_mounted(
+    draw: &mut TrackedDraw<'_>,
+    marks: &mut FpMarks,
+    look: &Look<'_>,
+    on: &Mounted,
+    pivot_blk: [f32; 3],
+) {
+    let Some((attachment, sprite)) = &on.model else {
+        return;
+    };
+    // Attachment models are authored around their mount point.
+    draw.push();
+    draw.translate(pivot_blk);
+    let mount_entry = Some(on);
+    if let Some(m) = mount_entry
+        && m.adapter_y_offset.abs() > 1e-5
+    {
+        draw.translate([0.0, m.adapter_y_offset, 0.0]);
+    }
+    let beam = mount_entry.and_then(|m| m.beam);
+    let pip_active = super::pip_scope::is_pip_enabled()
+        && mount_entry.is_some_and(|m| m.lens_shade.is_some());
+    // Single synchronized threshold (matches TaCZ `ads > 0.88`) so opaque `ocular` glass
+    // and the PiP lens swap cleanly on the same frame with zero ghosting over the rifle.
+    let aiming = look.ads >= 0.88;
+    // Capture the active magnifying scope's lens circle straight from `draw.m` (O(1),
+    // zero extra bone walk) so `hand_drawn` can composite the GPU PiP target + reticle.
+    if aiming
+        && pip_active
+        && let Some(m) = mount_entry
+        && let Some((mid, half)) = m.lens_shade
+    {
+        let p_mid = draw.m.point(mid);
+        let p_edge = draw.m.point([mid[0] + half, mid[1], mid[2]]);
+        if p_mid[2] < -1e-4 && p_edge[2] < -1e-4 {
+            let c = [p_mid[0] / -p_mid[2], p_mid[1] / -p_mid[2]];
+            let e = [p_edge[0] / -p_edge[2], p_edge[1] / -p_edge[2]];
+            let radius_ratio = (e[0] - c[0]).hypot(e[1] - c[1]) * 1.00;
+            if radius_ratio > 1e-4 {
+                marks.pip_lens = Some(super::pip_scope::PipLensCapture {
+                    center_ratio: c,
+                    radius_ratio,
+                    lens_center_view: p_mid,
+                    lens_edge_view: p_edge,
+                    scope_mat: draw.m.0,
+                });
+            }
+        }
+    }
+    let skip_pip_reticle = pip_active && aiming;
+    for &root in &attachment.root_bones {
+        draw_attachment_recursive(
+            draw,
+            attachment,
+            root,
+            sprite,
+            look.tint,
+            aiming,
+            beam,
+            skip_pip_reticle,
+        );
+    }
+    if aiming && !pip_active {
+        for face in attachment.bones.iter().flat_map(|b| &b.faces) {
+            if face.dir == super::reticle::LENS_SHADE {
+                let thermal = on.thermal;
+                let glass = if thermal { super::THERMAL_SPRITE } else { super::LENS_SPRITE };
+                let _ = draw.quad(glass, face.corners, face.uv, 0xFFFFFF);
+            }
+        }
+    }
+    draw.pop();
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_attachment_recursive(
     draw: &mut TrackedDraw<'_>,
     model: &BakedGeoModel,
@@ -659,88 +530,22 @@ fn draw_laser(draw: &mut TrackedDraw<'_>, [x, y, z]: [f32; 3], color: u32, lengt
     draw.draw.set_light(saved);
 }
 
-/// Draws a hand bone's placeholder cube as the player's arm: base skin layer plus the sleeve overlay
-/// using uniform vanilla `CubeDeformation(0.25)` (+0.25 texels along each face axis, no overhang).
-fn draw_arm(
-    draw: &mut TrackedDraw<'_>,
-    bone: &BakedBone,
-    skin: &str,
-    slim: bool,
-    left: bool,
-    tint: u32,
-) {
-    let width = if slim { 3.0 } else { 4.0 };
-    let (base, sleeve) = if left {
-        ([32.0, 48.0], [48.0, 48.0])
-    } else {
-        ([40.0, 16.0], [40.0, 32.0])
-    };
-    let mut min_p = [f32::INFINITY; 3];
-    let mut max_p = [f32::NEG_INFINITY; 3];
-    for face in &bone.faces {
-        for c in &face.corners {
-            for i in 0..3 {
-                min_p[i] = min_p[i].min(c[i]);
-                max_p[i] = max_p[i].max(c[i]);
-            }
-        }
+/// The player's arm at a hand bone, skin and sleeve.
+fn draw_arm(draw: &mut TrackedDraw<'_>, pivot: [f32; 3], skin: &str, slim: bool, left: bool, tint: u32) {
+    draw.push();
+    draw.translate(pivot);
+    for face in player_arm(left, slim).iter().flatten() {
+        // Plain pictures get no shade from the game; this is the one blocks have.
+        let shade = match face.dir {
+            "up" => 0.55f32,
+            "down" => 1.0,
+            "north" | "south" => 0.82,
+            _ => 0.68,
+        };
+        let part = |at: u32| ((((tint >> at) & 0xFF) as f32 * shade).round() as u32) << at;
+        let _ = draw.quad(skin, face.corners, face.uv, part(16) | part(8) | part(0));
     }
-    let centre = [
-        (min_p[0] + max_p[0]) * 0.5,
-        (min_p[1] + max_p[1]) * 0.5,
-        (min_p[2] + max_p[2]) * 0.5,
-    ];
-    // Uniform vanilla sleeve inflation: +0.25 texels (1/64 block) on each axis.
-    let deform_blk = 0.25 / 16.0;
-    for (origin, inflate_blk) in [(base, 0.0f32), (sleeve, deform_blk)] {
-        for face in &bone.faces {
-            // Standard skin box layout, with the gun hand's flipped orientation: the fist is at the
-            // grip and the sleeve runs back toward the camera.
-            let mapped = match face.dir {
-                "up" => "down",
-                "down" => "up",
-                "east" => "west",
-                "west" => "east",
-                other => other,
-            };
-            let Some(mut uv) = compute_face_uv(
-                &BedrockUv::Box(origin),
-                mapped,
-                [width, 12.0, 4.0],
-                false,
-                64.0,
-                64.0,
-            ) else {
-                continue;
-            };
-            if !matches!(face.dir, "up" | "down") {
-                uv.swap(1, 3);
-            }
-            let mut corners = face.corners;
-            if inflate_blk > 0.0 {
-                for c in &mut corners {
-                    for i in 0..3 {
-                        let sign = if c[i] >= centre[i] { 1.0 } else { -1.0 };
-                        c[i] += sign * inflate_blk;
-                    }
-                }
-            }
-            let shade = match face.dir {
-                "up" => 1.0f32,
-                "down" => 0.55,
-                "north" | "south" => 0.82,
-                "east" | "west" => 0.68,
-                _ => 1.0,
-            };
-            let face_tint = {
-                let r = ((((tint >> 16) & 0xFF) as f32) * shade).round() as u32;
-                let g = ((((tint >> 8) & 0xFF) as f32) * shade).round() as u32;
-                let b = (((tint & 0xFF) as f32) * shade).round() as u32;
-                (r.min(255) << 16) | (g.min(255) << 8) | b.min(255)
-            };
-            let _ = draw.quad(skin, corners, uv, face_tint);
-        }
-    }
+    draw.pop();
 }
 
 /// Positions and poses of marker bones found while drawing the first-person gun.
@@ -785,7 +590,7 @@ pub fn render_first_person_gun(
     sway: WeaponSwayOutput,
     muzzle_flash_active: bool,
     muzzle_light_intensity: f32,
-    ammo_count: u32,
+    (ammo, chambered): (u32, bool),
     arm_skin: Option<(&str, bool)>,
     flash_tex: Option<(&str, f32)>,
     fov_scale: f32,
@@ -957,36 +762,32 @@ pub fn render_first_person_gun(
         Some((name, scale)) => (name, Some(scale)),
         None => ("block/white_concrete", None),
     };
-    let hand_sprite = arm_skin;
-    let active_sprite = gun_sprite.unwrap_or("block/white_concrete");
-    // Match `BedrockGunModel.java:444`: `additional_magazine` visibility is driven by the
-    // animation channel itself, not gated to reload/inspect states.
-    let show_additional_mag = anim.has_bone_anim("additional_magazine");
+    let look = Look {
+        model,
+        anim,
+        ads,
+        seen: Seen {
+            mounted,
+            ammo,
+            chambered,
+            second_magazine: anim.has_bone_anim("additional_magazine"),
+        },
+        flash: muzzle_flash_active,
+        flash_sprite,
+        flash_real,
+        sprite: gun_sprite.unwrap_or("block/white_concrete"),
+        tint: gun_tint,
+        arm: arm_skin,
+        text_show,
+    };
 
     let mut tracked = TrackedDraw {
         draw: raw_draw,
         m: root_m,
         stack: &mut scratch.stack,
     };
-    for &root_idx in &model.root_bones {
-        draw_bone_recursive(
-            &mut tracked,
-            &mut muzzle,
-            model,
-            root_idx,
-            anim,
-            ads,
-            muzzle_flash_active,
-            ammo_count,
-            show_additional_mag,
-            active_sprite,
-            gun_tint,
-            hand_sprite,
-            flash_sprite,
-            flash_real,
-            mounted,
-            text_show,
-        );
+    for &root in &model.root_bones {
+        draw_bone(&mut tracked, &mut muzzle, &look, root);
     }
 
     tracked.draw.pop();

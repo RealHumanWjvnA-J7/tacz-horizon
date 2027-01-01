@@ -54,10 +54,13 @@ const AMMO: &str = "tacz.config.category.ammo";
 pub static HOLD_TO_AIM: Flag = Flag::new("hold_to_aim", true, KEYS);
 pub static AUTO_RELOAD: Flag = Flag::new("auto_reload", false, KEYS);
 pub static GUN_HUD: Flag = Flag::new("gun_hud_enable", true, RENDER);
+/// Shown unless the original's `DisableInteractHudText` is on.
+pub static INTERACT_HINT: Flag = Flag::new("interact_hint", true, RENDER);
 pub static KILL_AMOUNT_ENABLE: Flag = Flag::new("kill_amount_enable", true, RENDER);
 pub static MUZZLE_SMOKE: Flag = Flag::new("render_muzzle_smoke", true, RENDER);
 pub static BULLET_TRACER: Flag = Flag::new("first_person_bullet_tracer_enable", true, RENDER);
 pub static HIT_PARTICLES: Flag = Flag::new("hit_particle_enable", true, RENDER);
+pub static HIT_EXTRA_PARTICLES: Flag = Flag::new("hit_extra_particle_enable", true, RENDER);
 /// Original TaCZ `GunConfig.CreativePlayerConsumeAmmo` defaults to `true`: magazine depletes on
 /// shot while Creative reserve remains infinite on reload.
 pub static CREATIVE_CONSUMES_AMMO: Flag = Flag::new("creative_player_consume_ammo", true, GUN);
@@ -104,6 +107,9 @@ pub static HIT_MARKER_START: Number = Number::new("hit_market_start_position", 4
 /// Index into `CrosshairType::ALL` (0 = `empty`, 1 = `dot_1`, ..., 21 = `trident_2`).
 /// Original TaCZ 1.2.0 `RenderConfig.CROSSHAIR_TYPE` defaults to `DOT_1` (1).
 pub static CROSSHAIR_TYPE: Number = Number::new("crosshair_type", 1.0, 0.0, 21.0, 1.0, RENDER);
+/// How far off bullets' crumbs show.
+pub static HIT_PARTICLE_DISTANCE: Number =
+    Number::new("hit_particle_max_distance", 64.0, 0.0, 256.0, 8.0, RENDER);
 pub static KILL_AMOUNT_DURATION_SECOND: Number =
     Number::new("kill_amount_duration_second", 3.0, 0.5, 15.0, 0.5, RENDER);
 pub static DAMAGE_MULTIPLIER: Number = Number::new("damage_base_multiplier", 1.0, 0.0, 5.0, 0.1, GUN);
@@ -115,7 +121,8 @@ pub static BULLET_SPEED: Number = Number::new("global_speed_modifier", 2.0, 0.1,
 /// How far shots from the hip stray: 1 is the packs' own spread, 0 none. Aimed shots don't change.
 pub static HIP_SPREAD: Number = Number::new("hip_fire_spread", 1.0, 0.0, 2.0, 0.1, GUN);
 
-const FLAGS: [&Flag; 24] = [
+const FLAGS: [&Flag; 26] = [
+    &INTERACT_HINT, &HIT_EXTRA_PARTICLES,
     &HOLD_TO_AIM, &AUTO_RELOAD, &GUN_HUD, &KILL_AMOUNT_ENABLE, &MUZZLE_SMOKE, &BULLET_TRACER,
     &HIT_PARTICLES, &CREATIVE_CONSUMES_AMMO, &AUTO_DOWNLOAD_DEFAULT_PACK, &ENABLE_CRAWL,
     &DESTROY_GLASS, &DESTROY_BLOCKS, &EXPLOSIVE_AMMO_FIRE, &EXPLOSION_KNOCKBACK,
@@ -123,7 +130,8 @@ const FLAGS: [&Flag; 24] = [
     &IGNORE_TEAM_FRIENDLY_FIRE, &DEBUG_MODE, &OVERWRITE_PACK, &DEFAULT_TABLE_LIMIT,
     &SERVER_SHOOT_NETWORK_CHECK, &SERVER_SHOOT_COOLDOWN_CHECK,
 ];
-const NUMBERS: [&Number; 8] = [
+const NUMBERS: [&Number; 9] = [
+    &HIT_PARTICLE_DISTANCE,
     &HIT_MARKER_START, &CROSSHAIR_TYPE, &KILL_AMOUNT_DURATION_SECOND, &DAMAGE_MULTIPLIER,
     &HEADSHOT_MULTIPLIER, &ARMOR_IGNORE_MULTIPLIER, &BULLET_SPEED, &HIP_SPREAD,
 ];
@@ -133,12 +141,20 @@ pub fn register(r: &mut dyn Registrar) {
     // plain name: a key without a translation is shown as it stands.
     let label = |key: &str| match key {
         "hip_fire_spread" => "Hip-fire spread".to_owned(),
+        "interact_hint" => "Show the interact key".to_owned(),
+        "hit_extra_particle_enable" => "Extra hit particles".to_owned(),
+        "hit_particle_max_distance" => "Hit particle distance".to_owned(),
         _ => format!("tacz.config.{key}"),
     };
     let mut add = |spec: SettingSpec, key: &str, category: &str| {
         let tooltip = match key {
             "hip_fire_spread" => {
                 "How far shots stray when you aren't aiming: 1 is TaCZ's own, 0 is none".to_owned()
+            }
+            "hit_extra_particle_enable" => "The sparks and dust some ammo adds where it hits".to_owned(),
+            "hit_particle_max_distance" => "How far away, in blocks, hit particles still show".to_owned(),
+            "interact_hint" => {
+                "With a gun in hand, names the key that opens what you look at: doors, chests, levers".to_owned()
             }
             _ => format!("tacz.config.{key}.desc"),
         };

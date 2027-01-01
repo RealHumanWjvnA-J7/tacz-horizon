@@ -92,3 +92,15 @@ scripts' `modify_property`, `calcSpread` and `unload_ammo`, and the checks a gun
 Attachments keep their zoom and laser colour off the gun, crafted guns come empty with the attachments
 their recipe names, and guns and attachments have TaCZ's tooltips (`src/client_render/stats.rs`). The
 assets are unchanged.
+
+11. Changes in 0.6.0 (2027-01-01)
+---------------------------------
+Bullets and what they hit are ported anew from TaCZ's `entity`, `util` and `event.ammo`. Every player near
+sees bullets, rockets and grenades fly (`src/client_render/flights.rs`) and what they do to a wall
+(`src/client_render/hits.rs`). Blocks answer a bullet (`src/strike.rs`): bells, targets, dripleaves,
+amethyst, glass, pots. Bullets also hit boats, minecarts, pictures and the dragon's parts, and no longer
+lose sight of the wall behind leaves or a fence. The interact key and its hint (`src/interact.rs`) with
+TaCZ's lists as tags (`data/tacz/tags/`). Fixed: hitboxes of walking mobs stood where they had been when
+last shot at; cubes' tops and bottoms were turned round (`src/client_render/bedrock_geo.rs`); parts of
+guns were hidden that TaCZ shows, the shell in the hand of an M870 among them
+(`src/client_render/parts.rs`). The assets are unchanged.

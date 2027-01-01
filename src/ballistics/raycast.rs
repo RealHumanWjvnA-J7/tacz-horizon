@@ -12,35 +12,6 @@ pub const MAX_IGNORE_BLOCK_STEPS: usize = 64;
 /// Small forward epsilon nudging the ray origin past a skipped pass-through block hit.
 const BLOCK_SKIP_EPSILON: f64 = 1e-4;
 
-/// Default TaCZ `#tacz:bullet_ignore` block identifiers that kinetic projectiles pass through.
-pub const DEFAULT_BULLET_IGNORE_BLOCKS: &[&str] = &[
-    "minecraft:iron_bars",
-    "minecraft:chain",
-    "minecraft:cobweb",
-    "minecraft:vine",
-    "minecraft:glow_lichen",
-    "minecraft:scaffolding",
-    "minecraft:lily_pad",
-    "minecraft:sugar_cane",
-    "minecraft:short_grass",
-    "minecraft:tall_grass",
-    "minecraft:fern",
-    "minecraft:large_fern",
-    "minecraft:dead_bush",
-    "minecraft:seagrass",
-    "minecraft:tall_seagrass",
-    "minecraft:kelp",
-    "minecraft:kelp_plant",
-    "minecraft:torch",
-    "minecraft:wall_torch",
-    "minecraft:soul_torch",
-    "minecraft:soul_wall_torch",
-    "minecraft:redstone_torch",
-    "minecraft:redstone_wall_torch",
-    "minecraft:tripwire",
-    "minecraft:tripwire_hook",
-    "minecraft:light",
-];
 
 /// Strips `[prop=val,...]` blockstate properties from a serialized block id string.
 #[inline]
@@ -143,15 +114,10 @@ impl BulletIgnoreBlocks {
         }
     }
 
-    /// Creates a pass-through block set pre-populated with [`DEFAULT_BULLET_IGNORE_BLOCKS`]
-    /// and vanilla `bullet_ignore.json` tag patterns (`fences`, `fence_gates`, `leaves`).
+    /// What TaCZ's `bullet_ignore.json` names: iron bars, fences, fence gates and leaves.
     pub fn with_tacz_defaults() -> Self {
-        let ignored = DEFAULT_BULLET_IGNORE_BLOCKS
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
         Self {
-            ignored,
+            ignored: HashSet::new(),
             include_tag_defaults: true,
         }
     }
@@ -183,6 +149,8 @@ pub struct BlockRayHit {
     pub hit_pos: [f64; 3],
     pub normal: [f64; 3],
     pub distance_sq: f64,
+    /// The world's data packs let bullets through this block.
+    pub passes: bool,
 }
 
 /// Read-only world block-clipping interface abstracting `LevelsBackend::level_clip`.
@@ -201,6 +169,8 @@ pub struct RaycastEntityCandidate {
     pub velocity: [f64; 3],
     pub eye_height: Option<f64>,
     pub root_vehicle_id: Option<i64>,
+    /// It sits on or in something.
+    pub rides: bool,
     pub is_player: bool,
     pub is_crouching: bool,
     pub is_alive: bool,
@@ -242,6 +212,22 @@ pub struct BallisticTraceParams {
     pub pierce: u32,
     pub has_explosion: bool,
     pub hitbox_inflate: f64,
+    /// The shooter plays on the machine the world runs on.
+    pub here: bool,
+}
+
+/// How far from `at` to the end of a block's own space. A fence reaches higher than that; up there
+/// another block may begin, so it goes on in small steps.
+fn way_out(block: [i32; 3], at: [f64; 3], dir: [f64; 3]) -> f64 {
+    let lo = block.map(f64::from);
+    if (0..3).any(|i| at[i] < lo[i] - 1e-6 || at[i] > lo[i] + 1.0 + 1e-6) {
+        return 0.06;
+    }
+    (0..3)
+        .filter(|i| dir[*i].abs() > 1e-9)
+        .map(|i| ((if dir[i] > 0.0 { lo[i] + 1.0 } else { lo[i] }) - at[i]) / dir[i])
+        .fold(f64::INFINITY, f64::min)
+        .max(0.0)
 }
 
 /// Traces blocks along `[start, end]`, stepping past any block present in `ignore_blocks`.
@@ -268,7 +254,7 @@ pub fn clip_blocks_ignoring(
     let mut current_from = start;
     for _ in 0..MAX_IGNORE_BLOCK_STEPS {
         let hit = world.clip_block(current_from, end)?;
-        if !ignore_blocks.contains(&hit.block_id) {
+        if !hit.passes && !ignore_blocks.contains(&hit.block_id) {
             let dx = hit.hit_pos[0] - start[0];
             let dy = hit.hit_pos[1] - start[1];
             let dz = hit.hit_pos[2] - start[2];
@@ -278,12 +264,9 @@ pub fn clip_blocks_ignoring(
             });
         }
 
-        // Advance slightly past the ignored block's hit position towards `end`.
-        let next_from = [
-            hit.hit_pos[0] + dir[0] * BLOCK_SKIP_EPSILON,
-            hit.hit_pos[1] + dir[1] * BLOCK_SKIP_EPSILON,
-            hit.hit_pos[2] + dir[2] * BLOCK_SKIP_EPSILON,
-        ];
+        // On to where it leaves that block: from inside, the next look would only find it again.
+        let skip = way_out(hit.block_pos, hit.hit_pos, dir) + BLOCK_SKIP_EPSILON;
+        let next_from: [f64; 3] = std::array::from_fn(|i| hit.hit_pos[i] + dir[i] * skip);
         let traveled = ((next_from[0] - start[0]).powi(2)
             + (next_from[1] - start[1]).powi(2)
             + (next_from[2] - start[2]).powi(2))
@@ -344,22 +327,20 @@ pub fn trace_ballistic_step(
 
         // `EntityUtil.java:85`: call `HitboxHelper.getFixedBoundingBox` for ALL entities.
         let is_target = cand.entity_type.as_deref() == Some(crate::props::ENTITY_TARGET_MINECART_ID);
-        let resolved = hitbox_helper.resolve_hitbox(
-            cand.entity_id,
-            HitboxSnapshot {
-                pos: cand.pos,
-                bbox: cand.bbox,
-                velocity: cand.velocity,
-                is_player: cand.is_player,
-                is_crouching: cand.is_crouching,
-                on_vehicle_or_target: cand.root_vehicle_id.is_some() || is_target,
-            },
-            if cand.is_player {
-                params.shooter_ping_ms
-            } else {
-                0
-            },
-        );
+        let now = HitboxSnapshot {
+            pos: cand.pos,
+            bbox: cand.bbox,
+            velocity: cand.velocity,
+            is_player: cand.is_player,
+            is_crouching: cand.is_crouching,
+            on_vehicle_or_target: cand.rides || is_target,
+        };
+        let resolved = if params.here {
+            HitboxHelper::as_seen_here(now)
+        } else {
+            let ping = if cand.is_player { params.shooter_ping_ms } else { 0 };
+            hitbox_helper.resolve_hitbox(cand.entity_id, now, ping)
+        };
 
         let test_box = if params.hitbox_inflate > 0.0 {
             resolved.bbox.inflate(
@@ -513,17 +494,15 @@ mod tests {
             self.blocks
                 .iter()
                 .filter_map(|b| {
+                    // As the game: a ray that starts inside a block hits it there and then.
                     let hit = b.aabb.clip_ray(from, to)?;
-                    // Only count entry hits (avoid re-hitting a block whose interior `from` already nudged into if thin).
-                    if b.aabb.contains(from) {
-                        return None;
-                    }
                     Some(BlockRayHit {
                         block_pos: b.block_pos,
                         block_id: b.block_id.clone(),
                         hit_pos: hit.hit_pos,
                         normal: [0.0, 0.0, -1.0],
                         distance_sq: hit.distance_sq,
+                        passes: false,
                     })
                 })
                 .min_by(|a, b| a.distance_sq.total_cmp(&b.distance_sq))
@@ -540,6 +519,7 @@ mod tests {
             velocity: [0.0; 3],
             eye_height: Some(1.74),
             root_vehicle_id: vehicle,
+            rides: false,
             is_player: false,
             is_crouching: false,
             is_alive: true,
@@ -557,9 +537,9 @@ mod tests {
                     block_id: "minecraft:iron_bars".to_owned(),
                 },
                 SlabBlock {
-                    aabb: Aabb::new([-1.0, 64.0, 4.0], [1.0, 66.0, 4.1]),
-                    block_pos: [0, 65, 4],
-                    block_id: "minecraft:cobweb".to_owned(),
+                    aabb: Aabb::new([0.0, 65.0, 3.0], [1.0, 66.0, 4.0]),
+                    block_pos: [0, 65, 3],
+                    block_id: "minecraft:oak_leaves[distance=1]".to_owned(),
                 },
                 SlabBlock {
                     aabb: Aabb::new([-1.0, 64.0, 7.0], [1.0, 66.0, 8.0]),
@@ -590,6 +570,7 @@ mod tests {
                 pierce: 3,
                 has_explosion: false,
                 hitbox_inflate: 0.0,
+                here: false,
             },
         );
 
@@ -635,6 +616,7 @@ mod tests {
                 pierce: 2,
                 has_explosion: false,
                 hitbox_inflate: 0.0,
+                here: false,
             },
         );
 
@@ -660,6 +642,7 @@ mod tests {
                 pierce: 5,
                 has_explosion: true,
                 hitbox_inflate: 0.0,
+                here: false,
             },
         );
         assert_eq!(out_expl.entity_hits.len(), 1);
@@ -682,6 +665,7 @@ mod tests {
                 pierce: 5,
                 has_explosion: false,
                 hitbox_inflate: 0.0,
+                here: false,
             },
         );
         let hit_ids_p5: Vec<i64> = out_p5.entity_hits.iter().map(|h| h.entity_id).collect();

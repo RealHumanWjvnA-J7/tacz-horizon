@@ -2,7 +2,7 @@
 //! and TaCZ keybinding registration (`KeyMappingsRegistrar`).
 
 use mod_api::{
-    ClickInput, ClientClickInputEvent, ClientHost, Flow, Hand, InteractionKey,
+    ClickInput, ClientClickInputEvent, ClientHost, Flow, Hand,
     InteractionKeyMappingTriggeredEvent, ItemKey, KeyConflictContext, KeyRegistration, Registrar,
 };
 
@@ -19,6 +19,7 @@ pub const KEY_CRAWL: &str = "crawl";
 pub const KEY_INSPECT: &str = "inspect";
 pub const KEY_REFIT: &str = "refit";
 pub const KEY_UNLOAD: &str = "unload";
+pub const KEY_INTERACT: &str = "interact";
 
 /// Registers all TaCZ keybindings on `Options -> Controls`.
 pub fn register_key_mappings(r: &mut dyn Registrar) {
@@ -31,6 +32,8 @@ pub fn register_key_mappings(r: &mut dyn Registrar) {
         (KEY_INSPECT, "key.tacz.inspect.desc", "key.keyboard.h"),
         (KEY_REFIT, "key.tacz.refit.desc", "key.keyboard.z"),
         (KEY_UNLOAD, "key.tacz.unload.desc", "key.keyboard.j"),
+        // Not in the language files that came with the port.
+        (KEY_INTERACT, "Interact With Gun", "key.keyboard.o"),
     ];
 
     for (id, label, default_key) in bindings {
@@ -97,11 +100,13 @@ pub fn handle_client_click_input(
         local.sights.read(vanilla.use_down, vanilla.use_clicks);
     }
     if !is_local_player_holding_gun(host, gun_item_key) {
+        local.interact = Default::default();
         return None;
     }
+    let use_clicks = if event.held_repeat { 0 } else { local.interact.clicks() };
     Some(ClickInput {
         attack_clicks: 0,
-        use_clicks: 0,
+        use_clicks,
         attack_down: false,
         use_down: false,
         ..vanilla
@@ -113,17 +118,16 @@ pub fn handle_interaction_key_mapping_triggered(
     host: &mut dyn ClientHost,
     event: &mut InteractionKeyMappingTriggeredEvent,
     gun_item_key: Option<ItemKey>,
+    interact: crate::interact::Interact,
 ) -> Flow {
     if !is_local_player_holding_gun(host, gun_item_key) {
         return Flow::Continue;
     }
-    match event.key {
-        InteractionKey::Attack | InteractionKey::Use => {
-            event.swing_hand = false;
-            Flow::Cancel
-        }
-        _ => Flow::Continue,
+    let verdict = interact.verdict(event.key);
+    if verdict == Flow::Cancel {
+        event.swing_hand = false;
     }
+    verdict
 }
 
 #[cfg(test)]

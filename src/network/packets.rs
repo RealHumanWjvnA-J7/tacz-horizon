@@ -20,6 +20,8 @@ pub const ID_S2C_GUN_STATE: &str = "tacz:s2c_gun_state";
 pub const ID_S2C_GUN_HURT: &str = "tacz:s2c_gun_hurt";
 pub const ID_S2C_GUN_KILL: &str = "tacz:s2c_gun_kill";
 pub const ID_S2C_BULLET_HIT_BLOCK: &str = "tacz:s2c_bullet_hit_block";
+pub const ID_S2C_BULLETS: &str = "tacz:s2c_bullets";
+pub const ID_S2C_BULLET_END: &str = "tacz:s2c_bullet_end";
 pub const ID_S2C_SOUND: &str = "tacz:s2c_sound";
 
 pub const ID_BIDI_SYNC_BASE_TIMESTAMP: &str = "tacz:sync_base_timestamp";
@@ -120,6 +122,38 @@ pub struct ServerMessageBulletHitBlock {
     pub block_z: i32,
     pub direction: u8,
     pub ammo_id: String,
+    pub gun_id: String,
+    pub bullet_id: i32,
+    pub incendiary: bool,
+}
+
+/// What one shot sent off, for every player near enough to see it.
+#[derive(Clone, Debug, PartialEq, PayloadCodec)]
+pub struct ServerMessageBullets {
+    /// The first bullet's id; the others follow it.
+    pub first_id: i32,
+    pub shooter: i32,
+    pub gun_id: String,
+    pub ammo_id: String,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    /// Three for each bullet, in blocks a tick.
+    pub velocities: Vec<f32>,
+    pub tracers: Vec<bool>,
+    pub gravity: f32,
+    pub friction: f32,
+    /// Ticks until it is gone by itself.
+    pub life: i32,
+}
+
+/// A bullet ended in something other than a plain block.
+#[derive(Clone, Debug, PartialEq, PayloadCodec)]
+pub struct ServerMessageBulletEnd {
+    pub bullet_id: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, PayloadCodec)]
@@ -203,7 +237,25 @@ mod tests {
             block_z: -4,
             direction: 1,
             ammo_id: "tacz:762x39".into(),
+            gun_id: "tacz:ak47".into(),
+            bullet_id: 9,
+            incendiary: false,
         });
+        assert_roundtrip(ServerMessageBullets {
+            first_id: 3,
+            shooter: 42,
+            gun_id: "tacz:m870".into(),
+            ammo_id: "tacz:12g".into(),
+            x: 0.5,
+            y: 65.6,
+            z: -3.0,
+            velocities: vec![1.0, 0.0, 9.5, 0.9, 0.1, 9.5],
+            tracers: vec![true, false],
+            gravity: 0.1,
+            friction: 0.01,
+            life: 40,
+        });
+        assert_roundtrip(ServerMessageBulletEnd { bullet_id: 3, x: 1.0, y: 2.0, z: 3.0 });
         assert_roundtrip(ServerMessageSound {
             entity_id: 42,
             gun_id: "tacz:ak47".into(),

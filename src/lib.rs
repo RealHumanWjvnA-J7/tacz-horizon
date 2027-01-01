@@ -8,6 +8,8 @@ pub mod ballistics;
 pub mod client_render;
 pub mod config;
 mod gore;
+pub mod interact;
+mod strike;
 pub mod gun_fsm;
 pub mod gunpack;
 pub mod local_player;
@@ -683,7 +685,8 @@ impl Hooks for TaczMod {
         host: &mut dyn ClientHost,
         event: &mut InteractionKeyMappingTriggeredEvent,
     ) -> Flow {
-        handle_interaction_key_mapping_triggered(host, event, self.gun_item_key.get().copied())
+        let interact = self.runtime.local.lock().map(|l| l.interact).unwrap_or_default();
+        handle_interaction_key_mapping_triggered(host, event, self.gun_item_key.get().copied(), interact)
     }
 
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {

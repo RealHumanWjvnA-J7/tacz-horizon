@@ -1,6 +1,6 @@
 # What works and what is missing
 
-Measured on 2026-12-31 against TaCZ's source (`b971bad`) and its default gun pack, by checking what each of them uses.
+Measured on 2027-01-01 against TaCZ's source (`b971bad`) and its default gun pack, by checking what each of them uses.
 "Tested" means automatic tests. None of it was tried in the running game by whoever wrote this.
 
 ## The re-port
@@ -12,7 +12,7 @@ of TaCZ's own source.
 |---|---|---|
 | 1. Gun handling | `client.gameplay`, `client.input`, `entity.shooter`, their mixins | Done in 0.4.0 |
 | 2. Gun data and attachments | `resource`, `api.item`, `item` | Done in 0.5.0 |
-| 3. Bullets and damage | `entity`, `util`, `event.ammo` | |
+| 3. Bullets and damage | `entity`, `util`, `event.ammo` | Done in 0.6.0 |
 | 4. Animation, first person, scopes | `api.client.animation`, `client.model`, `client.renderer` | |
 | 5. Screens, HUD, sounds, options | `client.gui`, `client.sound`, `config` | |
 | 6. Blocks, crafting, packs, commands, loot | `block`, `crafting`, `resource.network`, `command`, `loot` | |
@@ -26,6 +26,12 @@ Stage 2 differs from TaCZ in these places. A script's `modify_property` for `dam
 shot goes, not as each bullet lands. An `extra_damage` with an empty `damage_adjust` counts as one without it, where TaCZ
 fails. A script's `modify_cached_property` isn't called: TaCZ calls it and then drops its answer. An attachment keeps
 the variant it is given, and a riser lifts the sight on it, but neither is drawn yet. That is part of stage 4.
+
+Stage 3 differs from TaCZ in these places. For a player on the machine that runs the world, hitboxes aren't moved back by
+five ticks: the game draws mobs there at most one tick behind. Pots, ice and chorus flowers break as glass does.
+Bullets start at the eye and don't take on the shooter's own movement. Tracers are lines two pixels wide. Rockets
+and grenades in flight have one colour for each face. The list of blocks that the interact key works on also has the
+blocks the game has gained since (copper doors and chests, crafters).
 
 ## Tested with the real default pack
 
@@ -48,7 +54,7 @@ Point `TACZ_PACK_DIR` and `TACZ_REF_DIR` at a folder with the unpacked `tacz_def
 
 | | |
 |---|---|
-| Interaction hints | The "press to interact" overlay and its block and entity lists |
+| End crystals | Bullets go through them: the game doesn't list them among a level's entities for mods |
 | Gun scripts | `getNbt` and `getEntityUtil`. The default pack uses neither |
 | Loot | Packs' loot injectors (the default pack has one: a Taurus 943 in the bonus chest) |
 | Servers | Sending gun packs, or links to them, to players who lack them |

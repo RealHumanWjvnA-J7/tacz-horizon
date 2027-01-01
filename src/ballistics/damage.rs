@@ -136,6 +136,32 @@ pub fn is_bullet_damage_ignored_id(entity_type_id: &str) -> bool {
         && crate::config::DEFAULT_BULLET_DAMAGE_IGNORE_LIST.contains(&entity_type_id)
 }
 
+/// Whether a bullet stops in a thing that isn't alive (`Entity.isPickable`): what rides on rails and
+/// water, hangs on walls, or is about to blow up, and the parts of a dragon.
+pub fn can_be_struck(kind: &str) -> bool {
+    let name = kind.strip_prefix("minecraft:").unwrap_or(kind);
+    if kind == crate::props::ENTITY_TARGET_MINECART_ID {
+        return true;
+    }
+    name.ends_with("minecart")
+        || name.ends_with("boat")
+        || name.ends_with("raft")
+        || matches!(
+            name,
+            "ender_dragon"
+                | "end_crystal"
+                | "item_frame"
+                | "glow_item_frame"
+                | "painting"
+                | "leash_knot"
+                | "interaction"
+                | "shulker_bullet"
+                | "fireball"
+                | "falling_block"
+                | "tnt"
+        )
+}
+
 /// Maximum mob anger radius from gunfire sound (`GunSoundAngerEvent.java:63-65`).
 pub const GUN_SOUND_ANGER_MAX_RADIUS: i32 = 64;
 

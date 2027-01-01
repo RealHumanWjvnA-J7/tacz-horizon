@@ -246,6 +246,7 @@ pub struct LocalGun {
     ticks: u64,
     /// Firing keeps the player from sprinting.
     pub stop_sprint: bool,
+    pub interact: crate::interact::Interact,
     /// Keys that were down at the last tick.
     pub keys: Vec<&'static str>,
     /// Done by a hook that can't send: for the next one that can.
@@ -284,6 +285,7 @@ impl Default for LocalGun {
             no_auto_reload: false,
             ticks: 0,
             stop_sprint: false,
+            interact: Default::default(),
             keys: Vec::new(),
             later: Vec::new(),
         }

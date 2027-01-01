@@ -32,7 +32,7 @@ pub fn bullet_hole_surface_offset(seed: u8) -> f64 {
     0.005 + (seed as f64 / 64.0) * 0.005
 }
 
-pub const MAX_BULLET_HOLES: usize = 128;
+pub const MAX_BULLET_HOLES: usize = 512;
 
 #[derive(Clone, Copy, Debug)]
 pub struct EjectedShell {
@@ -412,6 +412,8 @@ pub struct BulletHoleDecal {
     pub life_s: f32,
     pub remaining_s: f32,
     pub hot_rgb: u32,
+    /// The block it is in, and where: it goes when that does.
+    pub on: Option<([i32; 3], [f64; 3])>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -491,7 +493,14 @@ impl BulletHolePool {
             life_s,
             remaining_s: life_s,
             hot_rgb: hot_rgb & 0x00FF_FFFF,
+            on: None,
         });
+    }
+    pub fn spawn_on(&mut self, block: [i32; 3], at: [f64; 3], direction: u8, hot_rgb: u32) {
+        self.spawn_colored(at, direction, hot_rgb);
+        if let Some(hole) = self.holes.back_mut() {
+            hole.on = Some((block, at));
+        }
     }
 
     pub fn tick(&mut self, dt_s: f32) {

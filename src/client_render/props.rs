@@ -161,6 +161,18 @@ fn sample_avg_rgb(tex: &DecodedTexture, uv: [f32; 4]) -> Option<u32> {
     Some(0xFF00_0000 | (((r / n) as u32) << 16) | (((g / n) as u32) << 8) | ((b / n) as u32))
 }
 
+/// A face's own colour, as the light of the day falls on its side.
+pub(crate) fn shaded_rgb(tex: &DecodedTexture, face: &super::bedrock_geo::BakedFace) -> Option<u32> {
+    let rgb = sample_avg_rgb(tex, face.uv)?;
+    let c = face.corners;
+    let (a, b) = ([0, 1, 2].map(|i| c[1][i] - c[0][i]), [0, 1, 2].map(|i| c[2][i] - c[0][i]));
+    let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let len = n.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-9);
+    let light = 0.75 + 0.25 * (n[1] / len);
+    let dim = |shift: u32| ((((rgb >> shift) & 0xFF) as f32 * light) as u32) << shift;
+    Some(dim(16) | dim(8) | dim(0))
+}
+
 fn build_target_minecart_quads(
     bench: &Bench,
     tex: &DecodedTexture,

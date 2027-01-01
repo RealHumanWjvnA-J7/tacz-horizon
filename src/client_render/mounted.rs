@@ -28,6 +28,30 @@ fn riser_height(
     .map_or(0.0, |d| d.mount_offset[1] / 16.0)
 }
 
+impl Mounted {
+    /// One that is nothing but there.
+    pub fn bare(kind: AttachmentType) -> Self {
+        Self {
+            kind,
+            level: 0,
+            beam: None,
+            aim_fov: None,
+            hip_drop: 0.0,
+            flash_out: 0.0,
+            shows_muzzle: false,
+            show_mount: true,
+            thermal: false,
+            lens_shade: None,
+            lens_params: Default::default(),
+            reticle_data: None,
+            model: None,
+            scope_view_index: 1,
+            adapter: None,
+            adapter_y_offset: 0.0,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Mounted {
     pub kind: AttachmentType,
@@ -43,6 +67,8 @@ pub struct Mounted {
     /// muzzle shows with it.
     pub flash_out: f32,
     pub shows_muzzle: bool,
+    /// Whether a sight needs the gun's rail for sights.
+    pub show_mount: bool,
     /// Whether aiming looks through a thermal screen.
     pub thermal: bool,
     /// Active magnifying lens (`(local_center, local_half_size)`) if this attachment's current
@@ -60,71 +86,6 @@ pub struct Mounted {
     pub adapter: Option<String>,
     /// Vertical mount offset in blocks from an equipped slot riser/adapter (`ClientMessageSetSlotAdapter`).
     pub adapter_y_offset: f32,
-}
-
-/// The gun bone an attachment of this kind hangs on.
-pub fn mount_bone(kind: AttachmentType) -> &'static str {
-    match kind {
-        AttachmentType::Scope => "scope_pos",
-        AttachmentType::Muzzle => "muzzle_pos",
-        AttachmentType::Stock => "stock_pos",
-        AttachmentType::Grip => "grip_pos",
-        AttachmentType::Laser => "laser_pos",
-        AttachmentType::ExtendedMag | AttachmentType::None => "",
-    }
-}
-
-/// TaCZ's conditional gun parts: `Some(true)` shows a bone that is hidden by default,
-/// `Some(false)` hides one, `None` leaves the normal rule.
-pub fn bone_override(name: &str, mounted: &[Mounted]) -> Option<bool> {
-    let has = |kind| mounted.iter().any(|m| m.kind == kind);
-    let is = |n: &str| name.eq_ignore_ascii_case(n);
-    // Explicit `adapter` bone requests from mounted attachment displays (`BedrockGunModel.adapterToRender`).
-    if mounted
-        .iter()
-        .any(|m| m.adapter.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(name)))
-    {
-        return Some(true);
-    }
-    if has(AttachmentType::Scope) {
-        if is("mount")
-            || is("sight_folded")
-            || is("sight_folded2")
-            || is("sight_folded3")
-            || is("sight_folded_illuminated")
-        {
-            return Some(true);
-        }
-        if is("sight") || is("sight_illuminated") || is("carry") {
-            return Some(false);
-        }
-    }
-    if is("muzzle_default")
-        && let Some(device) = mounted.iter().find(|m| m.kind == AttachmentType::Muzzle)
-    {
-        return Some(device.shows_muzzle);
-    }
-    if has(AttachmentType::Grip) {
-        if is("handguard_tactical") || is("handguard_tac") {
-            return Some(true);
-        }
-        if is("handguard_default") {
-            return Some(false);
-        }
-    }
-    let level = mounted
-        .iter()
-        .find(|m| m.kind == AttachmentType::ExtendedMag)
-        .map_or(0, |m| m.level);
-    if level > 0 {
-        if is("mag_standard") {
-            return Some(false);
-        }
-        if name.len() == 14 && name[..13].eq_ignore_ascii_case("mag_extended_") {
-            return Some(name.ends_with(char::from(b'0' + level.min(9))));
-        }
-    }
-    None
 }
 
 /// Aim position and rotation through a mounted scope: its active `scope_view[_N]` seen from the gun's `scope_pos`.
@@ -304,6 +265,7 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
             hip_drop,
             flash_out,
             shows_muzzle,
+            show_mount: display_of(cr, store, &stack.attachment_id).is_none_or(|d| d.show_mount),
             thermal,
             lens_shade,
             lens_params,
@@ -374,21 +336,8 @@ mod tests {
             center: Some([0.0; 3]),
         });
         let mounted = vec![Mounted {
-            kind: AttachmentType::Scope,
-            level: 0,
-            beam: None,
-            aim_fov: None,
-            hip_drop: 0.0,
-            flash_out: 0.0,
-            shows_muzzle: false,
-            thermal: false,
-            lens_shade: None,
-            lens_params: Default::default(),
-            reticle_data: None,
             model: Some((scope, "tacz:test".to_owned())),
-            scope_view_index: 1,
-            adapter: None,
-            adapter_y_offset: 0.0,
+            ..Mounted::bare(AttachmentType::Scope)
         }];
         let (pos, rot) = scope_view(&gun, &mounted).expect("scope_view");
         // Rotating [0, 1, 0] around +Z by 90 deg produces [-1, 0, 0].

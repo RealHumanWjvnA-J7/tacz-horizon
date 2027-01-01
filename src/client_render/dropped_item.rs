@@ -89,7 +89,8 @@ impl DroppedItemRenderer {
             .map(|d| d.transform.scale.ground)
             .unwrap_or(DEFAULT_GROUND_SCALE);
         let scale = sanitize_ground_scale(raw_scale);
-        let ammo_count = item_state.as_ref().map_or(0, |s| s.ammo_count);
+        let (ammo, chambered) =
+            item_state.as_ref().map_or((0, false), |s| (s.ammo_count, s.has_bullet_in_barrel));
         let uploaded_gen = cr.uploaded_textures_gen;
         let mounted: &[Mounted] = if let Some(st) = item_state.as_ref() {
             if cr
@@ -108,6 +109,8 @@ impl DroppedItemRenderer {
             &[]
         };
 
+        let seen = super::parts::Seen::outside(ammo, chambered, mounted);
+
         let anchor = ground_anchor(&baked);
         let bob = dropped_item_bob(entity.age, bob_offset);
         let spin_deg = dropped_item_spin_deg(entity.age, bob_offset);
@@ -118,7 +121,7 @@ impl DroppedItemRenderer {
         draw.scale(scale);
         draw.translate([-anchor[0], -anchor[1], -anchor[2]]);
         for &root_idx in &baked.root_bones {
-            draw_tp_bone_recursive(draw, &baked, root_idx, &sprite, ammo_count, false, mounted);
+            draw_tp_bone_recursive(draw, &baked, root_idx, &sprite, &seen);
         }
         draw.pop();
         true

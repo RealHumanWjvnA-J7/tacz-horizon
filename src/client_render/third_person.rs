@@ -4,8 +4,8 @@
 use mod_api::{BlockEntityDrawContext, HumanoidPart, PosedParts};
 
 use super::bedrock_geo::{BakedGeoModel, to_horizon_pos};
-use super::first_person::should_skip_bone;
-use super::mounted::{Mounted, bone_override, mount_bone};
+use super::parts::{Part, Seen};
+use crate::gunpack::item_data::AttachmentType;
 
 /// Vanilla `PlayerRenderer` uniform body scale (`0.9375 = 15/16`).
 pub const PLAYER_MODEL_SCALE: f32 = 0.9375;
@@ -31,35 +31,23 @@ pub fn humanoid_pivot_to_player_draw(x_texels: f32, y_texels: f32, z_texels: f32
     ]
 }
 
-fn should_skip_third_person_bone(name: &str, ammo_count: u32, is_reloading: bool) -> bool {
-    if name.eq_ignore_ascii_case("lefthand_pos")
-        || name.eq_ignore_ascii_case("righthand_pos")
-        || name.eq_ignore_ascii_case("muzzle_flash")
-    {
-        return true;
-    }
-    should_skip_bone(name, false, ammo_count, is_reloading)
-}
-
+/// A gun from the outside: no hands, flash or shells.
 pub(super) fn draw_tp_bone_recursive(
     draw: &mut dyn BlockEntityDrawContext,
     model: &BakedGeoModel,
     bone_idx: usize,
     gun_sprite: &str,
-    ammo_count: u32,
-    is_reloading: bool,
-    mounted: &[Mounted],
+    seen: &Seen<'_>,
 ) {
     let bone = &model.bones[bone_idx];
-    let skip = match bone_override(&bone.name, mounted) {
-        Some(shown) => !shown,
-        None => should_skip_third_person_bone(&bone.name, ammo_count, is_reloading),
+    let parent = bone.parent_idx.map(|p| model.bones[p].name.as_str());
+    let (shown, kind) = match seen.part(&bone.name, parent) {
+        Part::Seen => (true, (bone.name == "scope_pos").then_some(AttachmentType::Scope)),
+        Part::Place(kind) => (false, Some(kind)),
+        _ => return,
     };
-    let attached = mounted
-        .iter()
-        .find(|m| bone.name.eq_ignore_ascii_case(mount_bone(m.kind)))
-        .and_then(|m| m.model.as_ref());
-    if skip && attached.is_none() {
+    let attached = seen.mounted.iter().find(|m| Some(m.kind) == kind).and_then(|m| m.model.as_ref());
+    if !shown && attached.is_none() {
         return;
     }
 
@@ -98,18 +86,17 @@ pub(super) fn draw_tp_bone_recursive(
         }
         draw.pop();
     }
-    if !skip
+    if shown
         && let Some(part) = &bone.part
     {
         let _ = draw.model_part(part, gun_sprite, 0xFFFFFF);
     }
 
+    for &child in bone.children.iter().filter(|_| shown) {
+        draw_tp_bone_recursive(draw, model, child, gun_sprite, seen);
+    }
     if let Some(prev) = saved_light {
         draw.set_light(prev);
-    }
-
-    for &child_idx in bone.children.iter().filter(|_| !skip) {
-        draw_tp_bone_recursive(draw, model, child_idx, gun_sprite, ammo_count, is_reloading, mounted);
     }
 
     if has_rot {
@@ -141,9 +128,7 @@ pub fn render_third_person_gun(
     tp_scale: [f32; 3],
     parts: &PosedParts,
     main_arm_left: bool,
-    ammo_count: u32,
-    is_reloading: bool,
-    mounted: &[Mounted],
+    seen: &Seen<'_>,
 ) {
     let arm_part = if main_arm_left {
         HumanoidPart::LeftArm
@@ -211,7 +196,7 @@ pub fn render_third_person_gun(
     draw.translate([-hand_anchor[0], -hand_anchor[1], -hand_anchor[2]]);
 
     for &root_idx in &model.root_bones {
-        draw_tp_bone_recursive(draw, model, root_idx, active_sprite, ammo_count, is_reloading, mounted);
+        draw_tp_bone_recursive(draw, model, root_idx, active_sprite, seen);
     }
 
     draw.pop();
@@ -225,8 +210,7 @@ pub fn render_gun_on_body(
     sprite: &str,
     place: &super::display_data::BodyPlace,
     fixed_scale: [f32; 3],
-    ammo_count: u32,
-    mounted: &[Mounted],
+    seen: &Seen<'_>,
 ) {
     draw.push();
     let [px, py, pz] = place.pos;
@@ -248,7 +232,7 @@ pub fn render_gun_on_body(
         draw.translate(to_horizon_pos(at.pivot).map(|v| -v));
     }
     for &root in &model.root_bones {
-        draw_tp_bone_recursive(draw, model, root, sprite, ammo_count, false, mounted);
+        draw_tp_bone_recursive(draw, model, root, sprite, seen);
     }
     draw.pop();
 }
@@ -349,7 +333,7 @@ mod tests {
                 let start = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
                 let mut t = Tracker { at: vec![start], seen: Vec::new() };
                 let fixed = disp.transform.scale.fixed;
-                render_gun_on_body(&mut t, &model, "gun", place, fixed, 0, &[]);
+                render_gun_on_body(&mut t, &model, "gun", place, fixed, &Seen::outside(0, false, &[]));
                 assert_eq!(t.at.len(), 1);
                 let n = t.seen.len() as f32;
                 let mid: [f32; 3] =
@@ -417,7 +401,7 @@ mod tests {
                 .unwrap();
                 let mut t = Tracker { at: vec![start], seen: Vec::new() };
                 let scale = disp.transform.scale.thirdperson;
-                render_third_person_gun(&mut t, &model, None, scale, &parts, left_handed, 30, false, &[]);
+                render_third_person_gun(&mut t, &model, None, scale, &parts, left_handed, &super::Seen::outside(30, false, &[]));
                 assert_eq!(t.at.len(), 1);
                 for (part, reach) in [(HumanoidPart::RightArm, 0.45), (HumanoidPart::LeftArm, 0.45)] {
                     let p = parts.get(part).unwrap().pose;

@@ -96,6 +96,8 @@ pub struct BallisticsService {
     pub hitbox_helper: HitboxHelper,
     pub headshot_registry: HeadShotAabbRegistry,
     pub ignore_blocks: BulletIgnoreBlocks,
+    /// Where the bullet ticked last was stopped, if it was.
+    pub stopped_at: Option<[f64; 3]>,
 }
 
 impl Default for BallisticsService {
@@ -113,6 +115,7 @@ impl BallisticsService {
             hitbox_helper: HitboxHelper::new(hitbox_config),
             headshot_registry: HeadShotAabbRegistry::new(),
             ignore_blocks: BulletIgnoreBlocks::with_tacz_defaults(),
+            stopped_at: None,
         }
     }
 
@@ -207,13 +210,15 @@ impl BallisticsService {
         &mut self,
         bullet_id: u64,
         in_water: bool,
-        shooter_ping_ms: i64,
+        // `None` for a shooter on the machine the world runs on.
+        shooter_ping_ms: Option<i64>,
         shooter_root_vehicle_id: Option<i64>,
         block_world: &dyn BlockClipWorld,
         candidates: &[RaycastEntityCandidate],
         damage_backend: &mut dyn DamageTargetBackend,
         explosion_world: &mut dyn ExplosionWorldBackend,
     ) -> Vec<BulletImpactOutcome> {
+        self.stopped_at = None;
         let Some(mut bullet) = self.bullets.remove(&bullet_id) else {
             return Vec::new();
         };
@@ -252,13 +257,15 @@ impl BallisticsService {
                 end: seg_end,
                 owner_id: bullet.owner_id,
                 shooter_root_vehicle_id,
-                shooter_ping_ms,
+                shooter_ping_ms: shooter_ping_ms.unwrap_or(0),
                 pierce: bullet.pierce,
                 has_explosion,
                 hitbox_inflate: 0.0,
+                here: shooter_ping_ms.is_none(),
             },
         );
 
+        self.stopped_at = trace.bullet_stopped.then_some(trace.final_pos);
         let mut outcomes = Vec::new();
 
         for ent_hit in &trace.entity_hits {
@@ -383,6 +390,7 @@ mod tests {
                 hit_pos: hit.hit_pos,
                 normal: [0.0, 0.0, -1.0],
                 distance_sq: hit.distance_sq,
+                passes: false,
             })
         }
     }
@@ -539,6 +547,7 @@ mod tests {
                 velocity: [0.0; 3],
                 eye_height: Some(1.62),
                 root_vehicle_id: None,
+                rides: false,
                 is_player: false,
                 is_crouching: false,
                 is_alive: true,
@@ -552,6 +561,7 @@ mod tests {
                 velocity: [0.0; 3],
                 eye_height: Some(1.74),
                 root_vehicle_id: None,
+                rides: false,
                 is_player: false,
                 is_crouching: false,
                 is_alive: true,
@@ -575,7 +585,7 @@ mod tests {
         let out0 = service.tick_bullet(
             bid,
             false,
-            0,
+            Some(0),
             None,
             &world,
             &candidates,
@@ -597,7 +607,7 @@ mod tests {
         let out1 = service.tick_bullet(
             bid,
             false,
-            0,
+            Some(0),
             None,
             &world,
             &candidates,
@@ -713,12 +723,12 @@ mod tests {
         let mut expl = DummyExplosionWorld;
 
         // Tick 0: delay decrements 1 -> 0; bullet moves from z=0 to z=10 without exploding yet.
-        let o0 = service.tick_bullet(bid_zero, false, 0, None, &world, &[], &mut dmg, &mut expl);
+        let o0 = service.tick_bullet(bid_zero, false, Some(0), None, &world, &[], &mut dmg, &mut expl);
         assert!(o0.is_empty());
         assert_eq!(service.get_bullet(bid_zero).unwrap().pos[2], 10.0);
 
         // Tick 1: fuse detonates BEFORE raycast at pre-step position z=10.0!
-        let o1 = service.tick_bullet(bid_zero, false, 0, None, &world, &[], &mut dmg, &mut expl);
+        let o1 = service.tick_bullet(bid_zero, false, Some(0), None, &world, &[], &mut dmg, &mut expl);
         assert!(matches!(
             o1.as_slice(),
             [BulletImpactOutcome::Exploded(r)] if (r.center[2] - 10.0).abs() < 1e-9

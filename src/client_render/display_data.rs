@@ -14,6 +14,10 @@ use crate::gunpack::ResourceId;
 use crate::gunpack::jsonc::from_jsonc_str;
 use crate::gunpack::store::GunPackStore;
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_iron_zoom() -> f32 {
     1.2
 }
@@ -430,6 +434,19 @@ pub struct AmmoDisplay {
     pub particle: Option<AmmoParticle>,
     #[serde(default)]
     pub hit_surface_particles: Vec<HitSurfaceParticle>,
+    #[serde(default)]
+    pub hit_block_particle_count: Option<u32>,
+    /// What it looks like in flight: rockets and grenades have this.
+    #[serde(default)]
+    pub entity: Option<AmmoEntityDisplay>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AmmoEntityDisplay {
+    #[serde(default)]
+    pub model: Option<ResourceId>,
+    #[serde(default)]
+    pub texture: Option<ResourceId>,
 }
 
 /// Projectile flight trail particle config from `display/ammo/*.json` (`particle` object).
@@ -545,6 +562,8 @@ pub struct AttachmentDisplay {
     /// Off, the gun's own muzzle is hidden under the device.
     #[serde(default)]
     pub show_muzzle: bool,
+    #[serde(default = "default_true")]
+    pub show_mount: bool,
     #[serde(default)]
     pub model: Option<ResourceId>,
     #[serde(default)]

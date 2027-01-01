@@ -8,6 +8,7 @@ use mod_api::{
     ScreenMouseButtonPressedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, SetPlayerPoseEvent, Text,
 };
 
+use crate::client_render::parts::Seen as Shown;
 use crate::client_render::camera::{compute_gun_fov, zoom_sensitivity};
 use crate::client_render::crosshair::{
     HIT_MARKER_SPRITE_ID, crosshair_png_bytes, crosshair_sprite_id, crosshair_type_name,
@@ -42,6 +43,9 @@ impl TaczMod {
         let Some(player) = host.local_player() else {
             if let Ok(mut local) = self.runtime.local.lock() {
                 *local = Default::default();
+            }
+            if let Ok(mut cr) = self.runtime.client_render.lock() {
+                cr.flights.clear();
             }
             if let Ok(mut hud) = self.runtime.hud_feedback.lock() {
                 hud.reset_session();
@@ -144,6 +148,24 @@ impl TaczMod {
                         host, kind, stack, &store, &mut cr,
                     );
                 }
+            }
+        }
+
+        if let Some(item) = &held
+            && let Ok(mut local) = self.runtime.local.lock()
+            && let Some(at) = crate::interact::tick(host, &mut local)
+            && let Some(gun) = store.get_gun_data(&item.gun_id)
+        {
+            crate::net_handlers::send_storage(host, at, crate::storage::OP_TAKE, 0, gun.ammo.to_string());
+        }
+
+        if let Ok(mut cr) = self.runtime.client_render.lock() {
+            cr.flights.tick();
+            cr.step_sounds.clear();
+            if let Some(level) = player.entity().level(host) {
+                cr.bullet_holes.holes.retain(|h| {
+                    h.on.is_none_or(|(block, at)| crate::client_render::hits::carries(host, level, block, at))
+                });
             }
         }
 
@@ -518,7 +540,7 @@ impl TaczMod {
                     WeaponSwayOutput::default(),
                     false,
                     0.0,
-                    put_ammo,
+                    (put_ammo, put_ammo > 0),
                     cr_ref.cached_arm_skin.as_ref().map(|(s, slim)| (s.as_str(), *slim)),
                     None,
                     fov_s,
@@ -726,7 +748,7 @@ impl TaczMod {
                 sway,
                 flash,
                 muzzle_light_intensity,
-                ammo,
+                (ammo, item.has_bullet_in_barrel),
                 arm_skin,
                 flash_tex,
                 fov_scale,
@@ -1186,8 +1208,7 @@ impl TaczMod {
                 &sprite,
                 &place,
                 fixed,
-                item.ammo_count,
-                &cr.remote_mounted_cache[&key].1,
+                &Shown::outside(item.ammo_count, item.has_bullet_in_barrel, &cr.remote_mounted_cache[&key].1),
             );
         }
     }
@@ -1254,12 +1275,6 @@ impl TaczMod {
         let Some(baked) = cr.get_or_bake_gun_model(&store, &item.gun_id).cloned() else {
             return;
         };
-        let is_reloading = if event.who.local {
-            cr.anim_fsm.is_reloading()
-        } else {
-            let all = self.runtime.remote_entity_data.lock();
-            all.is_ok_and(|m| m.get(&(event.player.id as i32)).is_some_and(|d| d.reloading()))
-        };
         // Reuse the local player's cached attachment list for `who.local`, and a separate
         // per-entity cache for each remote player (never mixing local attachments onto others).
         let uploaded_gen = cr.uploaded_textures_gen;
@@ -1295,9 +1310,7 @@ impl TaczMod {
             tp_scale,
             parts,
             main_arm_left,
-            item.ammo_count,
-            is_reloading,
-            mounted,
+            &Shown::outside(item.ammo_count, item.has_bullet_in_barrel, mounted),
         );
     }
 
@@ -1352,9 +1365,7 @@ impl TaczMod {
         if event.stage == RenderLevelStage::AfterTranslucentBlocks {
         if let Ok(mut cr) = self.runtime.client_render.lock() {
                 let cr = &mut *cr;
-                if config::BULLET_TRACER.get() {
-                    cr.tracers.draw(event.draw);
-                }
+                cr.flights.draw(host, event.draw, config::BULLET_TRACER.get());
                 cr.scratch_world_quads.clear();
                 cr.shells.fill_quads(&mut cr.scratch_world_quads);
                 let mut holes_drawn_by_pipeline = false;
@@ -1805,15 +1816,18 @@ impl TaczMod {
     }
 
     pub(crate) fn on_gui_layer_draw(&self, host: &dyn ClientHost, event: &mut GuiLayerDrawEvent<'_>) {
-        if event.layer != GUN_HUD_LAYER_ID
-            || !config::GUN_HUD.get()
-            || host.mod_screen() == Some(MOD_ID)
-        {
+        if event.layer != GUN_HUD_LAYER_ID || host.mod_screen() == Some(MOD_ID) {
             return;
         }
         let Some(item) = self.held_gun_item_state(host) else {
             return;
         };
+        if config::INTERACT_HINT.get() {
+            crate::interact::draw_hint(host, event.draw);
+        }
+        if !config::GUN_HUD.get() {
+            return;
+        }
         let store = self.runtime.store.load_full();
         let Some(gd) = store.get_gun_data(&item.gun_id) else {
             return;
