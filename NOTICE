@@ -135,3 +135,11 @@ rails notice the minecart, and it adds damage up. Far-off guns use the packs' si
 options (`src/config.rs`): crawling without a gun, reload on respawn, lasers, ids in tooltips, head boxes,
 distances, hitbox timing, ammo box size and which blocks break, and `head_shot_aabb` in a server's file.
 Fixed: a struck target's disc stayed upright (`src/client_render/props.rs`). The assets are unchanged.
+
+15. Changes in 0.10.0 (2027-01-01)
+----------------------------------
+A scope's lens shows its picture from the hip too, turned with the gun and hidden by hands and metal before it
+(`src/client_render/pip_scope.rs`, `src/mixins/pip_hand_drawn.rs`), which TaCZ's doesn't; an option switches
+that off. What other mods add to the picture, such as Voxel Gore's blood, shows in it. Fixed: head boxes of
+creatures other than the player were not shown (`src/client_render/props.rs`), and a lens could keep an old
+picture when its size changed. The assets are unchanged.

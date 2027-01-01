@@ -29,6 +29,8 @@ pub struct Canvas {
     pub textures: HashMap<String, DecodedTexture>,
     /// Sprites asked for that there are no textures of.
     pub missing: Vec<String>,
+    /// The lens of the scope on the gun, where a picture shows in it.
+    pub lens: Option<super::pip_scope::PipLensCapture>,
 }
 impl Canvas {
     pub fn new(size: [usize; 2], fov_deg: f32) -> Self {
@@ -43,6 +45,7 @@ impl Canvas {
             light: 0xF0F0,
             textures: HashMap::new(),
             missing: Vec::new(),
+            lens: None,
         }
     }
     fn triangle(&mut self, v: [([f32; 3], [f32; 2]); 3], sprite: &str, tint: u32, shade: f32) {
@@ -117,6 +120,39 @@ impl Canvas {
                 }
             }
         }
+    }
+    /// Draws a stand-in for the scope's picture where the game would show it, and gives how much of the
+    /// lens that is, of 1, and how many pixels the lens has.
+    pub fn show_lens(&mut self) -> Option<(f32, usize)> {
+        let lens = self.lens.clone()?;
+        let c = lens.corners;
+        let d = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] { std::array::from_fn(|i| a[i] - b[i]) };
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let (x, y) = (d(c[3], c[0]), d(c[1], c[0]));
+        let n = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+        let (w, h) = (self.size[0] as f32, self.size[1] as f32);
+        let (mut all, mut seen) = (0, 0);
+        for j in 0..self.size[1] {
+            for i in 0..self.size[0] {
+                let ray = [(i as f32 + 0.5 - w / 2.0) / h * 2.0 * self.tan, (h / 2.0 - j as f32 - 0.5) / h * 2.0 * self.tan, -1.0];
+                let far = dot(c[0], n) / dot(ray, n);
+                if !(far > 0.0) {
+                    continue;
+                }
+                let at = d(ray.map(|v| v * far), c[0]);
+                let (u, v) = (dot(at, x) / dot(x, x) * 2.0 - 1.0, dot(at, y) / dot(y, y) * 2.0 - 1.0);
+                if u * u + v * v > 0.95 {
+                    continue;
+                }
+                all += 1;
+                let n = j * self.size[0] + i;
+                if lens.aimed || far / (1.0 + super::pip_scope::NEARER) <= self.depth[n] {
+                    seen += 1;
+                    self.rgb[n] = if (u * v) > 0.0 { [80, 230, 255] } else { [255, 240, 90] };
+                }
+            }
+        }
+        Some((seen as f32 / all.max(1) as f32, all))
     }
     fn face(&mut self, corners: [[f32; 3]; 4], uv: [[f32; 2]; 4], sprite: &str, tint: u32) {
         let p = corners.map(|c| at(&self.m, c));
@@ -221,6 +257,19 @@ impl super::ClientRenderState {
         out
     }
 
+    /// The texture of an attachment, which then counts as loaded.
+    pub fn scope_skin(&mut self, store: &crate::gunpack::store::GunPackStore, id: &crate::gunpack::ResourceId, out: &mut HashMap<String, DecodedTexture>) {
+        let index = store.attachments_index.get(id);
+        let display = index.and_then(|i| self.assets.attachment_displays.get(&i.display)).cloned();
+        for t in display.iter().flat_map(|d| d.texture.iter()) {
+            if let Some(tex) = self.assets.get_texture(t).cloned() {
+                let sprite = super::world_atlas::attachment_skin(t);
+                self.uploaded_hud_textures.insert(sprite.clone());
+                out.insert(sprite, tex);
+            }
+        }
+    }
+
     /// The held gun as its player sees it now.
     pub fn picture(
         &mut self,
@@ -237,7 +286,7 @@ impl super::ClientRenderState {
         self.anim_fsm.bind_model(&baked);
         let mounted = super::mounted::mounted_on(self, store, item);
         let fov = crate::hand_fov_scale(crate::model_fov(display.as_ref().map(|d| (d.model_fov, d.zoom_model_fov)), ads));
-        super::first_person::render_first_person_gun(
+        let marks = super::first_person::render_first_person_gun(
             &mut canvas,
             &baked,
             &self.anim_fsm,
@@ -257,6 +306,7 @@ impl super::ClientRenderState {
             None,
             &mut Default::default(),
         );
+        canvas.lens = marks.pip_lens;
         canvas
     }
 }

@@ -583,7 +583,13 @@ pub fn head_boxes(host: &dyn ClientHost, runtime: &TaczRuntime, draw: &mut dyn W
     let (Some(level), Some(at)) = (player.level(host), player.position(host)) else { return };
     let mut lines = Vec::new();
     for e in level.entities_in(host, at.map(|v| v - 32.0), at.map(|v| v + 32.0)).unwrap_or_default() {
-        if e == player || host.living(e).is_none() {
+        // A client's `living` knows its own player only: what is a creature goes by the kind.
+        let creature = e.kind(host).is_some_and(|k| {
+            let id = k.id(host);
+            k.category(host).is_some_and(|c| c != mod_api::MobCategory::Misc)
+                || matches!(id.as_str(), "minecraft:player" | "minecraft:villager" | "minecraft:iron_golem" | "minecraft:snow_golem" | "minecraft:copper_golem")
+        });
+        if e == player || !creature {
             continue;
         }
         let (Some(feet), Some([lo, hi])) = (e.position(host), e.bounding_box(host)) else { continue };

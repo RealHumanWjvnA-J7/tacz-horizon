@@ -35,7 +35,9 @@ blocks the game has gained since (copper doors and chests, crafters).
 Stage 4 differs from TaCZ in these places. A clip that is broken off while it blends in goes on from where every bone is;
 TaCZ forgets the bones only one of the clips moves, and they jump. A shot ends an inspection that has just begun. What
 steadies an aimed gun is worked out along the gun's own axes and not the view's. What a scope magnifies is drawn into
-its lens on the graphics card, with Horizon's own means.
+its lens on the graphics card, with Horizon's own means, from the hip too (**Scope picture without aiming** in the options).
+That draws the world a second time for as long as a gun with such a scope is in the hand; the lens is small then, and so is
+what is drawn.
 
 Stage 5 differs from TaCZ in these places. The crawl key switches lying down on and off unless "Hold To Crawl" is on,
 which it is in TaCZ. Numbers, glass, pots and the like that TaCZ lets a server list block by block are fixed or tags.

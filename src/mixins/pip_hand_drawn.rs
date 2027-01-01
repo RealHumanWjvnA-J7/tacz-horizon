@@ -8,13 +8,21 @@ fn pip_hand_drawn(hand: &mut HandDrawn<'_>) {
         sampler: wgpu::Sampler,
         reticle_sampler: wgpu::Sampler,
         uniform_buf: wgpu::Buffer,
-        cached_view_ptr: usize,
+        cached_view: ::core::option::Option<wgpu::Texture>,
         lens_bg: ::core::option::Option<wgpu::BindGroup>,
         cached_ret_id: u64,
         reticle_tex: ::core::option::Option<wgpu::Texture>,
         reticle_bg: ::core::option::Option<wgpu::BindGroup>,
         reticle_vb: ::core::option::Option<wgpu::Buffer>,
         reticle_vb_bytes: u64,
+        // A lens seen from the hip: what hides it, itself and its reticle, all by their depth.
+        cover_bgl: wgpu::BindGroupLayout,
+        cover_pipeline: wgpu::RenderPipeline,
+        hip_lens_pipeline: wgpu::RenderPipeline,
+        hip_reticle_pipeline: wgpu::RenderPipeline,
+        hip_vb: ::core::option::Option<(wgpu::Buffer, u64)>,
+        depth: ::core::option::Option<(wgpu::TextureView, [u32; 2])>,
+        atlas: ::core::option::Option<(wgpu::Texture, wgpu::BindGroup)>,
     }
 
     type CapturedView = (wgpu::Texture, wgpu::TextureView, wgpu::TextureFormat, [u32; 2]);
@@ -182,6 +190,85 @@ fn pip_hand_drawn(hand: &mut HandDrawn<'_>) {
                         multiview_mask: ::core::option::Option::None,
                         cache: ::core::option::Option::None,
                     });
+                let cover_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: ::core::option::Option::Some("tacz_pip_cover_shader"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        ::tacz_horizon::client_render::pip_scope::SCOPE_COVER_WGSL.into(),
+                    ),
+                });
+                let cover_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: ::core::option::Option::Some("tacz_pip_cover_bgl"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: ::core::option::Option::None,
+                    }],
+                });
+                let cover_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: ::core::option::Option::Some("tacz_pip_cover_layout"),
+                    bind_group_layouts: &[::core::option::Option::Some(&cover_bgl)],
+                    immediate_size: 0,
+                });
+                let at = |format, offset, shader_location| wgpu::VertexAttribute { format, offset, shader_location };
+                let place_uv = [at(wgpu::VertexFormat::Float32x4, 0, 0), at(wgpu::VertexFormat::Float32x2, 16, 1)];
+                let on_lens = [
+                    at(wgpu::VertexFormat::Float32x4, 0, 0),
+                    at(wgpu::VertexFormat::Float32x2, 16, 1),
+                    at(wgpu::VertexFormat::Float32x2, 24, 2),
+                    at(wgpu::VertexFormat::Float32x2, 32, 3),
+                ];
+                let by_depth = |layout: &wgpu::PipelineLayout,
+                                shader: &wgpu::ShaderModule,
+                                entry: &str,
+                                stride: u64,
+                                attributes: &[wgpu::VertexAttribute],
+                                shows: bool| {
+                    let target = [::core::option::Option::Some(wgpu::ColorTargetState {
+                        format: hand.color_format,
+                        blend: ::core::option::Option::Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })];
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: ::core::option::Option::Some("tacz_pip_hip_pipeline"),
+                        layout: ::core::option::Option::Some(layout),
+                        vertex: wgpu::VertexState {
+                            module: shader,
+                            entry_point: ::core::option::Option::Some(entry),
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
+                            buffers: &[::core::option::Option::Some(wgpu::VertexBufferLayout {
+                                array_stride: stride,
+                                step_mode: wgpu::VertexStepMode::Vertex,
+                                attributes,
+                            })],
+                        },
+                        fragment: ::core::option::Option::Some(wgpu::FragmentState {
+                            module: shader,
+                            entry_point: ::core::option::Option::Some("fs_main"),
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
+                            targets: if shows { &target } else { &[] },
+                        }),
+                        primitive: wgpu::PrimitiveState::default(),
+                        // What is nearer is greater, as in all of the game's depth.
+                        depth_stencil: ::core::option::Option::Some(wgpu::DepthStencilState {
+                            format: wgpu::TextureFormat::Depth32Float,
+                            depth_write_enabled: ::core::option::Option::Some(!shows),
+                            depth_compare: ::core::option::Option::Some(wgpu::CompareFunction::GreaterEqual),
+                            stencil: wgpu::StencilState::default(),
+                            bias: wgpu::DepthBiasState::default(),
+                        }),
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview_mask: ::core::option::Option::None,
+                        cache: ::core::option::Option::None,
+                    })
+                };
+                let cover_pipeline = by_depth(&cover_layout, &cover_shader, "vs_main", 24, &place_uv, false);
+                let hip_lens_pipeline = by_depth(&lens_layout, &lens_shader, "vs_tilted", 24, &place_uv, true);
+                let hip_reticle_pipeline = by_depth(&reticle_layout, &reticle_shader, "vs_tilted", 40, &on_lens, true);
                 let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
                     label: ::core::option::Option::Some("tacz_pip_sampler"),
                     address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -213,13 +300,20 @@ fn pip_hand_drawn(hand: &mut HandDrawn<'_>) {
                     sampler,
                     reticle_sampler,
                     uniform_buf,
-                    cached_view_ptr: 0,
+                    cached_view: ::core::option::Option::None,
                     lens_bg: ::core::option::Option::None,
                     cached_ret_id: 0,
                     reticle_tex: ::core::option::Option::None,
                     reticle_bg: ::core::option::Option::None,
                     reticle_vb: ::core::option::Option::None,
                     reticle_vb_bytes: 0,
+                    cover_bgl,
+                    cover_pipeline,
+                    hip_lens_pipeline,
+                    hip_reticle_pipeline,
+                    hip_vb: ::core::option::Option::None,
+                    depth: ::core::option::Option::None,
+                    atlas: ::core::option::Option::None,
                 }));
             }
 
@@ -265,9 +359,8 @@ fn pip_hand_drawn(hand: &mut HandDrawn<'_>) {
             hand.queue.write_buffer(&gpu.uniform_buf, 0, &uniforms);
 
             // Rebuild the lens bind group only when Horizon hands us a new target texture.
-            let tex_key = (scope_tex as *const wgpu::Texture) as usize;
-            if gpu.lens_bg.is_none() || gpu.cached_view_ptr != tex_key {
-                gpu.cached_view_ptr = tex_key;
+            if gpu.lens_bg.is_none() || gpu.cached_view.as_ref() != ::core::option::Option::Some(scope_tex) {
+                gpu.cached_view = ::core::option::Option::Some(scope_tex.clone());
                 gpu.lens_bg = ::core::option::Option::Some(
                     hand.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: ::core::option::Option::Some("tacz_pip_lens_bg"),
@@ -381,6 +474,135 @@ fn pip_hand_drawn(hand: &mut HandDrawn<'_>) {
             let Some(lens_bg) = gpu.lens_bg.as_ref() else {
                 return;
             };
+            if !payload.draw.aimed {
+                let seen_by = hand.view_proj.to_cols_array();
+                let corners = hand.hand.iter().map(|v| (v.pos, v.uv));
+                let Some(tilted) = payload.tilted(corners, &seen_by) else {
+                    return;
+                };
+                if gpu.depth.as_ref().is_none_or(|d| d.1 != hand.size) {
+                    let depth = hand.device.create_texture(&wgpu::TextureDescriptor {
+                        label: ::core::option::Option::Some("tacz_pip_hip_depth"),
+                        size: wgpu::Extent3d {
+                            width: hand.size[0].max(1),
+                            height: hand.size[1].max(1),
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Depth32Float,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        view_formats: &[],
+                        texture_binding_view_dimension: ::core::option::Option::None,
+                    });
+                    gpu.depth = ::core::option::Option::Some((depth.create_view(&wgpu::TextureViewDescriptor::default()), hand.size));
+                }
+                if let ::core::option::Option::Some(atlas) = hand.atlas
+                    && gpu.atlas.as_ref().is_none_or(|a| a.0 != *atlas)
+                {
+                    let seen = atlas.create_view(&wgpu::TextureViewDescriptor {
+                        dimension: ::core::option::Option::Some(wgpu::TextureViewDimension::D2),
+                        mip_level_count: ::core::option::Option::Some(1),
+                        array_layer_count: ::core::option::Option::Some(1),
+                        ..wgpu::TextureViewDescriptor::default()
+                    });
+                    let bound = hand.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: ::core::option::Option::Some("tacz_pip_cover_bg"),
+                        layout: &gpu.cover_bgl,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&seen),
+                        }],
+                    });
+                    gpu.atlas = ::core::option::Option::Some((atlas.clone(), bound));
+                }
+                let (lens, reticle, cover) = (
+                    tilted.lens.len() as u64,
+                    tilted.reticle.len() as u64,
+                    tilted.cover.len() as u64,
+                );
+                let need = lens + reticle + cover;
+                if gpu.hip_vb.as_ref().is_none_or(|b| b.1 < need) {
+                    let room = need.next_power_of_two().max(16384);
+                    let buffer = hand.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: ::core::option::Option::Some("tacz_pip_hip_vb"),
+                        size: room,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    gpu.hip_vb = ::core::option::Option::Some((buffer, room));
+                }
+                let (::core::option::Option::Some((buffer, _)), ::core::option::Option::Some((depth, _))) = (&gpu.hip_vb, &gpu.depth) else {
+                    return;
+                };
+                for (from, bytes) in [(0, &tilted.lens), (lens, &tilted.reticle), (lens + reticle, &tilted.cover)] {
+                    if !bytes.is_empty() {
+                        hand.queue.write_buffer(buffer, from, bytes);
+                    }
+                }
+                {
+                    let mut pass = hand.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: ::core::option::Option::Some("tacz_pip_cover_pass"),
+                        color_attachments: &[],
+                        depth_stencil_attachment: ::core::option::Option::Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: depth,
+                            depth_ops: ::core::option::Option::Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(0.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: ::core::option::Option::None,
+                        }),
+                        timestamp_writes: ::core::option::Option::None,
+                        occlusion_query_set: ::core::option::Option::None,
+                        multiview_mask: ::core::option::Option::None,
+                    });
+                    if let ::core::option::Option::Some((_, bound)) = &gpu.atlas
+                        && cover > 0
+                    {
+                        pass.set_pipeline(&gpu.cover_pipeline);
+                        pass.set_bind_group(0, bound, &[]);
+                        pass.set_vertex_buffer(0, buffer.slice(lens + reticle..need));
+                        pass.draw(0..(cover / 24) as u32, 0..1);
+                    }
+                }
+                let mut pass = hand.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: ::core::option::Option::Some("tacz_pip_hip_pass"),
+                    color_attachments: &[::core::option::Option::Some(wgpu::RenderPassColorAttachment {
+                        view: hand.color_view,
+                        resolve_target: ::core::option::Option::None,
+                        depth_slice: ::core::option::Option::None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: ::core::option::Option::Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth,
+                        depth_ops: ::core::option::Option::Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: ::core::option::Option::None,
+                    }),
+                    timestamp_writes: ::core::option::Option::None,
+                    occlusion_query_set: ::core::option::Option::None,
+                    multiview_mask: ::core::option::Option::None,
+                });
+                pass.set_pipeline(&gpu.hip_lens_pipeline);
+                pass.set_bind_group(0, lens_bg, &[]);
+                pass.set_vertex_buffer(0, buffer.slice(0..lens));
+                pass.draw(0..(lens / 24) as u32, 0..1);
+                if let ::core::option::Option::Some(bound) = gpu.reticle_bg.as_ref()
+                    && reticle > 0
+                {
+                    pass.set_pipeline(&gpu.hip_reticle_pipeline);
+                    pass.set_bind_group(0, bound, &[]);
+                    pass.set_vertex_buffer(0, buffer.slice(lens..lens + reticle));
+                    pass.draw(0..(reticle / 40) as u32, 0..1);
+                }
+                return;
+            }
             let color_attachments = [::core::option::Option::Some(wgpu::RenderPassColorAttachment {
                 view: hand.color_view,
                 resolve_target: ::core::option::Option::None,

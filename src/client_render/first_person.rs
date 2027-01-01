@@ -433,7 +433,7 @@ fn draw_mounted(
         draw.push();
         draw.translate(*at);
         for &root in &model.root_bones {
-            draw_attachment_recursive(draw, model, root, sprite, look.tint, false, None, false);
+            draw_attachment_recursive(draw, model, root, sprite, look.tint, false, false, None, false);
         }
         draw.pop();
     }
@@ -449,10 +449,12 @@ fn draw_mounted(
     // Single synchronized threshold (matches TaCZ `ads > 0.88`) so opaque `ocular` glass
     // and the PiP lens swap cleanly on the same frame with zero ghosting over the rifle.
     let aiming = look.ads >= 0.88;
+    // The lens shows its picture from the hip too, as the glass it is: turned with the gun.
+    let mut open = aiming;
     // Capture the active magnifying scope's lens circle straight from `draw.m` (O(1),
     // zero extra bone walk) so `hand_drawn` can composite the GPU PiP target + reticle.
-    if aiming
-        && pip_active
+    if pip_active
+        && (aiming || crate::config::SCOPE_HIP.get())
         && let Some(m) = mount_entry
         && let Some((mid, half)) = m.lens_shade
     {
@@ -461,14 +463,24 @@ fn draw_mounted(
         if p_mid[2] < -1e-4 && p_edge[2] < -1e-4 {
             let c = [p_mid[0] / -p_mid[2], p_mid[1] / -p_mid[2]];
             let e = [p_edge[0] / -p_edge[2], p_edge[1] / -p_edge[2]];
-            let radius_ratio = (e[0] - c[0]).hypot(e[1] - c[1]) * 1.00;
-            if radius_ratio > 1e-4 {
+            let mut radius_ratio = (e[0] - c[0]).hypot(e[1] - c[1]) * 1.00;
+            let corner = |x: f32, y: f32| draw.m.point([mid[0] + x * half, mid[1] + y * half, mid[2]]);
+            let corners = [corner(-1.0, 1.0), corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0)];
+            if !aiming {
+                // Seen at a slant it is narrower one way.
+                let up = draw.m.point([mid[0], mid[1] + half, mid[2]]);
+                radius_ratio = radius_ratio.max((up[0] / -up[2] - c[0]).hypot(up[1] / -up[2] - c[1]));
+            }
+            if radius_ratio > 1e-4 && (aiming || super::pip_scope::faces_the_eye(&corners)) {
+                open = true;
                 marks.pip_lens = Some(super::pip_scope::PipLensCapture {
                     center_ratio: c,
                     radius_ratio,
                     lens_center_view: p_mid,
                     lens_edge_view: p_edge,
                     scope_mat: draw.m.0,
+                    corners,
+                    aimed: aiming,
                 });
             }
         }
@@ -482,6 +494,7 @@ fn draw_mounted(
             sprite,
             look.tint,
             aiming,
+            open,
             beam,
             skip_pip_reticle,
         );
@@ -506,6 +519,7 @@ fn draw_attachment_recursive(
     sprite: &str,
     tint: u32,
     aiming: bool,
+    open: bool,
     beam: Option<(u32, f32)>,
     skip_pip_reticle: bool,
 ) {
@@ -534,8 +548,8 @@ fn draw_attachment_recursive(
     {
         draw_laser(draw, pivot, color, length);
     }
-    // From the hip the glass is its dark self; aiming hides `ocular*` so PiP shows cleanly.
-    if !aiming || !super::reticle::is_lens(&bone.name) {
+    // The glass is its dark self until something is shown in it.
+    if !open || !super::reticle::is_lens(&bone.name) {
         let saved = ends_with_ignore_case(&bone.name, "_illuminated").then(|| draw.draw.light());
         if let Some(light) = saved {
             draw.draw.set_light(fullbright_like(light));
@@ -560,6 +574,7 @@ fn draw_attachment_recursive(
             sprite,
             tint,
             aiming,
+            open,
             beam,
             skip_pip_reticle,
         );

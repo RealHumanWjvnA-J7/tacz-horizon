@@ -186,6 +186,15 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
+// A lens seen from the hip: its corners are where they are, and the hand may be before it.
+@vertex
+fn vs_tilted(@location(0) clip: vec4<f32>, @location(1) uv: vec2<f32>) -> VsOut {
+    var out: VsOut;
+    out.pos = clip;
+    out.uv = uv;
+    return out;
+}
+
 fn hash12(p: vec2<f32>) -> f32 {
     var p3 = fract(vec3<f32>(p.xyx) * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
@@ -354,6 +363,20 @@ fn vs_main(in: VsIn) -> VsOut {
     out.bright_alpha = in.bright_alpha;
     return out;
 }
+@vertex
+fn vs_tilted(
+    @location(0) clip: vec4<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) bright_alpha: vec2<f32>,
+    @location(3) on_lens: vec2<f32>,
+) -> VsOut {
+    var out: VsOut;
+    out.pos = clip;
+    out.ndc = vec2<f32>(u.center_x + on_lens.x * u.radius_x, u.center_y + on_lens.y * u.radius_y);
+    out.uv = uv;
+    out.bright_alpha = bright_alpha;
+    return out;
+}
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
@@ -368,6 +391,27 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     let rgb = texel.rgb * in.bright_alpha.x;
     return vec4<f32>(rgb, texel.a * in.bright_alpha.y * clamp(u.opening, 0.0, 1.0));
+}
+"#;
+
+/// Only the depth of what the hand holds, for the lens to be hidden by.
+pub const SCOPE_COVER_WGSL: &str = r#"
+@group(0) @binding(0) var atlas: texture_2d<f32>;
+struct Corner {
+    @builtin(position) at: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+@vertex
+fn vs_main(@location(0) clip: vec4<f32>, @location(1) uv: vec2<f32>) -> Corner {
+    return Corner(clip, uv);
+}
+@fragment
+fn fs_main(in: Corner) {
+    let size = vec2<f32>(textureDimensions(atlas));
+    let at = clamp(vec2<i32>(floor(in.uv * size)), vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
+    if (textureLoad(atlas, at, 0).a < 0.5) {
+        discard;
+    }
 }
 "#;
 
@@ -663,6 +707,11 @@ pub struct PipLensCapture {
     pub lens_edge_view: [f32; 3],
     /// Column-major 4×4 matrix of the scope attachment mount in hand view space.
     pub scope_mat: [f32; 16],
+    /// The corners of the square about the lens in hand view space: top left, bottom left, bottom right,
+    /// top right.
+    pub corners: [[f32; 3]; 4],
+    /// The eye is behind it. Otherwise it is seen from the hip, at a slant.
+    pub aimed: bool,
 }
 
 /// Full draw payload consumed by `pip_hand_drawn`.
@@ -677,6 +726,8 @@ pub struct PipDrawFrame {
     pub cam_yaw: f32,
     pub cam_pitch: f32,
     pub scope_mat: [f32; 16],
+    pub corners: [[f32; 3]; 4],
+    pub aimed: bool,
     pub hand_fov_deg: f32,
     pub opening: f32,
     pub time_s: f32,
@@ -700,6 +751,8 @@ impl Default for PipDrawFrame {
                 0.0, 0.0, 1.0, 0.0,
                 0.0, 0.0, 0.0, 1.0,
             ],
+            corners: [[-0.25, 0.25, -1.0], [-0.25, -0.25, -1.0], [0.25, -0.25, -1.0], [0.25, 0.25, -1.0]],
+            aimed: true,
             hand_fov_deg: 70.0,
             opening: 0.0,
             time_s: 0.0,
@@ -773,6 +826,43 @@ pub fn extract_hand_vp_view_space(
     mul_mat4(hand_view_proj, &view_inv)
 }
 
+/// The lens' plane is a hair behind the edge of its tube and the glass it stands for: how much nearer
+/// it is taken to be where hands and metal may be before it, as a share of its distance.
+pub const NEARER: f32 = 0.03;
+
+/// Whether a lens with these corners has its back, where the eye belongs, turned to the viewer.
+pub fn faces_the_eye(c: &[[f32; 3]; 4]) -> bool {
+    let d = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let (right, down) = (d(c[3], c[0]), d(c[1], c[0]));
+    let n = [
+        down[1] * right[2] - down[2] * right[1],
+        down[2] * right[0] - down[0] * right[2],
+        down[0] * right[1] - down[1] * right[0],
+    ];
+    let len = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-9);
+    // From the lens to the eye, which is where the view begins.
+    let to = [-c[0][0] - c[2][0], -c[0][1] - c[2][1], -c[0][2] - c[2][2]];
+    (n[0] * to[0] + n[1] * to[1] + n[2] * to[2]) / (len(n) * len(to)) > 0.15
+}
+
+fn clip_of(vp: &[f32; 16], p: [f32; 3]) -> [f32; 4] {
+    std::array::from_fn(|r| vp[r] * p[0] + vp[4 + r] * p[1] + vp[8 + r] * p[2] + vp[12 + r])
+}
+
+/// A lens seen from the hip, as corners in clip space for the renderer.
+#[derive(Default)]
+pub struct Tilted {
+    /// Of 24 bytes: the place and where in the picture it is.
+    pub lens: Vec<u8>,
+    /// Of 40 bytes: the place, where on the texture, how bright and clear, and where on the lens.
+    pub reticle: Vec<u8>,
+    /// What of the hand and the gun may be before it, of 24 bytes: the place and where on the atlas.
+    pub cover: Vec<u8>,
+}
+fn put(out: &mut Vec<u8>, all: &[f32]) {
+    all.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
+}
+
 /// Snapshot passed to `pip_hand_drawn` in one lock acquisition.
 pub struct PipRenderPayload {
     pub draw: PipDrawFrame,
@@ -830,6 +920,77 @@ impl PipRenderPayload {
             radii_ndc,
             hand_vp_view_space,
         })
+    }
+
+    /// The lens as it is seen from the hip. `hand` gives the corners of what the game drew in the hand, four
+    /// to a face, and where they are on the atlas; `seen_by` is the matrix they are seen by.
+    pub fn tilted(&self, hand: impl Iterator<Item = ([f32; 3], [f32; 2])>, seen_by: &[f32; 16]) -> Option<Tilted> {
+        let vp = self.hand_vp_view_space?;
+        let nearer = |p: [f32; 3]| {
+            let mut c = clip_of(&vp, p);
+            c[2] *= 1.0 + NEARER;
+            c
+        };
+        let c = self.draw.corners.map(nearer);
+        if c.iter().any(|c| c[3] <= 1e-4) {
+            return None;
+        }
+        let mut out = Tilted::default();
+        let uv = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]];
+        for i in [0, 1, 2, 0, 2, 3] {
+            put(&mut out.lens, &c[i]);
+            put(&mut out.lens, &uv[i]);
+        }
+        // The reticle lies in the lens: from the hip no eye is behind it to see it anywhere else.
+        if let Some(ret) = &self.draw.reticle {
+            let m = &self.draw.scope_mat;
+            let k = self.draw.corners;
+            // The mount's own frame has the lens level: its middle and half its width tell it all.
+            let mid: [f32; 3] = std::array::from_fn(|i| (k[0][i] + k[2][i]) * 0.5);
+            let (x, y) = ([m[0], m[1], m[2]], [m[4], m[5], m[6]]);
+            let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            let half: [f32; 3] = std::array::from_fn(|i| (k[3][i] - k[0][i]) * 0.5);
+            let (wide, own) = (dot(half, half).sqrt().max(1e-9), dot(x, x).sqrt().max(1e-9));
+            for q in &ret.quads {
+                let [u0, v0, u1, v1] = q.uv.map(|v| v / 16.0);
+                let uv = [[u0, v0], [u0, v1], [u1, v1], [u1, v0]];
+                let bright = if q.illuminated { 1.0 } else { 0.85 };
+                let at = q.corners.map(|p| {
+                    let v: [f32; 3] = std::array::from_fn(|r| m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r] - mid[r]);
+                    [dot(v, x) / own / wide, dot(v, y) / own / wide]
+                });
+                for i in [0, 1, 2, 0, 2, 3] {
+                    let on: [f32; 3] = std::array::from_fn(|r| mid[r] + (x[r] * at[i][0] + y[r] * at[i][1]) / own * wide);
+                    let mut clip = nearer(on);
+                    clip[2] *= 1.0005;
+                    put(&mut out.reticle, &clip);
+                    put(&mut out.reticle, &uv[i]);
+                    put(&mut out.reticle, &[bright, 1.0]);
+                    put(&mut out.reticle, &at[i]);
+                }
+            }
+        }
+        // Only what may be over the lens is looked at again.
+        let on = c.map(|c| [c[0] / c[3], c[1] / c[3]]);
+        let low: [f32; 2] = std::array::from_fn(|i| on.iter().map(|p| p[i]).fold(f32::MAX, f32::min));
+        let high: [f32; 2] = std::array::from_fn(|i| on.iter().map(|p| p[i]).fold(f32::MIN, f32::max));
+        let mut face = [([0.0; 4], [0.0; 2]); 4];
+        for (n, (p, uv)) in hand.enumerate() {
+            face[n % 4] = (clip_of(seen_by, p), uv);
+            if n % 4 < 3 {
+                continue;
+            }
+            let all = |f: &dyn Fn(&[f32; 4]) -> bool| face.iter().all(|(c, _)| f(c));
+            let past = (0..2).any(|i| all(&|c| c[i] > high[i] * c[3]) || all(&|c| c[i] < low[i] * c[3]));
+            if past || all(&|c| c[3] <= 1e-4) {
+                continue;
+            }
+            for i in [0, 1, 2, 0, 2, 3] {
+                put(&mut out.cover, &face[i].0);
+                put(&mut out.cover, &face[i].1);
+            }
+        }
+        Some(out)
     }
 
     /// Writes two triangles per reticle quad as packed little-endian vertex bytes
@@ -900,6 +1061,8 @@ impl PipRenderPayload {
 
 struct PipSharedState {
     camera: PipCameraRequest,
+    /// How wide the lens was seen in the last frame that had one.
+    lens_ratio: Option<f32>,
     draw: PipDrawFrame,
     decals: Vec<PipDecal>,
     dust: Vec<PipDustPuff>,
@@ -915,6 +1078,7 @@ impl Default for PipSharedState {
     fn default() -> Self {
         Self {
             camera: PipCameraRequest::default(),
+            lens_ratio: None,
             draw: PipDrawFrame::default(),
             decals: Vec::new(),
             dust: Vec::new(),
@@ -1203,6 +1367,7 @@ pub fn take_camera_request() -> PipCameraRequest {
 
 pub fn set_draw_frame(frame: PipDrawFrame) {
     if let Ok(mut s) = state().lock() {
+        s.lens_ratio = Some(frame.radius_ratio).filter(|r| frame.active && *r > 1e-4);
         s.draw = frame;
     }
 }
@@ -1212,6 +1377,7 @@ pub fn clear_draw_frame() {
         s.draw.active = false;
         s.draw.opening = 0.0;
         s.draw.reticle = None;
+        s.lens_ratio = None;
     }
 }
 
@@ -1220,8 +1386,11 @@ pub fn last_lens_radius_ratio() -> Option<f32> {
     state()
         .lock()
         .ok()
-        .filter(|s| s.draw.active && s.draw.radius_ratio > 1e-4)
-        .map(|s| s.draw.radius_ratio)
+        .and_then(|s| s.lens_ratio)
+}
+/// How many pixels the scope's picture has each way: from the hip the lens is small.
+pub fn picture_size(ads: f32) -> u32 {
+    if ads > 0.3 { DEFAULT_PIP_SIZE } else { DEFAULT_PIP_SIZE / 2 }
 }
 
 /// Computes the secondary `WorldView` vertical FOV so that the circular lens quad displays
@@ -1274,8 +1443,10 @@ where
     if !s.draw.active || s.draw.opening <= 0.01 {
         return;
     }
+    // Each frame that draws the gun says so anew: what isn't in the hand any more has no lens.
+    s.draw.active = false;
     let Some(payload) = PipRenderPayload::from_frame_with_hand_vp(
-        s.draw.clone(),
+        PipDrawFrame { active: true, ..s.draw.clone() },
         screen_size,
         Some(hand_view_proj),
     ) else {
@@ -1430,5 +1601,30 @@ mod tests {
         assert!((payload.center_ndc[1] - (-0.05)).abs() < 1e-4);
         assert!((payload.radii_ndc[0] - 0.2 / (tan_half * aspect)).abs() < 1e-4);
         assert!((payload.radii_ndc[1] - 0.2 / tan_half).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_lens_from_the_hip_is_where_it_is_and_covered_by_what_is_near() {
+        let square = |z: f32, h: f32| [[-h, h, z], [-h, -h, z], [h, -h, z], [h, h, z]];
+        assert!(faces_the_eye(&square(-1.0, 0.1)));
+        // Its front shows nothing.
+        let [a, b, c, d] = square(-1.0, 0.1);
+        assert!(!faces_the_eye(&[d, c, b, a]));
+        let mut vp = [0.0; 16];
+        (vp[0], vp[5], vp[11], vp[14]) = (1.0, 1.0, -1.0, 0.05);
+        let view = horizon_view_matrix(0.0, 0.0);
+        let frame = PipDrawFrame { active: true, opening: 1.0, aimed: false, corners: square(-1.0, 0.1), ..Default::default() };
+        let by = mul_mat4(&vp, &view);
+        let p = PipRenderPayload::from_frame_with_hand_vp(frame, [800, 800], Some(by)).unwrap();
+        let back = transpose_mat4(&view);
+        let world = |p: [f32; 3]| -> [f32; 3] { std::array::from_fn(|r| back[r] * p[0] + back[4 + r] * p[1] + back[8 + r] * p[2]) };
+        let over = square(-0.5, 0.02).map(|p| (world(p), [0.0; 2]));
+        let beside = square(-0.5, 0.02).map(|[x, y, z]| (world([x + 0.4, y, z]), [0.0; 2]));
+        let t = p.tilted(over.into_iter().chain(beside), &by).unwrap();
+        assert_eq!((t.lens.len(), t.cover.len(), t.reticle.len()), (6 * 24, 6 * 24, 0));
+        let f = |n: usize| f32::from_le_bytes(t.lens[n * 4..n * 4 + 4].try_into().unwrap());
+        assert!((f(0) + 0.1).abs() < 1e-5 && (f(1) - 0.1).abs() < 1e-5 && (f(3) - 1.0).abs() < 1e-5, "{} {} {}", f(0), f(1), f(3));
+        assert!(f(2) > 0.05, "a hair nearer than it is");
+        assert!(picture_size(0.0) < picture_size(1.0));
     }
 }

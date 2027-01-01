@@ -5,6 +5,7 @@ use super::*;
 use crate::client_render::ClientRenderState;
 use crate::gun_fsm::actions::Turn;
 use crate::gun_fsm::attachment_cache::AttachmentCacheProperty;
+use crate::gun_fsm::item_state::AttachmentStack;
 use crate::gun_fsm::aux_actions::get_melee_cooldown_ms;
 use crate::gun_fsm::reload_bolt::effective_max_ammo;
 use crate::gun_fsm::script::GunScripts;
@@ -588,4 +589,45 @@ fn pictures() {
             drop(sim);
         }
     }
+}
+
+/// Every scope that magnifies shows its picture from the hip, and hands or metal hide little of it.
+/// `TACZ_PICTURES=<folder>` writes what it looks like.
+#[test]
+fn a_scope_shows_its_picture_from_the_hip() {
+    let (Some(store), Some(dir)) = (pack(), std::env::var_os("TACZ_PACK_DIR")) else { return };
+    let mut render = ClientRenderState::default();
+    render.assets.load_from_dir(std::path::Path::new(&dir));
+    crate::client_render::pip_scope::mark_pip_hooked();
+    let mut scopes: Vec<ResourceId> = store.attachments_index.keys().cloned().collect();
+    scopes.sort();
+    let guns = { let mut g = guns(store); g.sort(); g };
+    let (mut told, mut bad, mut shots) = (String::new(), 0, Vec::new());
+    for scope in &scopes {
+        let fits = guns.iter().filter(|g| crate::gunpack::adapters::allows_direct(store, g, scope));
+        for gun in fits.step_by(7).take(2) {
+            let data = store.get_gun_data(gun).unwrap();
+            let mut item = GunItemState::new_for_gun(gun.clone(), data);
+            item.attachments.insert(crate::gunpack::item_data::AttachmentType::Scope, AttachmentStack::new(scope.clone()));
+            render.set_held_item_env(&item, 30);
+            render.switch_held_gun(None, store, gun);
+            for _ in 0..60 {
+                render.anim_fsm.tick(0.05);
+            }
+            let mut skins = render.skins(store, gun);
+            render.scope_skin(store, scope, &mut skins);
+            let mut c = render.picture(store, &item, &skins, 0.0);
+            let Some((seen, pixels)) = c.show_lens() else { continue };
+            bad += usize::from(seen < 0.6);
+            told += &format!("{scope} on {gun}: {:.0}% of {pixels} pixels\n", seen * 100.0);
+            shots.push(c);
+            let mut aimed = render.picture(store, &item, &skins, 1.0);
+            assert!(aimed.show_lens().is_some_and(|l| l.0 == 1.0), "{scope} on {gun} aimed");
+        }
+    }
+    println!("{told}");
+    if let Ok(to) = std::env::var("TACZ_PICTURES") {
+        crate::client_render::picture::sheet(&std::path::Path::new(&to).join("hip.png"), &shots, 5);
+    }
+    assert!(shots.len() > 10 && bad == 0, "{bad} of {}\n{told}", shots.len());
 }

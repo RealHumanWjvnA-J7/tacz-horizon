@@ -779,8 +779,6 @@ impl TaczMod {
                             && m.lens_shade.is_some()
                     })
             {
-                // Fully opaque once `first_person` snaps past `ads >= 0.88` (no semi-transparent
-                // lens ghosting over the rifle receiver).
                 let (cam_yaw, cam_pitch) = host
                     .camera()
                     .map(|c| (c.yaw, c.pitch))
@@ -800,6 +798,8 @@ impl TaczMod {
                         cam_yaw,
                         cam_pitch,
                         scope_mat: lens.scope_mat,
+                        corners: lens.corners,
+                        aimed: lens.aimed,
                         hand_fov_deg: HORIZON_HAND_FOV_DEG,
                         opening: 1.0,
                         time_s: cr.elapsed_s,
@@ -1015,8 +1015,10 @@ impl TaczMod {
         } else {
             None
         };
+        // The picture is wanted from the hip too; only aiming keeps the view around it as wide as it is.
+        let mut asked = false;
         if let Some(scope_m) = pip_scope
-            && ads > 0.02
+            && (ads > 0.02 || config::SCOPE_HIP.get() && host.camera_type().is_first_person())
             && crate::client_render::pip_scope::is_pip_enabled()
             && let Some(player) = host.local_player()
             && let (Some(pos), Some(rot)) =
@@ -1036,14 +1038,19 @@ impl TaczMod {
                     pitch: rot[1],
                     roll: 0.0,
                     fov_deg: pip_fov,
-                    size: crate::client_render::pip_scope::DEFAULT_PIP_SIZE,
+                    size: crate::client_render::pip_scope::picture_size(ads),
                     thermal_mode: scope_m.lens_params.vision_mode,
                 },
             );
+            asked = true;
+        }
+        if asked && ads > 0.02 {
             // True Picture-in-Picture: keep outer world FOV unzoomed while the lens magnifies.
             cr.last_world_fov_deg = event.degrees;
         } else {
-            crate::client_render::pip_scope::clear_camera_request();
+            if !asked {
+                crate::client_render::pip_scope::clear_camera_request();
+            }
             let style = {
                 let disp = cr
                     .last_held_gun

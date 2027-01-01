@@ -93,6 +93,7 @@ pub const DEFAULT_DESTROY_BLOCKS: &[&str] = &["#c:glass_blocks", "#c:glass_panes
 pub static HOLD_TO_CRAWL: Flag = Flag::new("hold_to_crawl", false, KEYS);
 pub static HIDE_BODY_GUNS: Flag = Flag::new("disable_hotbar_gun_render", false, RENDER);
 pub static SCOPE_LENS: Flag = Flag::new("enable_scope_lens", true, RENDER);
+pub static SCOPE_HIP: Flag = Flag::new("scope_lens_from_hip", true, RENDER);
 pub static MOVEMENT_FOV_OFF: Flag = Flag::new("disable_movement_attribute_fov", true, RENDER);
 pub static AIRBORNE_HIP_SPREAD: Flag = Flag::new("use_hip_fire_inaccuracy_while_airborne", false, GUN);
 pub static BULLET_HOLE_LIFE: Number =
@@ -177,10 +178,10 @@ pub static BULLET_SPEED: Number = Number::new("global_speed_modifier", 2.0, 0.1,
 /// How far shots from the hip stray: 1 is the packs' own spread, 0 none. Aimed shots don't change.
 pub static HIP_SPREAD: Number = Number::new("hip_fire_spread", 1.0, 0.0, 2.0, 0.1, GUN);
 
-const FLAGS: [&Flag; 38] = [
+const FLAGS: [&Flag; 39] = [
     &CRAWL_WITHOUT_GUN, &RESPAWN_RELOAD, &LASER_FADE, &TACZ_IDS, &HEAD_BOXES, &HITBOX_LATENCY_FIX,
     &TABLE_FILTER_BY_HAND,
-    &HOLD_TO_CRAWL, &HIDE_BODY_GUNS, &SCOPE_LENS, &MOVEMENT_FOV_OFF, &AIRBORNE_HIP_SPREAD,
+    &HOLD_TO_CRAWL, &HIDE_BODY_GUNS, &SCOPE_LENS, &SCOPE_HIP, &MOVEMENT_FOV_OFF, &AIRBORNE_HIP_SPREAD,
     &INTERACT_HINT, &HIT_EXTRA_PARTICLES,
     &HOLD_TO_AIM, &AUTO_RELOAD, &GUN_HUD, &KILL_AMOUNT_ENABLE, &MUZZLE_SMOKE, &BULLET_TRACER,
     &HIT_PARTICLES, &CREATIVE_CONSUMES_AMMO, &AUTO_DOWNLOAD_DEFAULT_PACK, &ENABLE_CRAWL,
@@ -220,6 +221,7 @@ const WORDS: &[(&str, &str, &str)] = &[
     ("hold_to_crawl", "Hold To Crawl", "Lie down only while the key is held, instead of until it is pressed again"),
     ("disable_hotbar_gun_render", "Hide guns on the body", "Don't show the guns players carry on their backs and hips"),
     ("enable_scope_lens", "Magnifying scopes", "Draws what a scope magnifies inside its lens. Off, the whole view is magnified"),
+    ("scope_lens_from_hip", "Scope picture without aiming", "A scope's lens shows its picture all the time, not only while you aim through it"),
     ("disable_movement_attribute_fov", "Steady view with guns", "The weight of a gun doesn't change the field of view"),
     ("use_hip_fire_inaccuracy_while_airborne", "Hip spread in the air", "Shots in a jump stray as from the hip, aimed or not"),
     ("bullet_hole_particle_life", "Bullet hole life", "Ticks that a bullet hole stays. Up to half as long again at random"),
