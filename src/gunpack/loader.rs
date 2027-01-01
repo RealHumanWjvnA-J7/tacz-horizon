@@ -843,13 +843,14 @@ fn parse_virtual_data_layer(
             };
             out.recipe_filters.insert(id, filter);
         } else if let Some(sub) = rest.strip_prefix("recipe/").and_then(|s| s.strip_suffix(".json")) {
-            let (Some(id), Some(recipe)) = (
+            let (Some(id), Some(mut recipe)) = (
                 ResourceId::new(ns, sub).ok(),
                 try_parse_utf8_jsonc::<GunSmithTableRecipe>(bytes, rel),
             ) else {
                 continue;
             };
             if recipe.recipe_type.to_string() == GUN_SMITH_TABLE_RECIPE_TYPE {
+                recipe.result.settle();
                 out.recipes.insert(id, recipe);
             }
         } else if !namespaces_with_v121_recipe.contains(ns)
@@ -857,13 +858,14 @@ fn parse_virtual_data_layer(
                 .strip_prefix("recipes/")
                 .and_then(|s| s.strip_suffix(".json"))
         {
-            let (Some(id), Some(recipe)) = (
+            let (Some(id), Some(mut recipe)) = (
                 ResourceId::new(ns, sub).ok(),
                 try_parse_utf8_jsonc::<GunSmithTableRecipe>(bytes, rel),
             ) else {
                 continue;
             };
             if recipe.recipe_type.to_string() == GUN_SMITH_TABLE_RECIPE_TYPE {
+                recipe.result.settle();
                 out.recipes.insert(id, recipe);
             }
         } else if let Some((kind, file)) = rest.split_once('/')

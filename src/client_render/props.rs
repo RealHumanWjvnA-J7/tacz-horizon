@@ -13,7 +13,7 @@ use mod_api::{
 };
 
 use super::ClientRenderState;
-use super::bedrock_geo::{bake_model, parse_bedrock_geo, to_horizon_pos};
+use super::bedrock_geo::{BakedBone, BakedGeoModel, bake_model, parse_bedrock_geo, to_horizon_pos};
 use super::bench::{Bench, ICON, Quad, element_quads, icon, quads, upload};
 use super::display_data::DecodedTexture;
 use super::third_person::{draw_tp_attachment, hang};
@@ -26,15 +26,15 @@ use crate::runtime::TaczRuntime;
 /// How far a model that faces north is turned for each of `FACINGS`.
 const TURNS: [f32; 4] = [180.0, 90.0, 0.0, -90.0];
 const FULL_LIGHT: u32 = 0x00F0_00F0;
-/// How far off these are drawn, in blocks.
-const SEEN_FROM: f64 = 128.0;
-
 /// The models, loaded once.
 #[derive(Clone)]
 pub struct PropsCache {
     target: Option<Arc<Bench>>,
     /// The part of the target that falls over, and what about.
     target_disc: Option<(Arc<Bench>, [f32; 3])>,
+    /// The head of whoever it is named after, and the two of the minecart's.
+    target_head: Option<Arc<Bench>>,
+    cart_heads: Option<Arc<Bench>>,
     statue: Option<Arc<Bench>>,
     /// Plain and glowing, each straight and round a corner.
     boards: [[Option<Arc<Bench>>; 2]; 2],
@@ -61,6 +61,25 @@ fn read_png_res(host: &dyn ClientHost, id: &str) -> Option<DecodedTexture> {
     DecodedTexture::decode_png(&bytes).ok()
 }
 
+/// The bones of a model with something in them: those under `only`, if it is given, but none under
+/// one of `skip`.
+fn parts_of<'a>(model: &'a BakedGeoModel, skip: &[&str], only: Option<&str>) -> Vec<&'a BakedBone> {
+    let under = |bone: &BakedBone, is: &dyn Fn(&str) -> bool| {
+        let mut at = Some(bone);
+        while let Some(b) = at {
+            if is(&b.name) {
+                return true;
+            }
+            at = b.parent_idx.map(|i| &model.bones[i]);
+        }
+        false
+    };
+    let wanted = |b: &&BakedBone| {
+        !under(b, &|n| skip.contains(&n)) && only.is_none_or(|o| under(b, &|n| n.starts_with(o)))
+    };
+    model.bones.iter().filter(wanted).collect()
+}
+
 fn load_bedrock_prop(
     host: &mut dyn ClientHost,
     geo_res: &str,
@@ -75,10 +94,8 @@ fn load_bedrock_prop(
     let geo_text = std::str::from_utf8(&bytes).ok()?;
     let mut model = bake_model(&parse_bedrock_geo(geo_text).ok()?);
     super::reticle::flatten(&mut model);
-    let q: Vec<Quad> = model
-        .bones
-        .iter()
-        .filter(|b| !skip_bones.contains(&b.name.as_str()) && only.is_none_or(|o| b.name == o))
+    let q: Vec<Quad> = parts_of(&model, skip_bones, only)
+        .into_iter()
         .flat_map(|b| {
             let glows = b.name.ends_with("_illuminated");
             b.faces
@@ -236,7 +253,8 @@ pub fn prepare(host: &mut dyn ClientHost, cr: &mut ClientRenderState) {
     let _ = load_bedrock_prop(host, target.0, target.1, target.2, Some("tacz:prop/target_icon"), 195.0, &["head"], None);
     let skip = ["head", "target_upper"];
     let post = load_bedrock_prop(host, target.0, target.1, target.2, None, 0.0, &skip, None);
-    let disc = load_bedrock_prop(host, target.0, target.1, target.2, None, 0.0, &[], Some("target_upper"));
+    let disc = load_bedrock_prop(host, target.0, target.1, target.2, None, 0.0, &["head"], Some("target_upper"));
+    let head = load_bedrock_prop(host, target.0, target.1, target.2, None, 0.0, &[], Some("head"));
     let statue = load_bedrock_prop(
         host,
         "tacz:models/bedrock/statue.json",
@@ -294,7 +312,19 @@ pub fn prepare(host: &mut dyn ClientHost, cr: &mut ClientRenderState) {
         &["head", "head2"],
         None,
     );
+    let cart_heads = load_bedrock_prop(
+        host,
+        "tacz:models/bedrock/target_minecart.json",
+        "tacz:textures/entity/target_minecart.png",
+        "tacz:prop/target_minecart",
+        None,
+        0.0,
+        &[],
+        Some("head"),
+    );
     cr.props = Some(PropsCache {
+        target_head: head.map(|h| h.0),
+        cart_heads: cart_heads.map(|h| h.0),
         target: post.map(|p| p.0),
         target_disc: disc,
         statue: statue.map(|s| s.0),
@@ -327,8 +357,8 @@ fn hung(
     let is = |key: &std::sync::OnceLock<mod_api::ItemKey>| key.get() == Some(&stack.item());
     if is(&runtime.gun_key) {
         let Some(item) = GunItemState::read_from_stack(stack) else { return true };
-        let Some(model) = cr.get_or_bake_gun_model(store, &item.gun_id).cloned() else { return false };
-        let Some(sprite) = cr.resolve_remote_gun_sprite(store, &item.gun_id) else { return true };
+        // What hangs here is drawn once for near and far.
+        let Some((model, sprite)) = cr.gun_from_outside(host, store, &item.gun_id, 1.0) else { return false };
         let scale = cr.assets.resolve_gun_display(store, &item.gun_id).map_or([1.2; 3], |d| d.transform.scale.fixed);
         super::mounted::upload(host, cr, store, &item);
         let mounted = super::mounted::mounted_on(cr, store, &item);
@@ -389,6 +419,40 @@ fn flat(draw: &mut dyn BlockEntityDrawContext, cr: &ClientRenderState, slot: Opt
     let Some((sprite, ..)) = slot.and_then(|s| super::slot_icon::resolve_slot_sprite(cr, s)) else { return false };
     let h = 0.5;
     draw.quad(&sprite, [[h, h, 0.0], [h, -h, 0.0], [-h, -h, 0.0], [-h, h, 0.0]], [0.0, 0.0, 16.0, 16.0], 0xFF_FFFF)
+}
+
+/// The skin of a player this client knows of, by name. Anyone else gets the plain one.
+fn skin_of(host: &dyn ClientHost, name: &str) -> String {
+    let session = host.client_session();
+    let who = session
+        .client_player_infos()
+        .and_then(|all| all.into_iter().find(|p| p.player.name.eq_ignore_ascii_case(name)).map(|p| p.player.uuid));
+    who.and_then(|who| session.client_player_skins()?.entries.into_iter().find(|s| s.uuid == who).map(|s| s.skin))
+        .unwrap_or_else(|| PLAIN_SKIN.to_owned())
+}
+const PLAIN_SKIN: &str = "entity/player/wide/steve";
+/// Draws heads in a skin. One the game can't draw here is the plain one.
+fn heads(draw: &mut dyn BlockEntityDrawContext, model: &Bench, skin: &str) {
+    for (corners, uv, ..) in &model.quads {
+        if !draw.quad(skin, *corners, *uv, 0xFF_FFFF) {
+            let _ = draw.quad(PLAIN_SKIN, *corners, *uv, 0xFF_FFFF);
+        }
+    }
+}
+/// Once a second: whose heads the target minecarts near carry.
+pub fn look_at_carts(host: &dyn ClientHost, cr: &mut ClientRenderState) {
+    cr.cart_skins.clear();
+    let Some(player) = host.local_player().map(|p| p.entity()) else { return };
+    let (Some(level), Some(at)) = (player.level(host), player.position(host)) else { return };
+    let r = 64.0;
+    for e in level.entities_in(host, at.map(|v| v - r), at.map(|v| v + r)).unwrap_or_default() {
+        if e.kind(host).is_some_and(|k| k.id(host) == crate::props::ENTITY_TARGET_MINECART_ID)
+            && let Ok(Some(name)) = e.custom_name(host)
+            && let Ok(name) = host.text_string(&name)
+        {
+            cr.cart_skins.insert(e.id(), skin_of(host, &name));
+        }
+    }
 }
 
 /// The pegboards and the display case, with what is on them.
@@ -463,7 +527,7 @@ impl BlockEntityPart for WallRender {
         }
     }
     fn block_entity_view_distance(&self, _: &dyn ClientHost, event: &mut BlockEntityViewDistanceEvent<'_>) {
-        event.distance = SEEN_FROM;
+        event.distance = f64::from(crate::config::TARGET_SEEN.get());
     }
 }
 
@@ -498,13 +562,7 @@ pub fn outline(host: &dyn ClientHost, draw: &mut dyn WorldDrawContext) {
     let mut lines = Vec::new();
     let mut round = |slot: usize, colour: u32| {
         let [lo, hi] = wall.slot_box(pos, slot);
-        let corner = |n: usize| std::array::from_fn(|i| if n >> i & 1 == 0 { lo[i] } else { hi[i] });
-        for a in 0..8 {
-            for axis in (0..3).filter(|i| a >> i & 1 == 0) {
-                let (from, to): ([f64; 3], [f64; 3]) = (corner(a), corner(a | 1 << axis));
-                lines.push(WorldLine::new(from, to, colour, 2.0, WorldDepth::ThroughWalls));
-            }
-        }
+        box_lines(lo, hi, colour, WorldDepth::ThroughWalls, &mut lines);
     };
     if player.is_crouching(host) == Some(true) {
         shown.items.iter().filter(|i| wall.active(i.0)).for_each(|i| round(i.0, 0xFFFF_0000));
@@ -513,6 +571,50 @@ pub fn outline(host: &dyn ClientHost, draw: &mut dyn WorldDrawContext) {
     }
     if !lines.is_empty() {
         let _ = draw.lines(&lines);
+    }
+}
+
+/// Where a hit counts as one to the head, on whoever is near (`RenderHeadShotAABB`).
+pub fn head_boxes(host: &dyn ClientHost, runtime: &TaczRuntime, draw: &mut dyn WorldDrawContext) {
+    if !crate::config::HEAD_BOXES.get() {
+        return;
+    }
+    let Some(player) = host.local_player().map(|p| p.entity()) else { return };
+    let (Some(level), Some(at)) = (player.level(host), player.position(host)) else { return };
+    let mut lines = Vec::new();
+    for e in level.entities_in(host, at.map(|v| v - 32.0), at.map(|v| v + 32.0)).unwrap_or_default() {
+        if e == player || host.living(e).is_none() {
+            continue;
+        }
+        let (Some(feet), Some([lo, hi])) = (e.position(host), e.bounding_box(host)) else { continue };
+        let own = e.kind(host).and_then(|k| {
+            runtime.ballistics.try_lock().ok()?.headshot_registry.get(&k.id(host)).map(|b| [b.min, b.max])
+        });
+        let Some([a, b]) = own.or_else(|| {
+            let (eye, half) = (e.eye_height(host)?, (hi[0] - lo[0]) / 2.0);
+            Some([[-half, eye - 0.25, -half], [half, eye + 0.25, half]])
+        }) else {
+            continue;
+        };
+        box_lines(
+            [0, 1, 2].map(|i| feet[i] + a[i] - 0.01),
+            [0, 1, 2].map(|i| feet[i] + b[i] + 0.01),
+            0xFFFF_FF00,
+            WorldDepth::Tested,
+            &mut lines,
+        );
+    }
+    if !lines.is_empty() {
+        let _ = draw.lines(&lines);
+    }
+}
+fn box_lines(lo: [f64; 3], hi: [f64; 3], colour: u32, depth: WorldDepth, out: &mut Vec<WorldLine>) {
+    let corner = |n: usize| std::array::from_fn(|i| if n >> i & 1 == 0 { lo[i] } else { hi[i] });
+    for a in 0..8 {
+        for axis in (0..3).filter(|i| a >> i & 1 == 0) {
+            let (from, to): ([f64; 3], [f64; 3]) = (corner(a), corner(a | 1 << axis));
+            out.push(WorldLine::new(from, to, colour, 2.0, depth));
+        }
     }
 }
 
@@ -556,6 +658,7 @@ impl BlockEntityPart for TargetRender {
         let Ok(cr) = self.runtime.client_render.lock() else { return };
         let Some(props) = cr.props.clone() else { return };
         let fallen = cr.fallen.get(&event.pos).copied();
+        let named = crate::props::target_name(&event.entity.nbt);
         drop(cr);
         let draw = &mut *event.draw;
         draw.push();
@@ -572,14 +675,21 @@ impl BlockEntityPart for TargetRender {
                 draw.rotate_about([1.0, 0.0, 0.0], turn, *about);
             }
             quads(draw, disc);
+            if let (Some(model), Some(name)) = (&props.target_head, &named) {
+                heads(draw, model, &skin_of(host, name));
+            }
         }
         draw.pop();
         // A falling one is drawn anew each frame, and so is one that lies: its state brings it back.
-        if fallen.is_none() && property(&name, "stand") != Some("false") && props.target_disc.is_some() {
+        // A named one waits for its player's skin.
+        if named.is_none() && fallen.is_none() && property(&name, "stand") != Some("false") && props.target_disc.is_some() {
             draw.keep();
         }
     }
 
+    fn block_entity_update_tag(&self, event: &mut BlockEntityUpdateTagEvent<'_>) -> Option<Compound> {
+        Some(event.entity.nbt.clone())
+    }
     fn block_entity_render_bounding_box(&self, _: &dyn ClientHost, event: &mut BlockEntityRenderBoundingBoxEvent<'_>) {
         for i in [0, 2] {
             event.bounds[i] -= 1.5;
@@ -588,7 +698,7 @@ impl BlockEntityPart for TargetRender {
         event.bounds[4] += 1.0;
     }
     fn block_entity_view_distance(&self, _: &dyn ClientHost, event: &mut BlockEntityViewDistanceEvent<'_>) {
-        event.distance = SEEN_FROM;
+        event.distance = f64::from(crate::config::TARGET_SEEN.get());
     }
 }
 
@@ -663,7 +773,7 @@ impl BlockEntityPart for StatueRender {
         event.bounds[4] += 2.0;
     }
     fn block_entity_view_distance(&self, _: &dyn ClientHost, event: &mut BlockEntityViewDistanceEvent<'_>) {
-        event.distance = SEEN_FROM;
+        event.distance = f64::from(crate::config::TARGET_SEEN.get());
     }
 }
 
@@ -674,13 +784,19 @@ pub struct CartRender {
 }
 impl EntityRenderer for CartRender {
     fn submit(&self, entity: &EntityRenderState, draw: &mut dyn BlockEntityDrawContext) -> Result<(), String> {
-        let model = self.runtime.client_render.lock().ok().and_then(|cr| cr.props.as_ref()?.cart.clone());
-        if let Some(model) = model {
+        let Ok(cr) = self.runtime.client_render.lock() else { return Ok(()) };
+        let Some(props) = cr.props.clone() else { return Ok(()) };
+        let skin = cr.cart_skins.get(&entity.id).cloned();
+        drop(cr);
+        if let Some(model) = props.cart {
             draw.push();
             // The model lies along its tracks as the game's minecarts do, a quarter turn from ahead.
             draw.rotate_about([0.0, 1.0, 0.0], -(entity.yaw + 90.0), [0.0; 3]);
             draw.scale([1.125; 3]);
             quads(draw, &model);
+            if let (Some(model), Some(skin)) = (props.cart_heads, skin) {
+                heads(draw, &model, &skin);
+            }
             draw.pop();
         }
         Ok(())
@@ -779,6 +895,24 @@ mod tests {
         let down: Vec<f32> = (0..3).scan(0.0, |r, _| { *r = fall(*r, false); Some(*r) }).collect();
         assert_eq!(down, [45.0, 90.0, 90.0]);
         assert_eq!((0..5).fold(90.0, |r, _| fall(r, true)), 0.0);
+    }
+
+    /// What falls of a target is apart from what stands, and heads are apart from both.
+    #[test]
+    fn a_target_comes_apart_into_post_disc_and_head() {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/tacz/models/bedrock");
+        let faces = |model: &str, skip: &[&str], only: Option<&str>| {
+            let text = std::fs::read_to_string(assets.join(model)).unwrap();
+            let m = bake_model(&parse_bedrock_geo(&text).unwrap());
+            parts_of(&m, skip, only).iter().map(|b| b.faces.len()).sum::<usize>()
+        };
+        let all = faces("target.json", &[], None);
+        let post = faces("target.json", &["target_upper"], None);
+        let disc = faces("target.json", &["head"], Some("target_upper"));
+        let head = faces("target.json", &[], Some("head"));
+        assert!(post > 0 && disc > 0 && head > 0, "{post} {disc} {head}");
+        assert_eq!(post + disc + head, all);
+        assert!(faces("target_minecart.json", &[], Some("head")) >= 2 * head);
     }
 
     /// Draws the props to a file with the inventory's little painter, to be looked at.

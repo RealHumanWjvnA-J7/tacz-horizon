@@ -60,7 +60,7 @@ impl TaczMod {
             can_crawl: alive
                 && dry
                 && config::ENABLE_CRAWL.get()
-                && held.is_some_and(|h| h.gun.can_crawl),
+                && held.map_or(!self.holding_gun_item(host) && config::CRAWL_WITHOUT_GUN.get(), |h| h.gun.can_crawl),
         }
     }
 
@@ -87,7 +87,11 @@ impl TaczMod {
                 local.shoot_ms += adjust as i64;
             }
             for key in pressed.iter().filter(|_| body.playing) {
-                let Some(h) = held else { break };
+                if *key == keys::KEY_CRAWL && !config::HOLD_TO_CRAWL.get() {
+                    let want = !local.crawling;
+                    local.crawl(want, &body, &mut acts);
+                }
+                let Some(h) = held else { continue };
                 match *key {
                     keys::KEY_UNLOAD => local.unload(now, h, &body, aimed, &mut acts),
                     keys::KEY_RELOAD => local.ask_reload(now),
@@ -95,10 +99,6 @@ impl TaczMod {
                     keys::KEY_FIRE_SELECT => local.fire_select(&mut acts),
                     keys::KEY_MELEE => local.melee(now, h, &mut acts),
                     keys::KEY_ZOOM => local.zoom(&mut acts),
-                    keys::KEY_CRAWL if !config::HOLD_TO_CRAWL.get() => {
-                        let want = !local.crawling;
-                        local.crawl(want, &body, &mut acts);
-                    }
                     _ => {}
                 }
             }

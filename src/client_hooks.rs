@@ -29,6 +29,13 @@ use crate::{
     local_player_is_creative,
 };
 
+/// How far an entity is from the player's eyes, in blocks.
+fn seen_from(host: &dyn ClientHost, id: u32) -> f64 {
+    let of = |e: mod_api::EntityRef| e.position(host);
+    let (me, it) = (host.local_player().and_then(|p| of(p.entity())), host.entity(id).and_then(of));
+    me.zip(it).map_or(0.0, |(a, b)| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt())
+}
+
 impl TaczMod {
     pub(crate) fn on_client_tick_post(&self, host: &mut dyn ClientHost) {
         config::refresh(host);
@@ -162,6 +169,9 @@ impl TaczMod {
         if let Ok(mut cr) = self.runtime.client_render.lock() {
             cr.flights.tick();
             cr.client_ticks += 1;
+            if cr.client_ticks % 20 == 0 {
+                crate::client_render::props::look_at_carts(host, &mut cr);
+            }
             let heat = held.as_ref().and_then(|i| {
                 let max = store.get_gun_data(&i.gun_id)?.heat.as_ref()?.max;
                 Some(i.heat_amount / max.max(1.0))
@@ -1154,6 +1164,7 @@ impl TaczMod {
             return;
         };
         let id = event.player.id;
+        let far = seen_from(host, id);
         let mut guns: Vec<(Option<usize>, ItemStack)> = Vec::new();
         let off = host
             .entity(id)
@@ -1198,10 +1209,7 @@ impl TaczMod {
             else {
                 continue;
             };
-            let Some(sprite) = cr.resolve_remote_gun_sprite(&store, &item.gun_id) else {
-                continue;
-            };
-            let Some(model) = cr.get_or_bake_gun_model(&store, &item.gun_id).cloned() else {
+            let Some((model, sprite)) = cr.gun_from_outside(host, &store, &item.gun_id, far) else {
                 continue;
             };
             // Kept beside the held guns' own, under a number no entity has.
@@ -1278,17 +1286,11 @@ impl TaczMod {
             .resolve_gun_display(&store, &item.gun_id)
             .map(|d| d.transform.scale.thirdperson)
             .unwrap_or([0.6, 0.6, 0.6]);
-        let gun_sprite = if event.who.local {
-            cr.active_gun_uv_sprite.clone()
-        } else {
-            let Some(skin) = cr.resolve_remote_gun_sprite(&store, &item.gun_id) else {
-                return;
-            };
-            Some(skin)
-        };
-        let Some(baked) = cr.get_or_bake_gun_model(&store, &item.gun_id).cloned() else {
+        let Some((baked, skin)) = cr.gun_from_outside(host, &store, &item.gun_id, seen_from(host, event.player.id))
+        else {
             return;
         };
+        let gun_sprite = Some(skin);
         // Reuse the local player's cached attachment list for `who.local`, and a separate
         // per-entity cache for each remote player (never mixing local attachments onto others).
         let uploaded_gen = cr.uploaded_textures_gen;
@@ -1404,6 +1406,7 @@ impl TaczMod {
                     let _ = event.draw.quads(&cr.scratch_world_quads);
                 }
                 crate::client_render::props::outline(host, event.draw);
+                crate::client_render::props::head_boxes(host, &self.runtime, event.draw);
                 crate::client_render::pip_scope::sync_world_effects(&cr.bullet_holes, &cr.dust);
             }
             return;

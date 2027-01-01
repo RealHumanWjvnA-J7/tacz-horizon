@@ -35,6 +35,11 @@ pub fn gun_skin(texture: &ResourceId) -> String {
     sprite(&texture_key("gun", texture))
 }
 
+/// The skin of a gun's simpler model.
+pub fn lod_skin(texture: &ResourceId) -> String {
+    sprite(&texture_key("lod", texture))
+}
+
 pub fn attachment_skin(texture: &ResourceId) -> String {
     sprite(&texture_key("att", texture))
 }
@@ -100,6 +105,11 @@ fn laser_beam() -> DecodedTexture {
     DecodedTexture { width: 2, height: 16, rgba }
 }
 
+/// The same as strong all along.
+fn laser_solid() -> DecodedTexture {
+    DecodedTexture { width: 2, height: 16, rgba: [255, 255, 255, 222].repeat(32) }
+}
+
 /// The alpha steps of a particle strip: the draw API tints colour only.
 fn particle_levels(sprites: &mut Sprites, def: &ParticleDef, tex: DecodedTexture) {
     let mut tex = tex;
@@ -157,6 +167,7 @@ fn gather(assets: &mut ClientAssetStore, store: &GunPackStore) -> Sprites {
     add(&mut sprites, "fx/scope_glass".into(), Some(glass([12, 10, 4], 34.0)));
     add(&mut sprites, "fx/thermal_glass".into(), Some(glass([58, 58, 60], 196.0)));
     add(&mut sprites, "fx/laser_beam".into(), Some(laser_beam()));
+    add(&mut sprites, "fx/laser_solid".into(), Some(laser_solid()));
 
     let displays: Vec<_> = store
         .guns_index
@@ -173,6 +184,10 @@ fn gather(assets: &mut ClientAssetStore, store: &GunPackStore) -> Sprites {
                 }
             });
             add(&mut sprites, texture_key("gun", id), tex);
+        }
+        if let Some(lod) = &display.lod {
+            let tex = assets.get_texture(&lod.texture).cloned().map(|t| shrink(t, 256));
+            add(&mut sprites, texture_key("lod", &lod.texture), tex);
         }
         if let Some(id) = display.muzzle_flash.as_ref().and_then(|m| m.texture.as_ref()) {
             let tex = assets.get_texture(id).cloned().map(|t| shrink(t, 256));

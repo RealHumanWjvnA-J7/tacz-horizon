@@ -11,7 +11,7 @@ use super::packets::*;
 use super::sync_packets::*;
 
 /// Protocol version namespace passed to `r.payload_handlers().registrar(...)`.
-pub const NETWORK_PROTOCOL_VERSION: &str = "8";
+pub const NETWORK_PROTOCOL_VERSION: &str = "9";
 
 /// Typed send handles returned when TaCZ registers its network protocol in `Hooks::register`.
 pub struct RegisteredPayloads {

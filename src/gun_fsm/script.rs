@@ -196,6 +196,75 @@ function Api:getBolt() return self.c.bolt end
 
 function c_bolt_holds(c) return c.bolt ~= 3 end
 
+-- What a script keeps on the gun itself (`LuaNbtAccessor`). `own` is saved with it; what the port
+-- keeps of a gun in other ways can be read by the names TaCZ has for it.
+local Nbt = {}
+Nbt.__index = Nbt
+local function nbt_of(own, known) return setmetatable({ own = own, known = known }, Nbt) end
+local function kept(n, key)
+    local v = n.own[key]
+    if v == nil and n.known then v = n.known[key] end
+    return v
+end
+local function number_kept(n, key)
+    local v = kept(n, key)
+    if v == true then return 1 end
+    if type(v) == "number" then return v end
+    return 0
+end
+function Nbt:contains(key) return kept(self, key) ~= nil end
+function Nbt:newCompoundTag() return nbt_of({}) end
+function Nbt:getInt(key) return whole(number_kept(self, key)) end
+function Nbt:getLong(key) return whole(number_kept(self, key)) end
+function Nbt:getDouble(key) return number_kept(self, key) end
+function Nbt:getFloat(key) return number_kept(self, key) end
+function Nbt:getString(key)
+    local v = kept(self, key)
+    if type(v) == "string" then return v end
+    return ""
+end
+function Nbt:getBoolean(a, b)
+    if b ~= nil then return a:getBoolean(b) end
+    local v = kept(self, a)
+    return v == true or (type(v) == "number" and v ~= 0)
+end
+function Nbt:getCompound(key)
+    local v = self.own[key]
+    if type(v) ~= "table" then return nil end
+    return nbt_of(v)
+end
+function Nbt:putInt(key, v) self.own[key] = whole(v) end
+function Nbt:putLong(key, v) self.own[key] = whole(v) end
+function Nbt:putDouble(key, v) self.own[key] = v + 0 end
+function Nbt:putFloat(key, v) self.own[key] = v + 0 end
+function Nbt:putString(key, v) self.own[key] = tostring(v) end
+function Nbt:putBoolean(key, v) self.own[key] = v and true or false end
+function Nbt:putCompound(key, v) if v ~= nil then self.own[key] = v.own end end
+function Api:getNbt()
+    self.c.nbt_asked = true
+    return nbt_of(self.c.nbt, self.c.nbt_known)
+end
+
+-- The shooter (`LuaEntityAccessor`).
+local Body = {}
+Body.__index = Body
+function Api:getEntityUtil() return setmetatable({ c = self.c }, Body) end
+local function say(c, bar, what)
+    if type(what) == "string" then what = { text = what } end
+    c.said_count = c.said_count + 1
+    c.said[c.said_count] = { bar = bar, what = what }
+end
+function Body:sendSystemMessage(what) say(self.c, false, what) end
+function Body:sendActionBar(what) say(self.c, true, what) end
+function Body:getHealth() return self.c.health end
+function Body:hurt(by)
+    if by <= 0 or self.c.health <= 0 then return false end
+    self.c.hurts = self.c.hurts + by
+    return true
+end
+function Body:literal(text) return { text = tostring(text) } end
+function Body:translatable(key, ...) return { translate = tostring(key), with = { ... } } end
+
 function __gun_has(module, name)
     return type(module) == "table" and type(module[name]) == "function"
 end
@@ -257,6 +326,8 @@ pub struct ScriptInput<'a> {
     pub now_ms: i64,
     /// Rounds the shooter has for this gun, of every kind it can be fed with.
     pub reserve: u32,
+    /// The shooter's health.
+    pub health: f32,
     /// Reloading takes them (false in creative).
     pub reloading_consumes: bool,
     /// Firing empties the magazine.
@@ -289,6 +360,10 @@ pub struct ScriptOutcome {
     pub result2: i64,
     /// It left a task for later.
     pub asked_later: bool,
+    /// What it tells the shooter: above the hotbar or in the chat, as the game's own text in JSON.
+    pub said: Vec<(bool, serde_json::Value)>,
+    /// Damage it does to them.
+    pub hurts: f32,
 }
 
 /// The scripts of one loaded set of gunpacks, on one virtual machine.
@@ -673,6 +748,9 @@ impl GunScripts {
             ("speed_multiplier", 1.0),
             ("consumed", 0.0),
             ("refund", 0.0),
+            ("said_count", 0.0),
+            ("hurts", 0.0),
+            ("health", f64::from(input.health)),
             ("aiming", f64::from(state.aiming_progress)),
             ("charge", f64::from(state.charge_progress)),
             ("max_charge", charge.map_or(0.0, |c| f64::from(c.max_charge))),
@@ -716,6 +794,7 @@ impl GunScripts {
             ("has_charge", charge.is_some()),
             ("answered", false),
             ("asked_later", false),
+            ("nbt_asked", false),
         ];
         let properties: &[(&'static str, f64)] = &[
             ("ads", f64::from(input.cache.ads_time)),
@@ -743,6 +822,25 @@ impl GunScripts {
                 }
                 c.set(ctx, "gun", ctx.intern(item.gun_id.to_string().as_bytes()))?;
                 c.set(ctx, "shots", Table::new(&ctx))?;
+                c.set(ctx, "said", Table::new(&ctx))?;
+                let own = serde_json::Value::Object(item.script_data.clone());
+                c.set(ctx, "nbt", crate::client_render::anim_sm::json_to_lua(ctx, &own))?;
+                let mode = match item.fire_mode {
+                    FireMode::Auto => "AUTO",
+                    FireMode::Semi => "SEMI",
+                    FireMode::Burst => "BURST",
+                    FireMode::Unknown => "UNKNOWN",
+                };
+                let known = serde_json::json!({
+                    "GunId": item.gun_id.to_string(),
+                    "GunFireMode": mode,
+                    "GunCurrentAmmoCount": item.ammo_count,
+                    "HasBulletInBarrel": item.has_bullet_in_barrel,
+                    "HeatAmount": item.heat_amount,
+                    "OverHeated": item.overheated,
+                    "DummyAmmo": item.dummy_ammo,
+                });
+                c.set(ctx, "nbt_known", crate::client_render::anim_sm::json_to_lua(ctx, &known))?;
                 let attached = Table::new(&ctx);
                 for (slot, a) in &item.attachments {
                     let name = slot.script_name();
@@ -785,6 +883,26 @@ impl GunScripts {
             out.shoot_adjust_ms = num(c, "shoot_adjust") as i64;
             out.result = num(c, "result") as i64;
             out.result2 = num(c, "result2") as i64;
+            out.hurts = num(c, "hurts") as f32;
+            if flag(c, "nbt_asked")
+                && let Some(serde_json::Value::Object(own)) = lua_to_json(c.get(ctx, "nbt"), 0)
+            {
+                // It travels with the gun, so there is an end to it.
+                if serde_json::to_string(&own).is_ok_and(|s| s.len() <= MOST_DATA) {
+                    item.script_data = own;
+                } else {
+                    log::warn!("[tacz] the script of {} wants to keep too much on the gun", item.gun_id);
+                }
+            }
+            if let Value::Table(said) = c.get(ctx, "said") {
+                for i in 1..=i64::from(count("said_count").min(8)) {
+                    if let Value::Table(s) = said.get(ctx, i)
+                        && let Some(what) = lua_to_json(s.get(ctx, "what"), 0)
+                    {
+                        out.said.push((flag(s, "bar"), what));
+                    }
+                }
+            }
             if let Value::Table(shots) = c.get(ctx, "shots") {
                 for i in 1..=i64::from(count("shot_count").min(64)) {
                     if let Value::Table(s) = shots.get(ctx, i) {
@@ -799,6 +917,32 @@ impl GunScripts {
         });
         Ok(out)
     }
+}
+
+/// The most a script may keep on a gun, in bytes.
+const MOST_DATA: usize = 8 * 1024;
+
+/// A table of a script as plain data. A list stays one; functions and the like are left out.
+fn lua_to_json(v: Value<'_>, deep: u32) -> Option<serde_json::Value> {
+    Some(match v {
+        Value::Boolean(b) => b.into(),
+        Value::Integer(n) => n.into(),
+        Value::Number(n) => serde_json::Number::from_f64(n)?.into(),
+        Value::String(s) => String::from_utf8_lossy(s.as_bytes()).into_owned().into(),
+        Value::Table(t) if deep < 16 => {
+            let (mut map, mut list) = (serde_json::Map::new(), Vec::new());
+            for (key, value) in t.iter() {
+                let Some(value) = lua_to_json(value, deep + 1) else { continue };
+                match key {
+                    Value::String(k) => _ = map.insert(String::from_utf8_lossy(k.as_bytes()).into_owned(), value),
+                    Value::Integer(_) => list.push(value),
+                    _ => {}
+                }
+            }
+            if map.is_empty() && !list.is_empty() { list.into() } else { map.into() }
+        }
+        _ => return None,
+    })
 }
 
 /// A script's reload state number (`ReloadState.StateType` in its order).
@@ -839,6 +983,10 @@ impl GunScripts {
                 ammo_id: gun.ammo.clone(),
                 count: outcome.refund,
             });
+        }
+        out.extend(outcome.said.iter().map(|(bar, text)| FsmOutput::Say { bar: *bar, text: text.clone() }));
+        if outcome.hurts > 0.0 {
+            out.push(FsmOutput::HurtShooter(outcome.hurts));
         }
     }
 
@@ -1168,6 +1316,7 @@ mod tests {
             shooter: 7,
             now_ms,
             reserve,
+            health: 20.0,
             reloading_consumes: true,
             shooting_consumes: true,
             max_ammo: gun.ammo_amount,
@@ -1183,6 +1332,49 @@ mod tests {
                 _ => 0,
             })
             .sum()
+    }
+
+    #[test]
+    fn a_script_keeps_data_on_the_gun_and_speaks_to_its_shooter() {
+        let g = gun(serde_json::json!({
+            "ammo": "tacz:9mm", "ammo_amount": 10, "rpm": 600, "bolt": "closed_bolt",
+            "fire_mode": ["semi"], "script": "tacz:talks",
+            "reload": { "type": "magazine", "feed": { "empty": 1.0, "tactical": 1.0 }, "cooldown": { "empty": 1.0, "tactical": 1.0 } },
+            "bullet": { "life": 1, "bullet_amount": 1, "damage": 5, "speed": 100 }
+        }));
+        let code = r#"
+            local M = {}
+            function M.shoot(api)
+                local nbt = api:getNbt()
+                nbt:putInt("Shots", nbt:getInt("Shots") + 1)
+                local more = nbt:getCompound("More") or nbt:newCompoundTag()
+                more:putString("gun", nbt:getString("GunId"))
+                more:putBoolean("loud", true)
+                nbt:putCompound("More", more)
+                local who = api:getEntityUtil()
+                who:sendActionBar(who:translatable("some.key", who:literal(nbt:getInt("Shots"))))
+                who:sendSystemMessage(who:literal("health " .. who:getHealth()))
+                who:hurt(2)
+                api:shootOnce(true)
+            end
+            return M
+        "#;
+        let scripts = BTreeMap::from([(ResourceId::parse("tacz:talks").unwrap(), code.to_owned())]);
+        let mut s = GunScripts::new(&scripts).unwrap();
+        let mut item = GunItemState::new_for_gun(ResourceId::parse("tacz:test_gun").unwrap(), &g);
+        let cache = AttachmentCacheProperty::recompute(&g, &item, &GunPackStore::default());
+        let mut state = ShooterState::default();
+        for n in 1..=2 {
+            let o = s.call("shoot", &input(1000 * n, 9, &g, &cache), &mut item, &mut state, None).unwrap();
+            assert_eq!(o.hurts, 2.0);
+            assert_eq!(o.said[0], (true, serde_json::json!({ "translate": "some.key", "with": [{ "text": n.to_string() }] })));
+            assert!(!o.said[1].0 && o.said[1].1["text"].as_str().unwrap().starts_with("health 20"));
+        }
+        assert_eq!(item.script_data["Shots"], 2);
+        assert_eq!(item.script_data["More"], serde_json::json!({ "gun": "tacz:test_gun", "loud": true }));
+        // It comes back with the gun.
+        let json = serde_json::to_string(&item).unwrap();
+        assert_eq!(serde_json::from_str::<GunItemState>(&json).unwrap(), item);
     }
 
     #[test]
@@ -1282,6 +1474,7 @@ mod tests {
                 state.reset_for_draw(0, 0.0);
                 let mut reserve = 500_u32;
                 let input = |now_ms, reserve| ScriptInput {
+                    health: 20.0,
                     shooter: n as u64,
                     now_ms,
                     reserve,
@@ -1505,7 +1698,7 @@ mod tests {
         let cache = AttachmentCacheProperty::recompute(&g, &item, &store);
         let mut state = ShooterState::default();
         let mut turn = crate::gun_fsm::actions::Turn {
-            fsm: &fsm, scripts: Some(&mut scripts), store: &store, gun: &g, cache: &cache, shooter: 1,
+            health: 20.0, fsm: &fsm, scripts: Some(&mut scripts), store: &store, gun: &g, cache: &cache, shooter: 1,
             now_ms: 10_000, reserve: 0, creative: false, free: false,
         };
         let (res, out) = turn.shoot(10_000, 0.0, &mut item, &mut state);
@@ -1525,7 +1718,7 @@ mod tests {
         // The shots that follow are changed as well, and keep the script's pace.
         for (now, left) in [(10_070, 1), (10_140, 0)] {
             let mut turn = crate::gun_fsm::actions::Turn {
-                fsm: &fsm, scripts: Some(&mut scripts), store: &store, gun: &g, cache: &cache, shooter: 1,
+                health: 20.0, fsm: &fsm, scripts: Some(&mut scripts), store: &store, gun: &g, cache: &cache, shooter: 1,
                 now_ms: now, reserve: 0, creative: false, free: false,
             };
             let out = turn.tick(false, &mut item, &mut state);

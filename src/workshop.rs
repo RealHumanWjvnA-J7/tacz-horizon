@@ -138,6 +138,24 @@ pub fn group_of(store: &GunPackStore, recipe: &GunSmithTableRecipe) -> String {
     }
 }
 
+/// Plain data as the game's own.
+fn json_to_tag(v: &serde_json::Value) -> Option<mod_api::Tag> {
+    use mod_api::Tag;
+    Some(match v {
+        serde_json::Value::Null => return None,
+        serde_json::Value::Bool(b) => Tag::Byte((*b).into()),
+        serde_json::Value::Number(n) => match n.as_i64() {
+            Some(i) => i32::try_from(i).map_or(Tag::Long(i), Tag::Int),
+            None => Tag::Double(n.as_f64()?.to_bits()),
+        },
+        serde_json::Value::String(s) => Tag::String(s.as_str().into()),
+        serde_json::Value::Array(a) => Tag::List(a.iter().filter_map(json_to_tag).collect()),
+        serde_json::Value::Object(o) => {
+            Tag::Compound(o.iter().filter_map(|(k, v)| Some((k.as_str().into(), json_to_tag(v)?))).collect())
+        }
+    })
+}
+
 /// Whether a workbench makes a recipe (`GunSmithTableMenu.getRecipe`): its filter lets it through and
 /// it has a tab for it. The gun smith table makes everything while its limit is off.
 pub fn offers(store: &GunPackStore, block: &str, recipe_id: &ResourceId, recipe: &GunSmithTableRecipe) -> bool {
@@ -402,7 +420,23 @@ impl TaczRuntime {
             }
             "ammo" => self.give_ammo(host, player, &id, recipe.result.count),
             "attachment" => self.give_attachment(host, player, &AttachmentStack::new(id)),
-            _ => {}
+            _ => {
+                let key = mod_api::Identifier::parse(&id.to_string()).ok().and_then(|i| host.item_key(&i));
+                let Some(key) = key else { return };
+                let most = host.max_stack_size(key).unwrap_or(64).clamp(1, 99);
+                let mut left = recipe.result.count;
+                while left > 0 {
+                    let n = left.min(most);
+                    left -= n;
+                    let Some(mut stack) = ItemStack::new(key, n) else { return };
+                    if let Some(components) = recipe.result.item.as_ref().map(|i| &i["components"])
+                        && let Some(mod_api::Tag::Compound(c)) = json_to_tag(components)
+                    {
+                        let _ = stack.apply_components(&c);
+                    }
+                    let _ = player.give_stack(host, stack);
+                }
+            }
         }
     }
 

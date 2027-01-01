@@ -159,7 +159,7 @@ pub struct TaczRuntime {
     fsm: GunFsmService,
     /// The packs' own gun logic, for the packs of this `reload_generation`.
     scripts: Mutex<Option<(u64, GunScripts)>>,
-    ballistics: Mutex<BallisticsService>,
+    pub(crate) ballistics: Mutex<BallisticsService>,
     in_flight: Mutex<Vec<InFlight>>,
     pub(crate) shooters: Mutex<HashMap<PlayerRef, ShooterState>>,
     /// `(selected_slot, gun_id, put_away_time_s)` for draw carry-over and same-`gun_id` swap detection.
@@ -196,6 +196,59 @@ pub struct TaczRuntime {
 #[inline]
 pub fn should_top_up_magazine(is_creative: bool, creative_consumes_ammo: bool) -> bool {
     is_creative && !creative_consumes_ammo
+}
+
+pub const CRYSTAL: &str = "minecraft:end_crystal";
+/// The end crystals there are: number, dimension and place. They never move.
+static CRYSTALS: Mutex<Vec<(u32, String, [f64; 3])>> = Mutex::new(Vec::new());
+
+pub fn crystal_came(id: u32, dimension: &str, at: [f64; 3]) {
+    if let Ok(mut all) = CRYSTALS.lock() {
+        all.retain(|c| c.0 != id);
+        all.push((id, dimension.to_owned(), at));
+    }
+}
+pub fn crystal_went(id: u32) {
+    if let Ok(mut all) = CRYSTALS.lock() {
+        all.retain(|c| c.0 != id);
+    }
+}
+/// A crystal's box: two blocks each way.
+fn crystal_box(at: [f64; 3]) -> Aabb {
+    Aabb::new([at[0] - 1.0, at[1], at[2] - 1.0], [at[0] + 1.0, at[1] + 2.0, at[2] + 1.0])
+}
+/// The crystals that reach into a box.
+fn crystals_in(host: &dyn ServerHost, level: LevelRef, min: [f64; 3], max: [f64; 3]) -> Vec<(EntityRef, [f64; 3])> {
+    let near: Vec<_> = {
+        let Ok(all) = CRYSTALS.lock() else { return Vec::new() };
+        all.iter()
+            .filter(|(_, _, at)| (0..3).all(|i| at[i] - 1.0 < max[i] && at[i] + 2.0 > min[i]))
+            .cloned()
+            .collect()
+    };
+    if near.is_empty() {
+        return Vec::new();
+    }
+    let Some(here) = level.dimension().id(host) else { return Vec::new() };
+    near.into_iter()
+        .filter(|(_, dimension, _)| *dimension == here)
+        .filter_map(|(id, _, at)| {
+            let e = host.entity(id)?;
+            e.kind(host).is_none_or(|k| k.id(host) == CRYSTAL).then_some((e, at))
+        })
+        .collect()
+}
+
+/// A script's words as the game's text: `{text}` or `{translate, with}`.
+fn words_of(v: &serde_json::Value) -> mod_api::Text {
+    match (v["translate"].as_str(), v["text"].as_str()) {
+        (Some(key), _) => {
+            let with = v["with"].as_array().into_iter().flatten().map(words_of).collect();
+            mod_api::Text::translate(key, with)
+        }
+        (_, Some(text)) => mod_api::Text::literal(text),
+        _ => mod_api::Text::literal(v.as_str().map_or_else(|| v.to_string(), str::to_owned)),
+    }
 }
 
 /// Returns `true` when reserve ammo is unlimited (Creative mode, matching
@@ -316,6 +369,14 @@ impl TaczRuntime {
         let _ = std::fs::create_dir_all(&dir);
         if let Some(instance) = dir.parent() {
             crate::config::load_server_file(instance);
+            let rules = crate::config::LISTS.lock().map(|l| l.head_boxes.clone()).unwrap_or_default();
+            if let Ok(mut b) = self.ballistics.lock() {
+                for rule in rules {
+                    if let Err(e) = b.headshot_registry.parse_and_register(&rule) {
+                        log::warn!("[tacz] head_shot_aabb: {rule:?}: {}", e.0);
+                    }
+                }
+            }
         }
         crate::gunpack::installer::ensure_default_pack_if_missing(&dir);
         let _ = self.reload_gunpacks(&dir);
@@ -395,6 +456,36 @@ impl TaczRuntime {
             .iter()
             .map(|s| crate::ammo_box::rounds_in(s, key, boxed, ammo))
             .sum()
+    }
+
+    /// Loads every gun a player carries from the ammo they carry (`PlayerRespawnEvent`).
+    pub(crate) fn load_all_guns(&self, host: &mut dyn ServerHost, player: PlayerRef) {
+        let store = self.store.load_full();
+        let creative = self.is_creative(host, player);
+        let slots: Vec<_> = player.inventory_slots(host).unwrap_or_default();
+        for (slot, mut stack) in slots {
+            if Some(&stack.item()) != self.gun_key.get() {
+                continue;
+            }
+            let Some(mut gun) = GunItemState::read_from_stack(&stack) else { continue };
+            let Some(data) = store.get_gun_data(&gun.gun_id) else { continue };
+            let max = effective_max_ammo(data, &gun, Some(&store));
+            let need = max.saturating_sub(gun.ammo_count);
+            if need == 0 || data.reload.fed_from_inventory() {
+                continue;
+            }
+            // A can of fuel fills the whole tank.
+            let fuel = data.reload.reload_type == crate::gunpack::gun_data::ReloadType::Fuel;
+            let asks = if fuel { 1 } else { need };
+            let got = if creative { asks } else { asks.min(self.reserve_ammo(host, player, &data.ammo)) };
+            if got == 0 {
+                continue;
+            }
+            self.consume_ammo(host, player, &data.ammo, got);
+            gun.ammo_count += if fuel { need } else { got };
+            gun.write_to_stack(Some(&*host), &mut stack, max);
+            let _ = player.set_inventory_slot(host, slot, Some(stack));
+        }
     }
 
     fn consume_ammo(&self, host: &mut dyn ServerHost, player: PlayerRef, ammo: &ResourceId, mut n: u32) {
@@ -521,13 +612,14 @@ impl TaczRuntime {
     ) -> Option<R> {
         let now_ms = now_millis();
         let reserve = self.held_reserve(host, player);
+        let health = host.living(player.entity()).and_then(|l| l.health(host)).unwrap_or(0.0);
         let (creative, free) = (self.is_creative(host, player), self.ammo_is_free(host, player));
         self.with_gun(host, player, |s, store, gun, cache, item, state| {
             let mut held = s.scripts_of(store);
             let scripts = held.as_mut().and_then(|h| h.as_mut()).map(|(_, s)| s);
             let (fsm, shooter) = (&s.fsm, script_key(player));
             let mut turn =
-                Turn { fsm, scripts, store, gun, cache, shooter, now_ms, reserve, creative, free };
+                Turn { fsm, scripts, store, gun, cache, shooter, now_ms, reserve, health, creative, free };
             f(&mut turn, item, state)
         })
     }
@@ -577,6 +669,13 @@ impl TaczRuntime {
             match out {
                 FsmOutput::SpawnBullet(spec) => self.spawn(host, player, &spec, gun_data),
                 FsmOutput::MeleeHit(hit) => melee_strike(host, player, &hit),
+                FsmOutput::Say { bar, text } => {
+                    let words = words_of(&text);
+                    let _ = if bar { player.action_bar(host, words) } else { player.tell(host, words) };
+                }
+                FsmOutput::HurtShooter(by) => {
+                    let _ = player.entity().hurt(host, "minecraft:generic", by, None, None);
+                }
                 FsmOutput::PlaySound {
                     gun_id,
                     sound_name,
@@ -839,6 +938,13 @@ impl TaczRuntime {
         self.load_once(host.instance_dir().join("tacz"));
         let now = now_millis();
         crate::display::tick(self, host);
+        if let Ok(mut b) = self.ballistics.lock() {
+            b.hitbox_helper.set_config(crate::ballistics::hitbox_helper::HitboxHelperConfig {
+                latency_fix_enabled: crate::config::HITBOX_LATENCY_FIX.get(),
+                max_save_ms: i64::from(crate::config::HITBOX_SAVE.int()),
+                hitbox_offset: f64::from(crate::config::HITBOX_OFFSET.get()),
+            });
+        }
         let looks = self.server_ticks.fetch_add(1, Ordering::Relaxed) % 20 == 0;
         let players = host.players().server_players();
         self.send_packs(host, &players);
@@ -870,11 +976,19 @@ impl TaczRuntime {
             }
             let held = if dead { None } else { self.held_gun(host, player) };
             let Some(stack) = held else {
+                let may_crawl = !dead
+                    && crate::config::ENABLE_CRAWL.get()
+                    && crate::config::CRAWL_WITHOUT_GUN.get()
+                    && pe.on_ground(host) != Some(false)
+                    && pe.is_in_water(host) != Some(true)
+                    && pe.is_passenger(host) != Some(true);
+                let mut crawls = false;
                 let was_crawling = if let Ok(mut shooters) = self.shooters.lock()
                     && let Some(st) = shooters.get_mut(&player)
                 {
                     let prev = st.is_crawling;
-                    st.is_crawling = false;
+                    st.is_crawling &= may_crawl;
+                    crawls = st.is_crawling;
                     st.reload_state = crate::gun_fsm::shooter_state::ReloadState::NotReloading;
                     st.is_bolting = false;
                     st.is_aiming = false;
@@ -887,8 +1001,10 @@ impl TaczRuntime {
                 } else {
                     false
                 };
-                if was_crawling && !player.entity().is_in_water(host).unwrap_or(false) {
-                    let _ = player.entity().set_swimming(host, false);
+                if crawls {
+                    let _ = pe.set_swimming(host, true);
+                } else if was_crawling && !pe.is_in_water(host).unwrap_or(false) {
+                    let _ = pe.set_swimming(host, false);
                 }
                 if let Ok(mut last) = self.last_held_guns.lock() {
                     last.remove(&player);
@@ -1333,6 +1449,24 @@ impl TaczRuntime {
                     is_player: player_key.is_some() && ekind == player_key,
                     is_crouching: e.is_crouching(host).unwrap_or(false),
                     is_alive: living.and_then(|l| l.health(host)).unwrap_or(1.0) > 0.0,
+                    is_pickable: true,
+                });
+            }
+            for (e, at) in crystals_in(host, b.level, min, max) {
+                let id = i64::from(e.id());
+                ents.push((id, e));
+                cands.push(RaycastEntityCandidate {
+                    entity_id: id,
+                    entity_type: Some(CRYSTAL.to_owned()),
+                    pos: at,
+                    bbox: crystal_box(at),
+                    velocity: [0.0; 3],
+                    eye_height: None,
+                    root_vehicle_id: None,
+                    rides: false,
+                    is_player: false,
+                    is_crouching: false,
+                    is_alive: true,
                     is_pickable: true,
                 });
             }
@@ -1918,6 +2052,17 @@ impl ExplosionWorldBackend for Explosion<'_, '_> {
             });
             found.push(e);
         }
+        for (e, at) in crystals_in(&**h, self.shared.level, min, max) {
+            out.push(ExplosionEntityCandidate {
+                entity_id: found.len() as i64,
+                pos: at,
+                eye_pos: [at[0], at[1] + 1.0, at[2]],
+                bbox: crystal_box(at),
+                immune_to_explosion: false,
+                is_living: false,
+            });
+            found.push(e);
+        }
         out
     }
     fn destroy_blocks(&mut self, center: [f64; 3], radius: f32, blocks: &[[i32; 3]]) {
@@ -2216,11 +2361,12 @@ impl NetworkPacketDispatcher for TaczRuntime {
             let in_water = entity.is_in_water(host).unwrap_or(false);
             let is_passenger = entity.root_vehicle(host).is_some_and(|v| v != entity);
             let store = self.store.load_full();
-            let can_crawl = self
-                .held_gun(host, player)
-                .and_then(|s| GunItemState::read_from_stack(&s))
-                .and_then(|it| store.get_gun_data(&it.gun_id).map(|g| g.can_crawl))
-                .unwrap_or(false);
+            let can_crawl = match self.held_gun(host, player) {
+                Some(s) => GunItemState::read_from_stack(&s)
+                    .and_then(|it| store.get_gun_data(&it.gun_id).map(|g| g.can_crawl))
+                    .unwrap_or(false),
+                None => crate::config::CRAWL_WITHOUT_GUN.get(),
+            };
             if !alive || spec || !on_ground || in_water || is_passenger || !can_crawl {
                 want = false;
             }

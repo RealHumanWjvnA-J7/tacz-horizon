@@ -125,3 +125,13 @@ tables and tags from TaCZ's own data, rewritten for this game's formats. Workben
 (`GunSmithTableMenu`), ammo storages feed comparators, servers send their packs' numbers (`GunPackSync`),
 packs' advancements and loot injectors are read (`src/advancements.rs`), and the commands take targets as
 TaCZ's do. The advancements' English words are this port's own. The assets are unchanged.
+
+14. Changes in 0.9.0 (2027-01-01)
+---------------------------------
+Bullets and blasts reach end crystals (`src/runtime.rs`). Gun scripts can keep data on a gun and speak to
+its shooter (`LuaNbtAccessor`, `LuaEntityAccessor`; `src/gun_fsm/script.rs`). Packs' loot conditions and
+recipes for any item are read. Targets and target minecarts show the player they are named after, detector
+rails notice the minecart, and it adds damage up. Far-off guns use the packs' simpler models. 13 more
+options (`src/config.rs`): crawling without a gun, reload on respawn, lasers, ids in tooltips, head boxes,
+distances, hitbox timing, ammo box size and which blocks break, and `head_shot_aabb` in a server's file.
+Fixed: a struck target's disc stayed upright (`src/client_render/props.rs`). The assets are unchanged.

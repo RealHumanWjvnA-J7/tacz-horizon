@@ -378,6 +378,49 @@ mod tests {
         assert!(tried > 60, "{tried} places");
     }
 
+    /// The simpler models stand where the full ones do, so that a gun doesn't jump as one walks off.
+    #[test]
+    fn far_off_guns_are_where_the_near_ones_are() {
+        let Some(dir) = crate::gunpack::installer::ref_tacz_dir() else {
+            return;
+        };
+        let mut assets = crate::client_render::display_data::ClientAssetStore::default();
+        assets.load_from_dir(&dir);
+        let (mut tried, mut bare) = (0, 0);
+        for (id, disp) in assets.gun_displays.clone() {
+            let (Some(full), Some(lod)) = (&disp.model, &disp.lod) else { continue };
+            // One that lacks its picture is drawn in full.
+            if assets.get_texture(&lod.texture).is_none() {
+                bare += 1;
+                continue;
+            }
+            let box_of = |id: &crate::gunpack::ResourceId| {
+                let text = assets.read_geo_json(id)?;
+                let geo = crate::client_render::bedrock_geo::parse_bedrock_geo(&text).ok()?;
+                let model = crate::client_render::bedrock_geo::bake_model(&geo);
+                let start = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+                let mut t = Tracker { at: vec![start], seen: Vec::new() };
+                hang(&mut t, &model, "gun", [1.0; 3], &Seen::outside(0, false, &[]));
+                let hand = model.thirdperson_hand?;
+                let ends = [0, 1, 2].map(|a: usize| {
+                    let all = || t.seen.iter().map(|v| v[a]);
+                    [all().fold(f32::MAX, f32::min), all().fold(f32::MIN, f32::max)]
+                });
+                Some((ends, hand))
+            };
+            let (near, far) = (box_of(full).unwrap(), box_of(&lod.model).unwrap());
+            for a in 0..3 {
+                assert!((near.1[a] - far.1[a]).abs() < 0.2, "{id}: hand {:?} {:?}", near.1, far.1);
+                // The stock an AK comes with is an attachment of the full model and part of the other.
+                for e in 0..if a == 0 { 1 } else { 2 } {
+                    assert!((near.0[a][e] - far.0[a][e]).abs() < 0.7, "{id}: {:?} {:?}", near.0, far.0);
+                }
+            }
+            tried += 1;
+        }
+        assert!(tried > 40 && bare < 10, "{tried} guns, {bare} without a picture");
+    }
+
     /// On a pegboard a gun lies flat against the wall, in the middle of its place, top up.
     #[test]
     fn the_real_guns_lie_flat_on_a_board() {

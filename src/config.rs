@@ -88,8 +88,6 @@ pub const DEFAULT_BULLET_DAMAGE_IGNORE_LIST: &[&str] = &[
     "minecraft:item_frame",
     "minecraft:glow_item_frame",
 ];
-pub const DEFAULT_AMMO_BOX_STACK_SIZE: i32 = 3;
-pub const DEFAULT_DESTROY_BLOCK_HARDNESS_THRESHOLD: f32 = 1.0;
 pub const DEFAULT_DESTROY_BLOCKS: &[&str] = &["#c:glass_blocks", "#c:glass_panes"];
 
 pub static HOLD_TO_CRAWL: Flag = Flag::new("hold_to_crawl", false, KEYS);
@@ -133,6 +131,26 @@ pub static EXPLOSION_SEEN: Number =
     Number::new("explosive_ammo_visible_distance", 192.0, 0.0, 512.0, 16.0, AMMO);
 pub static HIT_EFFECT_DISTANCE: Number =
     Number::new("bullet_hit_block_effect_send_distance", 128.0, 0.0, 512.0, 16.0, AMMO);
+pub static CRAWL_WITHOUT_GUN: Flag = Flag::new("enable_crawl_without_gun", true, GUN);
+pub static RESPAWN_RELOAD: Flag = Flag::new("auto_reload_when_respawn", false, GUN);
+pub static LASER_FADE: Flag = Flag::new("enable_laser_fade_out", true, RENDER);
+pub static TACZ_IDS: Flag = Flag::new("enable_tacz_id_in_tooltip", true, RENDER);
+pub static HEAD_BOXES: Flag = Flag::new("head_shot_debug_hitbox", false, RENDER);
+pub static HITBOX_LATENCY_FIX: Flag = Flag::new("server_hitbox_latency_fix", true, AMMO);
+pub static GUN_DETAIL_DISTANCE: Number =
+    Number::new("gun_lod_render_distance", 16.0, 0.0, 256.0, 4.0, RENDER);
+pub static TARGET_SEEN: Number =
+    Number::new("target_render_distance", 128.0, 16.0, 512.0, 16.0, RENDER);
+pub static DAMAGE_COUNTER_RESET: Number =
+    Number::new("damage_counter_reset_time", 2000.0, 10.0, 20000.0, 10.0, GUN);
+pub static HITBOX_OFFSET: Number =
+    Number::new("server_hitbox_offset", 3.0, -10.0, 10.0, 0.5, AMMO);
+pub static HITBOX_SAVE: Number =
+    Number::new("server_hitbox_latency_max_save_ms", 1000.0, 250.0, 5000.0, 50.0, AMMO);
+pub static AMMO_BOX_STACKS: Number =
+    Number::new("ammo_box_stack_size", 3.0, 1.0, 64.0, 1.0, GUN);
+pub static BREAKABLE_HARDNESS: Number =
+    Number::new("destroy_block_hardness_threshold", 1.0, 0.0, 50.0, 0.1, AMMO);
 pub static TARGET_SOUND_DISTANCE: Number =
     Number::new("target_sound_distance", 128.0, 0.0, 512.0, 16.0, GUN);
 pub static TABLE_FILTER_BY_HAND: Flag = Flag::new("auto_select_gun_smith_table_filter", true, RENDER);
@@ -159,7 +177,8 @@ pub static BULLET_SPEED: Number = Number::new("global_speed_modifier", 2.0, 0.1,
 /// How far shots from the hip stray: 1 is the packs' own spread, 0 none. Aimed shots don't change.
 pub static HIP_SPREAD: Number = Number::new("hip_fire_spread", 1.0, 0.0, 2.0, 0.1, GUN);
 
-const FLAGS: [&Flag; 32] = [
+const FLAGS: [&Flag; 38] = [
+    &CRAWL_WITHOUT_GUN, &RESPAWN_RELOAD, &LASER_FADE, &TACZ_IDS, &HEAD_BOXES, &HITBOX_LATENCY_FIX,
     &TABLE_FILTER_BY_HAND,
     &HOLD_TO_CRAWL, &HIDE_BODY_GUNS, &SCOPE_LENS, &MOVEMENT_FOV_OFF, &AIRBORNE_HIP_SPREAD,
     &INTERACT_HINT, &HIT_EXTRA_PARTICLES,
@@ -170,8 +189,8 @@ const FLAGS: [&Flag; 32] = [
     &IGNORE_TEAM_FRIENDLY_FIRE, &DEBUG_MODE, &OVERWRITE_PACK, &DEFAULT_TABLE_LIMIT,
     &SERVER_SHOOT_NETWORK_CHECK, &SERVER_SHOOT_COOLDOWN_CHECK,
 ];
-const NUMBERS: [&Number; 28] = [
-    &BULLET_HOLE_LIFE, &BULLET_HOLE_FADE, &GUN_HURT_BOB, &SCREEN_DISTANCE, &ZOOM_SENSITIVITY, &HIT_SOUNDS, &DEFAULT_SOUNDS, &SHOT_SOUNDS, &FIRE_SOUND_DISTANCE, &SILENCE_SOUND_DISTANCE, &OTHER_SOUND_DISTANCE, &NEUTRAL_ANGER_DISTANCE, &HOSTILE_ANGER_DISTANCE, &WEIGHT_SPEED, &CRAWL_MAX_UP, &CRAWL_MAX_DOWN, &EXPLOSION_SEEN, &HIT_EFFECT_DISTANCE, &TARGET_SOUND_DISTANCE,
+const NUMBERS: [&Number; 35] = [
+    &BULLET_HOLE_LIFE, &BULLET_HOLE_FADE, &GUN_HURT_BOB, &SCREEN_DISTANCE, &ZOOM_SENSITIVITY, &HIT_SOUNDS, &DEFAULT_SOUNDS, &SHOT_SOUNDS, &FIRE_SOUND_DISTANCE, &SILENCE_SOUND_DISTANCE, &OTHER_SOUND_DISTANCE, &NEUTRAL_ANGER_DISTANCE, &HOSTILE_ANGER_DISTANCE, &WEIGHT_SPEED, &CRAWL_MAX_UP, &CRAWL_MAX_DOWN, &EXPLOSION_SEEN, &HIT_EFFECT_DISTANCE, &TARGET_SOUND_DISTANCE, &GUN_DETAIL_DISTANCE, &TARGET_SEEN, &DAMAGE_COUNTER_RESET, &HITBOX_OFFSET, &HITBOX_SAVE, &AMMO_BOX_STACKS, &BREAKABLE_HARDNESS,
     &HIT_PARTICLE_DISTANCE,
     &HIT_MARKER_START, &CROSSHAIR_TYPE, &KILL_AMOUNT_DURATION_SECOND, &DAMAGE_MULTIPLIER,
     &HEADSHOT_MULTIPLIER, &ARMOR_IGNORE_MULTIPLIER, &BULLET_SPEED, &HIP_SPREAD,
@@ -179,6 +198,19 @@ const NUMBERS: [&Number; 28] = [
 
 /// Names and explanations by key.
 const WORDS: &[(&str, &str, &str)] = &[
+    ("enable_crawl_without_gun", "Crawl without a gun", "The crawl key works with anything in hand"),
+    ("auto_reload_when_respawn", "Reload on respawn", "Guns you still have are loaded when you come back to life, from the ammo you carry"),
+    ("enable_laser_fade_out", "Lasers fade out", "A laser's beam gets fainter towards its end"),
+    ("enable_tacz_id_in_tooltip", "Ids in tooltips", "Shows the ids of guns, ammo and attachments with advanced tooltips (F3+H)"),
+    ("head_shot_debug_hitbox", "Show head boxes", "Draws a yellow box where a hit counts as a headshot"),
+    ("server_hitbox_latency_fix", "Make up for lag", "Players are hit where they were on the shooter's screen"),
+    ("gun_lod_render_distance", "Detailed guns up to", "Guns further off than this, in blocks, use the pack's simpler models. 0 uses them for all guns but the one you hold"),
+    ("target_render_distance", "Display distance", "How far off targets, statues, pegboards and display cases are drawn, in blocks"),
+    ("damage_counter_reset_time", "Damage counter time", "Milliseconds without a hit until a target minecart counts damage anew"),
+    ("server_hitbox_offset", "Lead of moving players", "How far ahead of a moving player their hitbox is, in ticks of their speed"),
+    ("server_hitbox_latency_max_save_ms", "Longest lag made up for", "Milliseconds of lag that are made up for at most"),
+    ("ammo_box_stack_size", "Ammo box size", "Stacks an iron ammo box holds. Gold holds twice and diamond three times as many"),
+    ("destroy_block_hardness_threshold", "Hardest block bullets break", "Of the blocks bullets may break, those harder than this stay whole. Glass is 0.3"),
     ("target_sound_distance", "Target sound distance", "How far off, in blocks, a hit on a target or target minecart is heard"),
     ("auto_select_gun_smith_table_filter", "Filter workbenches by hand", "A workbench opened with a gun, an attachment or ammo in hand shows only what goes with it"),
     ("hip_fire_spread", "Hip-fire spread", "How far shots stray when you aren't aiming: 1 is TaCZ's own, 0 is none"),
@@ -255,6 +287,14 @@ pub fn register(r: &mut dyn Registrar) {
     }
 }
 
+/// Lists a server's owner writes into `config/tacz-common.toml`, by TaCZ's own rules.
+pub static LISTS: std::sync::Mutex<Lists> = std::sync::Mutex::new(Lists { head_boxes: Vec::new() });
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lists {
+    /// `"some_mod:creature [-0.5, 1.0, -0.5, 0.5, 1.5, 0.5]"`: where a creature's head is, about its feet.
+    pub head_boxes: Vec<String>,
+}
+
 /// Copies the player's choices; called every client tick so edits apply at once.
 pub fn refresh(host: &dyn ClientHost) {
     for f in FLAGS {
@@ -280,6 +320,9 @@ pub fn load_server_file(instance_dir: &Path) {
         for n in NUMBERS {
             out.push_str(&format!("{} = {:?}\n", n.key, n.default));
         }
+        out.push_str("# Where the heads of other mods' creatures are, such as\n");
+        out.push_str("# [\"some_mod:creature [-0.5, 1.0, -0.5, 0.5, 1.5, 0.5]\"]\n");
+        out.push_str("head_shot_aabb = []\n");
         let _ = std::fs::create_dir_all(path.parent().unwrap_or(instance_dir));
         let _ = std::fs::write(&path, out);
         return;
@@ -292,6 +335,14 @@ fn apply_text(text: &str) {
         let line = line.split('#').next().unwrap_or("");
         let Some((key, value)) = line.split_once('=') else { continue };
         let (key, value) = (key.trim(), value.trim());
+        if key == "head_shot_aabb" {
+            // Every second piece between quotes is a rule.
+            let rules = value.split('"').skip(1).step_by(2).map(str::to_owned).collect();
+            if let Ok(mut lists) = LISTS.lock() {
+                lists.head_boxes = rules;
+            }
+            continue;
+        }
         if let Some(f) = FLAGS.iter().find(|f| f.key == key) {
             if let Ok(v) = value.parse() {
                 f.value.store(v, Ordering::Relaxed);
@@ -327,6 +378,16 @@ pub fn list_flags() -> Vec<(&'static str, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_servers_list_of_heads_is_read() {
+        apply_text("# x\nhead_shot_aabb = [\"a:b [-0.5, 1, -0.5, 0.5, 1.5, 0.5]\", \"c:d [0, 1, 0, 1, 2, 1]\"] # y");
+        let read = std::mem::take(&mut *LISTS.lock().unwrap());
+        assert_eq!(read.head_boxes.len(), 2);
+        let mut heads = crate::ballistics::headshot::HeadShotAabbRegistry::new();
+        read.head_boxes.iter().for_each(|r| heads.parse_and_register(r).unwrap());
+        assert!(heads.get("c:d").is_some());
+    }
 
     /// Each option has its words, here or in the language file, and no key is there twice.
     #[test]

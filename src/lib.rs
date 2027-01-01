@@ -382,6 +382,7 @@ impl Hooks for TaczMod {
                 kind: crate::client_render::slot_icon::SlotKind::Gun,
             },
         );
+        r.item_part(ammo_key, crate::client_render::attach_tip::AmmoTip);
         r.item_part(
             ammo_key,
             crate::client_render::slot_icon::SlotIconPart {
@@ -673,6 +674,13 @@ impl Hooks for TaczMod {
                 storage::keep_contents(&data, &mut drop.stack);
             }
         }
+        // A named target keeps its name.
+        if let Some(entity) = event.block_entity
+            && level.state_string(event.state).is_some_and(|s| s.starts_with(props::BLOCK_TARGET))
+            && let Some(name) = level.block_entity_data(entity).and_then(|d| props::target_name(&d))
+        {
+            event.drops.iter_mut().for_each(|d| props::name_stack(&mut d.stack, &name));
+        }
         // A board dyed for itself keeps its colour; one that only matched its neighbour doesn't.
         if let Some(entity) = event.block_entity
             && level.state_string(event.state).and_then(|s| display::Wall::parse(&s)).is_some_and(|w| !w.case)
@@ -779,6 +787,27 @@ impl Hooks for TaczMod {
         self.on_screen_mouse_button_pressed_pre(host, event)
     }
 
+    /// The game doesn't list end crystals among what is in a place, so they are noted as they come.
+    fn entity_join_level(&self, _: &mut dyn ServerHost, event: &mut mod_api::EntityJoinLevelEvent<'_>) -> Flow {
+        if event.kind == runtime::CRYSTAL {
+            runtime::crystal_came(event.entity, event.dimension, event.pos);
+        }
+        Flow::Continue
+    }
+    fn entity_leave_level(&self, _: &mut dyn ServerHost, event: &mut mod_api::EntityLeaveLevelEvent<'_>) {
+        if event.kind == runtime::CRYSTAL {
+            runtime::crystal_went(event.entity);
+        }
+    }
+
+    fn player_respawned(&self, host: &mut dyn ServerHost, event: &mut mod_api::PlayerRespawnedEvent<'_>) {
+        if config::RESPAWN_RELOAD.get()
+            && let Some(player) = host.player(event.player)
+        {
+            self.runtime.load_all_guns(host, player);
+        }
+    }
+
     fn left_click_block(&self, host: &mut dyn ServerHost, event: &mut mod_api::LeftClickBlockEvent) -> Flow {
         let Some(player) = host.acting_player() else { return Flow::Continue };
         if display::taken(host, player, event.pos, event.state) { Flow::Cancel } else { Flow::Continue }
@@ -828,10 +857,10 @@ impl Hooks for TaczMod {
     }
 
     fn container_loot_filled(&self, _: &dyn mod_api::LevelHost, event: &mut mod_api::ContainerLootFilledEvent<'_>) {
-        event.drops.extend(advancements::loot(&self.runtime, event.context.table));
+        event.drops.extend(advancements::loot(&self.runtime, event.context.table, event.context.opener.is_some()));
     }
     fn loot_drops(&self, _: &mut dyn ServerHost, event: &mut mod_api::LootDropsEvent<'_>) {
-        event.drops.extend(advancements::loot(&self.runtime, event.context.table));
+        event.drops.extend(advancements::loot(&self.runtime, event.context.table, event.context.player.is_some()));
     }
 
     fn item_crafted(&self, host: &mut dyn ServerHost, event: &mut mod_api::ItemCraftedEvent<'_>) {

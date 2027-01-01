@@ -117,6 +117,20 @@ fn room_above(level: &dyn LevelHost, event: &StateForPlacementEvent<'_>) -> bool
     level.block_state([p.x, p.y + 1, p.z]).and_then(|s| level.state_string(s)).is_some_and(|n| replaceable(&n))
 }
 
+const NAME: &str = "TargetName";
+/// Whom a target is named after.
+pub fn target_name(data: &Compound) -> Option<String> {
+    match data.get(&NAME.into())? {
+        Tag::String(s) => Some(s.to_string_lossy().to_string()).filter(|s| !s.is_empty()),
+        _ => None,
+    }
+}
+/// Gives a stack a name, as an anvil does.
+pub fn name_stack(stack: &mut ItemStack, name: &str) {
+    let patch: Compound = [("minecraft:custom_name".into(), Tag::String(name.into()))].into();
+    let _ = stack.apply_components(&patch);
+}
+
 #[derive(Clone)]
 pub struct TargetBlock;
 
@@ -133,6 +147,11 @@ impl BlockPart for TargetBlock {
 
     fn set_placed_by(&self, host: &mut dyn ServerHost, event: &mut SetPlacedByEvent<'_>) {
         stand_up(host, event, "half", "upper");
+        if let Some(name) = event.stack.and_then(name_of)
+            && let Some(entity) = host.block_entity(event.level, event.pos)
+        {
+            let _ = entity.replace_data(host, [(NAME.into(), Tag::String(name.as_str().into()))].into());
+        }
     }
 
     fn update_shape(&self, level: &mut dyn LevelTicksHost, event: &mut UpdateShapeEvent) -> Option<BlockState> {
@@ -293,6 +312,25 @@ fn rail_at(host: &dyn ServerHost, level: LevelRef, pos: [i32; 3]) -> Option<(Rai
     let power = (block == "minecraft:powered_rail").then(|| property(&name, "powered") == Some("true"));
     Some((RailShape::from_name(property(&name, "shape")?)?, power))
 }
+/// A detector rail under the cart gives its signal. The game's own tick lets go of it again.
+fn press(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) {
+    const RAIL: &str = "minecraft:detector_rail";
+    let Some(name) = level.block_state(host, pos).and_then(|s| host.block_state_string(s)) else { return };
+    if !name.starts_with(RAIL) || property(&name, "powered") != Some("false") {
+        return;
+    }
+    if let Some(on) = with(&name, "powered", "true").and_then(|n| host.block_state_id(&n))
+        && let Some(key) = host.block_key(RAIL)
+    {
+        let _ = level.set_block(host, pos, on, BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS);
+        // What the block below is next to hears of it too.
+        let below = [pos[0], pos[1] - 1, pos[2]];
+        if let Some(under) = level.block_state(host, below) {
+            let _ = level.update_neighbors(host, below, under, mod_api::NeighbourUpdate::Neighbours);
+        }
+        level.schedule_block_tick(host, pos, key, 20);
+    }
+}
 /// The two ends of a track, from the middle of its block's floor.
 fn ends(shape: RailShape) -> [[f64; 3]; 2] {
     let (n, s, e, w) = ([0.0, 0.0, -0.5], [0.0, 0.0, 0.5], [0.5, 0.0, 0.0], [-0.5, 0.0, 0.0]);
@@ -374,6 +412,7 @@ impl EntityPart for TargetCart {
             rail = rail_at(host, level, block);
         }
         if let Some((shape, power)) = rail {
+            press(host, level, block);
             let full = ends(shape).map(|e| {
                 let beside = [block[0] + (e[0] * 2.0) as i32, block[1], block[2] + (e[2] * 2.0) as i32];
                 power == Some(true)
@@ -407,9 +446,23 @@ impl EntityPart for TargetCart {
     }
 }
 
+/// What each player's shots have done together, and when the last one hit.
+static COUNTED: Mutex<Option<HashMap<PlayerRef, (f32, i64)>>> = Mutex::new(None);
+
 /// A projectile struck the cart: it says how hard and from where, and stays whole.
-pub fn cart_struck(host: &mut dyn ServerHost, cart: EntityRef, shot: Shot) {
+pub fn cart_struck(host: &mut dyn ServerHost, cart: EntityRef, mut shot: Shot) {
     let (Some(level), Some(at)) = (cart.level(host), cart.position(host)) else { return };
+    if let (Some(by), Some(damage)) = (shot.by, &mut shot.damage)
+        && let Ok(mut all) = COUNTED.lock()
+    {
+        let now = crate::runtime::now_millis();
+        let all = all.get_or_insert_default();
+        let (sum, last) = all.entry(by).or_insert((0.0, 0));
+        let goes_on = (now - *last) as f32 <= crate::config::DAMAGE_COUNTER_RESET.get();
+        *sum = if goes_on { *sum + *damage } else { *damage };
+        *last = now;
+        *damage = *sum;
+    }
     tell(host, &shot, at);
     ring(host, level, at);
 }

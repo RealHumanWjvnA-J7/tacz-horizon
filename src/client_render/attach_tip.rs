@@ -27,6 +27,26 @@ pub fn format_advanced_id_tooltip(key: &str, id: &ResourceId) -> String {
     format!("{key}: \"{id}\"")
 }
 
+/// The id of what is in a stack, for those who have the game's advanced tooltips on.
+fn id_line(host: &dyn ClientHost, key: &str, id: &ResourceId) -> Option<(String, u32)> {
+    (crate::config::TACZ_IDS.get() && host.gui_options().advanced_item_tooltips)
+        .then(|| (format_advanced_id_tooltip(key, id), ADVANCED_ID_TOOLTIP_COLOR))
+}
+
+/// An ammo stack's own line.
+#[derive(Clone)]
+pub struct AmmoTip;
+#[mod_api::horizon_part]
+impl ItemPart for AmmoTip {
+    fn tooltip(&self, host: &dyn ClientHost, event: &mut TooltipEvent<'_>) {
+        if let Some((line, colour)) = crate::gun_fsm::item_state::read_ammo_id_from_stack(event.stack)
+            .and_then(|id| id_line(host, "AmmoId", &id))
+        {
+            event.lines.push((Text::literal(line), colour));
+        }
+    }
+}
+
 const PER_ROW: usize = 16;
 
 /// The game's name for the key that opens the refit screen.
@@ -103,6 +123,7 @@ impl AttachmentTip {
         if let Some(data) = data {
             lines.extend(crate::client_render::stats::effects(data).into_iter().map(|(k, c)| (tr(host, &k), c)));
         }
+        lines.extend(id_line(host, "AttachmentId", &id));
         let mut guns: Vec<(i32, ResourceId)> = store
             .guns_index
             .iter()
@@ -150,6 +171,9 @@ impl ItemPart for GunTip {
                 line.append(Text::literal(text).with_style(style))
             });
             event.lines.push((line, first));
+        }
+        if let Some((line, colour)) = id_line(host, "GunId", &item.gun_id) {
+            event.lines.push((Text::literal(line), colour));
         }
     }
 }

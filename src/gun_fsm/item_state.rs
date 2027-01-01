@@ -75,6 +75,9 @@ pub struct GunItemState {
     pub overheated: bool,
     #[serde(default)]
     pub level_exp: u32,
+    /// What the gun's own script keeps on it.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub script_data: serde_json::Map<String, serde_json::Value>,
 }
 
 impl GunItemState {
@@ -111,6 +114,7 @@ impl GunItemState {
             heat_amount: 0.0,
             overheated: false,
             level_exp: 0,
+            script_data: Default::default(),
         }
     }
 
@@ -560,6 +564,7 @@ pub fn convert_legacy_custom_data(custom: &Compound) -> LegacyConvertResult {
             heat_amount: 0.0,
             overheated: false,
             level_exp: 0,
+            script_data: Default::default(),
         });
     }
     if let Some(Tag::String(raw_ammo)) = custom.get(&"AmmoId".into())

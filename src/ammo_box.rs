@@ -11,8 +11,6 @@ use crate::gunpack::store::GunPackStore;
 pub const ITEM: &str = "tacz:ammo_box";
 /// What the creative boxes count as, as the HUD caps it.
 const ENDLESS: u32 = 9999;
-/// Default `SyncConfig.AMMO_BOX_STACK_SIZE`: stacks an iron box holds; gold holds twice, diamond thrice.
-const DEFAULT_STACKS: u32 = crate::config::DEFAULT_AMMO_BOX_STACK_SIZE as u32;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BoxData {
@@ -25,7 +23,7 @@ pub struct BoxData {
 
 impl BoxData {
     pub fn capacity(&self, stack_size: u32) -> u32 {
-        self.capacity_with_stacks(stack_size, DEFAULT_STACKS)
+        self.capacity_with_stacks(stack_size, crate::config::AMMO_BOX_STACKS.int().max(1) as u32)
     }
 
     pub fn capacity_with_stacks(&self, stack_size: u32, stacks_per_level: u32) -> u32 {

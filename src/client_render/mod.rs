@@ -37,6 +37,7 @@ pub mod reticle;
 
 /// Gradient drawn for laser beams.
 pub const LASER_SPRITE: &str = "tacz:gui/atlases/world/tacz/fx/laser_beam";
+pub const LASER_SOLID_SPRITE: &str = "tacz:gui/atlases/world/tacz/fx/laser_solid";
 /// Scope glass: a faint tint and the soft black edge of the view.
 pub const LENS_SPRITE: &str = "tacz:gui/atlases/world/tacz/fx/scope_glass";
 pub const THERMAL_SPRITE: &str = "tacz:gui/atlases/world/tacz/fx/thermal_glass";
@@ -253,6 +254,8 @@ pub struct ClientRenderState {
     pub props: Option<props::PropsCache>,
     /// Targets that aren't upright: how far each leaned a tick ago and now, in degrees.
     pub fallen: HashMap<[i32; 3], (f32, f32)>,
+    /// The skins on named target minecarts, by entity.
+    pub cart_skins: HashMap<u32, String>,
     /// The gun each humanoid holds, whether they are left-handed, and when that was last seen
     /// (`get_arm_pose` tells, and says nothing of an empty hand).
     pub third_person_held: HashMap<u32, (crate::gun_fsm::item_state::GunItemState, bool, i64)>,
@@ -373,6 +376,7 @@ impl Default for ClientRenderState {
             storages: Vec::new(),
             props: None,
             fallen: HashMap::new(),
+            cart_skins: HashMap::new(),
             third_person_held: HashMap::new(),
             player_anims: HashMap::new(),
         }
@@ -890,6 +894,30 @@ impl ClientRenderState {
         }
         self.active_gun_uv_sprite = Some(sprite_id);
         self.active_gun_uv_source = Some(tex_res);
+    }
+
+    /// The model and skin of a gun seen from outside, `far` blocks off: the pack's simpler one past
+    /// the distance the player chose (`GunItemRendererWrapper`, `RenderDistance`). The attachments go
+    /// on either.
+    pub fn gun_from_outside(
+        &mut self,
+        host: &dyn ClientHost,
+        store: &GunPackStore,
+        gun_id: &ResourceId,
+        far: f64,
+    ) -> Option<(Arc<BakedGeoModel>, String)> {
+        if far > f64::from(crate::config::GUN_DETAIL_DISTANCE.get())
+            && let Some(lod) = self.assets.resolve_gun_display(store, gun_id).and_then(|d| d.lod.clone())
+        {
+            let skin = world_atlas::lod_skin(&lod.texture);
+            if let Some(model) = self.get_or_bake_shell_model(&lod.model)
+                && world_atlas::stitched(host, &skin)
+            {
+                return Some((model, skin));
+            }
+        }
+        let skin = self.resolve_remote_gun_sprite(store, gun_id)?;
+        Some((self.get_or_bake_gun_model(store, gun_id)?.clone(), skin))
     }
 
     /// The third-person skin of a remote player's gun.

@@ -62,6 +62,21 @@ pub struct GunSmithTableResult {
     pub attachments: std::collections::BTreeMap<super::item_data::AttachmentType, ResourceId>,
 }
 
+impl GunSmithTableResult {
+    /// A result of any other kind names its item apart; afterwards it has an id and a count as all do.
+    pub fn settle(&mut self) {
+        if self.id.is_some() {
+            return;
+        }
+        let Some(item) = self.item.as_ref() else { return };
+        let name = item["item"].as_str().or_else(|| item["id"].as_str());
+        self.id = name.and_then(|n| ResourceId::parse_with_default(n, "minecraft").ok());
+        if let Some(n) = item["count"].as_u64().filter(|n| (1..=6400).contains(n)) {
+            self.count = n as u32;
+        }
+    }
+}
+
 /// Raw `recipe_filters/*.json` configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecipeFilter {
@@ -169,6 +184,16 @@ mod tests {
         .unwrap();
         assert!(open.is_allowed(&ResourceId::parse("tacz:ak47").unwrap()));
         assert!(!open.is_allowed(&ResourceId::parse("tacz:test").unwrap()));
+    }
+
+    #[test]
+    fn a_recipe_can_make_any_item() {
+        let raw = r#"{"type":"tacz:gun_smith_table_crafting","materials":[],
+            "result":{"type":"custom","group":"tacz:misc","item":{"item":"minecraft:painting","count":2}}}"#;
+        let mut recipe: GunSmithTableRecipe = from_jsonc_str(raw).unwrap();
+        recipe.result.settle();
+        assert_eq!(recipe.result.id.unwrap().to_string(), "minecraft:painting");
+        assert_eq!(recipe.result.count, 2);
     }
 
     #[test]

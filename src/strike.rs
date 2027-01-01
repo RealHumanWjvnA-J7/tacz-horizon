@@ -136,9 +136,10 @@ impl Strike {
         let frail = is_fragile_destructible_block(name)
             || name == "minecraft:chorus_flower"
             || block_in(host, name, "c:glass_blocks")
-            || block_in(host, name, "c:glass_panes");
+            || block_in(host, name, "c:glass_panes")
+            || block_in(host, name, "tacz:bullet_destroy");
         let hard = host.block_states().destroy_speed(state).unwrap_or(-1.0);
-        if !frail || !(0.0..=crate::config::DEFAULT_DESTROY_BLOCK_HARDNESS_THRESHOLD).contains(&hard) {
+        if !frail || !(0.0..=crate::config::BREAKABLE_HARDNESS.get()).contains(&hard) {
             return false;
         }
         // A cracked pot falls into its sherds.

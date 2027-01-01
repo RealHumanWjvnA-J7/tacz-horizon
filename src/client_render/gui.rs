@@ -479,7 +479,8 @@ fn listed<'a>(host: &dyn ClientHost, store: &'a GunPackStore, smith: &Smith) -> 
             let sort = match r.result.result_type.as_str() {
                 "gun" => store.guns_index.get(id)?.sort,
                 "ammo" => store.ammo_index.get(id)?.sort,
-                _ => store.attachments_index.get(id)?.sort,
+                "attachment" => store.attachments_index.get(id)?.sort,
+                _ => 0,
             };
             let name = result_name(&r.result.result_type, id).to_lowercase();
             name.contains(&wanted).then_some((sort as i32, recipe_id))
@@ -552,6 +553,14 @@ fn result_name(kind: &str, id: &ResourceId) -> String {
     match kind {
         "gun" | "GunId" => gun_name(id.namespace(), id.path()),
         "ammo" | "AmmoId" => ammo_name(id.namespace(), id.path()),
+        // Any other item, by its plain name.
+        "custom" => {
+            let words = id.path().split('_').map(|w| {
+                let mut letters = w.chars();
+                letters.next().map_or(String::new(), |c| c.to_uppercase().chain(letters).collect())
+            });
+            words.collect::<Vec<_>>().join(" ")
+        }
         _ => attachment_name(id.namespace(), id.path()),
     }
 }
@@ -590,6 +599,10 @@ fn content(
     kind: &str,
     id: &ResourceId,
 ) -> (Icon, String) {
+    if kind == "custom" {
+        let key = mod_api::Identifier::parse(&id.to_string()).ok().and_then(|i| host.item_key(&i));
+        return (key.map_or(Icon::None, Icon::Item), result_name(kind, id));
+    }
     let (slot, key) = match kind {
         "gun" | "GunId" => (SlotKind::Gun, keys.gun),
         "ammo" | "AmmoId" => (SlotKind::Ammo, keys.ammo),

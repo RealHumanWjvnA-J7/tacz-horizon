@@ -490,6 +490,7 @@ mod tests {
             heat_amount: 12.5,
             overheated: false,
             level_exp: 42,
+            script_data: Default::default(),
         };
         let dbg = format_gun_debug(&state, &store);
         assert!(dbg.contains("gun=tacz:ak47"));

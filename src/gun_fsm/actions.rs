@@ -24,6 +24,7 @@ pub struct Turn<'a> {
     pub now_ms: i64,
     /// Rounds they carry for it.
     pub reserve: u32,
+    pub health: f32,
     pub creative: bool,
     /// Shots cost them nothing.
     pub free: bool,
@@ -34,6 +35,7 @@ impl<'a> Turn<'a> {
             shooter: self.shooter,
             now_ms: self.now_ms,
             reserve: self.reserve,
+            health: self.health,
             reloading_consumes: !self.creative,
             shooting_consumes: !self.free,
             max_ammo: effective_max_ammo(self.gun, item, Some(self.store)),

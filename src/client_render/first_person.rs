@@ -574,7 +574,7 @@ fn draw_laser(draw: &mut TrackedDraw<'_>, [x, y, z]: [f32; 3], color: u32, lengt
     draw.draw.set_light(fullbright_like(saved));
     let end = z - length;
     let uv = [0.0, 0.0, 16.0, 16.0];
-    let sprite = super::LASER_SPRITE;
+    let sprite = if crate::config::LASER_FADE.get() { super::LASER_SPRITE } else { super::LASER_SOLID_SPRITE };
     let top = [[x - HALF, y + HALF, end], [x - HALF, y + HALF, z], [x + HALF, y + HALF, z], [x + HALF, y + HALF, end]];
     let bot = [[x + HALF, y - HALF, end], [x + HALF, y - HALF, z], [x - HALF, y - HALF, z], [x - HALF, y - HALF, end]];
     let left = [[x - HALF, y - HALF, end], [x - HALF, y - HALF, z], [x - HALF, y + HALF, z], [x - HALF, y + HALF, end]];

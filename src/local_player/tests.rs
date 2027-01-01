@@ -144,7 +144,7 @@ impl<'a> Sim<'a> {
             cache: &cache,
             shooter: 1,
             now_ms: now,
-            reserve: self.reserve,
+            health: 20.0,            reserve: self.reserve,
             creative: self.creative,
             free: false,
         };
@@ -209,7 +209,7 @@ impl<'a> Sim<'a> {
             cache: &cache,
             shooter: 1,
             now_ms: self.now,
-            reserve: self.reserve,
+            health: 20.0,            reserve: self.reserve,
             creative: self.creative,
             free: false,
         };

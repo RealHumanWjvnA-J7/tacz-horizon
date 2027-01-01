@@ -90,6 +90,13 @@ pub enum FsmOutput {
         draw_time_ms: i64,
     },
     MeleeHit(MeleeHitSpec),
+    /// A script's words to the shooter, above the hotbar or in the chat.
+    Say {
+        bar: bool,
+        text: serde_json::Value,
+    },
+    /// A script hurts the shooter.
+    HurtShooter(f32),
     SyncState,
 }
 

@@ -314,20 +314,30 @@ fn number(v: &Value, default: f64, random: &mut dyn FnMut() -> f64) -> f64 {
         _ => default,
     }
 }
-fn holds(v: &Value, random: &mut dyn FnMut() -> f64) -> bool {
-    v["conditions"].as_array().into_iter().flatten().all(|c| {
-        match c["condition"].as_str().unwrap_or_default().trim_start_matches("minecraft:") {
-            "random_chance" => random() < c["chance"].as_f64().unwrap_or(1.0),
-            // What can't be told here is taken as it comes.
-            _ => true,
-        }
-    })
+/// Whether a player had a hand in it, for what is asked of loot.
+fn holds(v: &Value, by_player: bool, random: &mut dyn FnMut() -> f64) -> bool {
+    v["conditions"].as_array().into_iter().flatten().all(|c| condition(c, by_player, random))
+}
+fn condition(c: &Value, by_player: bool, random: &mut dyn FnMut() -> f64) -> bool {
+    let terms = || c["terms"].as_array().into_iter().flatten();
+    match c["condition"].as_str().unwrap_or_default().trim_start_matches("minecraft:") {
+        "random_chance" | "random_chance_with_looting" => random() < c["chance"].as_f64().unwrap_or(1.0),
+        "random_chance_with_enchanted_bonus" => random() < c["unenchanted_chance"].as_f64().unwrap_or(1.0),
+        "table_bonus" => random() < c["chances"][0].as_f64().unwrap_or(1.0),
+        "killed_by_player" => by_player,
+        "inverted" => !condition(&c["term"], by_player, random),
+        "any_of" | "alternative" => terms().any(|t| condition(t, by_player, random)),
+        "all_of" => terms().all(|t| condition(t, by_player, random)),
+        // What can't be told here is taken as it comes.
+        _ => true,
+    }
 }
 /// What a pack adds to a loot table: each item's name, its data and how many of it
 /// (`LootTableInjection`).
 pub fn injected(
     packs: &BTreeMap<ResourceId, Value>,
     table: &str,
+    by_player: bool,
     random: &mut dyn FnMut() -> f64,
 ) -> Vec<(String, String, u32)> {
     let mut out = Vec::new();
@@ -336,12 +346,12 @@ pub fn injected(
             || v["loot_tables"].as_array().into_iter().flatten().any(|t| t.as_str() == Some(table))
     };
     for pool in packs.values().filter(|v| wants(v)).flat_map(|v| v["pools"].as_array().into_iter().flatten()) {
-        if !holds(pool, random) {
+        if !holds(pool, by_player, random) {
             continue;
         }
         for _ in 0..number(&pool["rolls"], 1.0, random) as u32 {
             let entries: Vec<&Value> =
-                pool["entries"].as_array().into_iter().flatten().filter(|e| holds(e, random)).collect();
+                pool["entries"].as_array().into_iter().flatten().filter(|e| holds(e, by_player, random)).collect();
             let weight = |e: &Value| e["weight"].as_f64().unwrap_or(1.0);
             let mut at = random() * entries.iter().map(|e| weight(e)).sum::<f64>();
             let chosen = entries.iter().find(|e| {
@@ -366,13 +376,13 @@ pub fn injected(
     out
 }
 /// Makes the stacks. Only TaCZ's own items come in question here.
-pub fn loot(runtime: &TaczRuntime, table: &str) -> Vec<ItemStack> {
+pub fn loot(runtime: &TaczRuntime, table: &str, by_player: bool) -> Vec<ItemStack> {
     let store = runtime.store.load_full();
     if store.loot_injectors.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for (name, nbt, count) in injected(&store.loot_injectors, table, &mut || runtime.next_rand()) {
+    for (name, nbt, count) in injected(&store.loot_injectors, table, by_player, &mut || runtime.next_rand()) {
         let id = |key: &str| {
             let value = nbt.split_once(key)?.1.split('"').nth(1)?;
             ResourceId::parse(value).ok()
@@ -440,11 +450,21 @@ mod tests {
     fn the_bonus_chest_holds_a_pistol_and_its_rounds() {
         let Some(packs) = crate::gunpack::store::real_packs() else { return };
         for r in [0.0, 0.5, 0.999] {
-            let got = injected(&packs.loot_injectors, "minecraft:chests/spawn_bonus_chest", &mut || r);
+            let got = injected(&packs.loot_injectors, "minecraft:chests/spawn_bonus_chest", true, &mut || r);
             assert_eq!(got.len(), 2);
             assert!(got[0].0 == "tacz:modern_kinetic_gun" && got[0].1.contains("tacz:taurus943"));
             assert!((38..=45).contains(&got[1].2), "{}", got[1].2);
         }
-        assert!(injected(&packs.loot_injectors, "minecraft:chests/igloo_chest", &mut || 0.0).is_empty());
+        assert!(injected(&packs.loot_injectors, "minecraft:chests/igloo_chest", true, &mut || 0.0).is_empty());
+    }
+
+    #[test]
+    fn loot_asks_who_killed_and_counts_its_chances() {
+        let c = |v: Value, by: bool, r: f64| condition(&v, by, &mut || r);
+        let killed = json!({ "condition": "minecraft:killed_by_player" });
+        assert!(c(killed.clone(), true, 0.0) && !c(killed.clone(), false, 0.0));
+        assert!(c(json!({ "condition": "minecraft:inverted", "term": killed }), false, 0.0));
+        let chance = json!({ "condition": "minecraft:random_chance_with_looting", "chance": 0.1, "looting_multiplier": 0.1 });
+        assert!(c(chance.clone(), true, 0.05) && !c(chance, true, 0.5));
     }
 }
