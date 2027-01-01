@@ -128,6 +128,7 @@ impl<'a> Sim<'a> {
                 (Act::Cue(Cue::Reload { empty }), Some(a)) => a.trigger_reload(*empty),
                 (Act::Cue(Cue::CancelReload), Some(a)) => a.trigger_cancel_reload(),
                 (Act::Cue(Cue::Bolt), Some(a)) => a.trigger_bolt(),
+                (Act::Cue(Cue::Inspect { empty }), Some(a)) => a.trigger_inspect(*empty),
                 (Act::Cue(_) | Act::Sound(_) | Act::StopSounds | Act::Say(_), _) => {}
                 _ => self.up.push_back((self.tick + self.lag, act.clone())),
             }
@@ -570,7 +571,13 @@ fn pictures() {
             sim.anim = Some(&mut render);
             sim.draw();
             sim.run(20);
-            sim.local.ask_reload(sim.now);
+            // What it does: a reload, or `TACZ_DO=inspect` or `shoot`.
+            let what = std::env::var("TACZ_DO").unwrap_or_default();
+            match what.as_str() {
+                "inspect" => sim.client(|l, h, acts, _| l.inspect(h, acts)),
+                "shoot" => sim.hold(2),
+                _ => sim.local.ask_reload(sim.now),
+            }
             let mut all = Vec::new();
             for t in 0..600u32 {
                 if t % every == 0 {
@@ -578,7 +585,10 @@ fn pictures() {
                     all.push(sim.anim.as_mut().unwrap().picture(store, &item, &skins, ads));
                 }
                 sim.step();
-                if t > 10 && !sim.local.busy() && !sim.anim.as_ref().unwrap().anim_fsm.is_reloading() {
+                if what.is_empty() && t > 10 && !sim.local.busy() && !sim.anim.as_ref().unwrap().anim_fsm.is_reloading() {
+                    break;
+                }
+                if !what.is_empty() && t > if what == "shoot" { 30 } else { 165 } {
                     break;
                 }
             }
@@ -630,4 +640,87 @@ fn a_scope_shows_its_picture_from_the_hip() {
         crate::client_render::picture::sheet(&std::path::Path::new(&to).join("hip.png"), &shots, 5);
     }
     assert!(shots.len() > 10 && bad == 0, "{bad} of {}\n{told}", shots.len());
+}
+
+/// Both hands are on the gun while it is held at rest.
+#[test]
+fn hands_are_on_the_gun() {
+    let (Some(store), Some(dir)) = (pack(), std::env::var_os("TACZ_PACK_DIR")) else { return };
+    let mut render = ClientRenderState::default();
+    render.assets.load_from_dir(std::path::Path::new(&dir));
+    let (mut told, mut all) = (Vec::new(), guns(store));
+    all.sort();
+    for gun in &all {
+        let item = GunItemState::new_for_gun(gun.clone(), store.get_gun_data(gun).unwrap());
+        render.set_held_item_env(&item, 30);
+        render.switch_held_gun(None, store, gun);
+        (0..60).for_each(|_| drop(render.anim_fsm.tick(0.05)));
+        let skins = render.skins(store, gun);
+        let c = render.picture(store, &item, &skins, 0.0);
+        let d = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt();
+        let mid = |f: &[[f32; 3]; 4]| -> [f32; 3] { std::array::from_fn(|i| f.iter().map(|c| c[i]).sum::<f32>() / 4.0) };
+        let arms: Vec<&[[f32; 3]; 4]> = c.faces.iter().filter(|f| f.0 == "arm").map(|f| &f.1).collect();
+        // Points all over the gun.
+        let mut on = Vec::new();
+        for (_, f) in c.faces.iter().filter(|f| f.0 != "arm") {
+            for (u, v) in (0..=6).flat_map(|u| (0..=6).map(move |v| (u as f32 / 6.0, v as f32 / 6.0))) {
+                on.push(std::array::from_fn(|i| {
+                    let (top, low) = (f[0][i] + (f[3][i] - f[0][i]) * u, f[1][i] + (f[2][i] - f[1][i]) * u);
+                    top + (low - top) * v
+                }));
+            }
+        }
+        // Each arm is two boxes of six faces; the two small ones are the shoulder and the fist.
+        for (n, arm) in arms.chunks(12).enumerate() {
+            let wide = |f: &[[f32; 3]; 4]| d(f[0], f[1]).max(d(f[1], f[2]));
+            let small = arm[..6].iter().map(|f| wide(f)).fold(f32::MAX, f32::min);
+            let ends = arm[..6].iter().filter(|f| wide(f) < small * 1.2).map(|f| mid(f));
+            let off = ends.map(|e| on.iter().map(|p| d(e, *p)).fold(f32::MAX, f32::min)).fold(f32::MAX, f32::min);
+            told.push((off / small * 4.0, format!("{gun} {n}")));
+        }
+    }
+    told.sort_by(|a, b| b.0.total_cmp(&a.0));
+    if std::env::var_os("TACZ_HANDS").is_some() {
+        told.iter().for_each(|(off, who)| println!("{off:.2} {who}"));
+    }
+    // In texels of an arm four wide. One pistol is held by one hand.
+    assert!(told.iter().filter(|t| t.0 > 3.5).count() <= 1, "{:?}", &told[..4]);
+    let doubles: Vec<&(f32, String)> = told.iter().filter(|t| t.1.contains(":db_")).collect();
+    assert!(doubles.len() == 4 && doubles.iter().all(|t| t.0 < 1.6), "{doubles:?}");
+}
+
+/// A combined optic through each of its sights, from the hip and aimed.
+#[test]
+fn both_sights_of_a_combined_optic_look_right() {
+    let (Some(store), Some(dir)) = (pack(), std::env::var_os("TACZ_PACK_DIR")) else { return };
+    let mut render = ClientRenderState::default();
+    render.assets.load_from_dir(std::path::Path::new(&dir));
+    crate::client_render::pip_scope::mark_pip_hooked();
+    let guns = { let mut g = guns(store); g.sort(); g };
+    let mut shots = Vec::new();
+    for (name, zooms) in [("scope_mk5hd", [0u8, 2]), ("scope_hamr", [0, 1]), ("scope_vudu", [0, 1]), ("scope_amg_10", [0, 2])] {
+        let scope = ResourceId::new("tacz", name).unwrap();
+        let gun = guns.iter().find(|g| crate::gunpack::adapters::allows_direct(store, g, &scope)).unwrap();
+        for zoom in zooms {
+            let mut item = GunItemState::new_for_gun(gun.clone(), store.get_gun_data(gun).unwrap());
+            let mut stack = AttachmentStack::new(scope.clone());
+            stack.zoom_number = zoom;
+            item.attachments.insert(crate::gunpack::item_data::AttachmentType::Scope, stack);
+            render.set_held_item_env(&item, 30);
+            render.switch_held_gun(None, store, gun);
+            (0..60).for_each(|_| drop(render.anim_fsm.tick(0.05)));
+            let mut skins = render.skins(store, gun);
+            render.scope_skin(store, &scope, &mut skins);
+            for ads in [0.0, 1.0] {
+                let mut c = render.picture(store, &item, &skins, ads);
+                // Whichever sight is used the scope has its picture, which the gun may stand before.
+                let (seen, pixels) = c.show_lens().unwrap_or_else(|| panic!("{name} {zoom} {ads}: no picture"));
+                assert!(seen > if zoom == 0 { 0.6 } else { 0.0 } || pixels == 0, "{name} {zoom} {ads}: {seen} of {pixels}");
+                shots.push(c);
+            }
+        }
+    }
+    if let Ok(to) = std::env::var("TACZ_PICTURES") {
+        crate::client_render::picture::sheet(&std::path::Path::new(&to).join("both.png"), &shots, 4);
+    }
 }

@@ -52,6 +52,8 @@ impl Mounted {
             show_mount: true,
             thermal: false,
             lens_shade: None,
+            lens_zoom: None,
+            clear: false,
             lens_params: Default::default(),
             reticle_data: None,
             model: None,
@@ -84,7 +86,12 @@ pub struct Mounted {
     pub thermal: bool,
     /// Active magnifying lens (`(local_center, local_half_size)`) if this attachment's current
     /// `scope_view` looks straight through a `LENS_SHADE` (false for reflex sights / top red dots).
+    /// Of a combined optic looked through at its other sight it is the scope's all the same.
     pub lens_shade: Option<([f32; 3], f32)>,
+    /// How much that lens magnifies while another sight of the same optic is the one in use.
+    pub lens_zoom: Option<f32>,
+    /// A sight's window is clear glass; a scope's is dark until its picture shows.
+    pub clear: bool,
     /// Optical post-processing parameters parsed from `AttachmentDisplay::scope_lens`.
     pub lens_params: super::pip_scope::ScopeLensParams,
     /// Pre-extracted `division` reticle mesh + RGBA texture for GPU PiP overlay in `hand_drawn`.
@@ -220,8 +227,24 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
         } else {
             None
         };
-        let reticle_data = if let (Some((m, _)), Some((mid, half)), Some((_, tex_id, _, _))) =
-            (&model, lens_shade, &parts)
+        // A combined optic's scope keeps its picture while the small sight on it is used.
+        let other = (kind == AttachmentType::Scope && lens_shade.is_none())
+            .then(|| {
+                let d = display_of(cr, store, &stack.attachment_id)?;
+                let d = instead.unwrap_or(d);
+                let lens = d.views.iter().zip(&d.zoom).find(|(v, _)| (**v).max(1) != scope_view_index);
+                let ((view, zoom), model) = (lens.filter(|_| d.scope)?, d.model.clone()?);
+                let (view, zoom) = ((*view).max(1), *zoom);
+                let whole = cr.get_or_bake_attachment(&model, view, true)?;
+                let shade = super::pip_scope::find_active_lens_shade_for_view(&whole, view)?;
+                Some((whole, shade, zoom))
+            })
+            .flatten();
+        let lens_zoom = other.as_ref().map(|o| o.2);
+        let lens_shade = lens_shade.or(other.as_ref().map(|o| o.1));
+        let looked_through = other.map(|o| o.0).or_else(|| model.as_ref().map(|m| m.0.clone()));
+        let reticle_data = if let (Some(m), Some((mid, half)), Some((_, tex_id, _, _))) =
+            (&looked_through, lens_shade, &parts)
         {
             let quads = super::pip_scope::extract_lens_reticle(m, mid, half);
             if quads.is_empty() {
@@ -296,6 +319,8 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
             show_mount: display_of(cr, store, &stack.attachment_id).is_none_or(|d| d.show_mount),
             thermal,
             lens_shade,
+            lens_zoom,
+            clear: parts.as_ref().is_some_and(|p| !p.3),
             lens_params,
             reticle_data,
             model,

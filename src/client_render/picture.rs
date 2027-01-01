@@ -29,6 +29,8 @@ pub struct Canvas {
     pub textures: HashMap<String, DecodedTexture>,
     /// Sprites asked for that there are no textures of.
     pub missing: Vec<String>,
+    /// Every face drawn: of what, and its corners as the eye sees them.
+    pub faces: Vec<(String, [[f32; 3]; 4])>,
     /// The lens of the scope on the gun, where a picture shows in it.
     pub lens: Option<super::pip_scope::PipLensCapture>,
 }
@@ -45,6 +47,7 @@ impl Canvas {
             light: 0xF0F0,
             textures: HashMap::new(),
             missing: Vec::new(),
+            faces: Vec::new(),
             lens: None,
         }
     }
@@ -121,6 +124,16 @@ impl Canvas {
             }
         }
     }
+    /// `TACZ_ASIDE=<yaw>,<pitch>,<distance>,<ahead>` looks at the gun from outside, and not from its player's eye.
+    fn look_from_aside(&mut self) {
+        let Ok(way) = std::env::var("TACZ_ASIDE") else { return };
+        let v: Vec<f32> = way.split(',').filter_map(|v| v.parse().ok()).collect();
+        let [yaw, pitch, far, ahead] = v[..] else { return };
+        self.translate([0.0, 0.0, -far]);
+        self.rotate_about([1.0, 0.0, 0.0], pitch, [0.0; 3]);
+        self.rotate_about([0.0, 1.0, 0.0], yaw, [0.0; 3]);
+        self.translate([0.0, 0.0, ahead]);
+    }
     /// Draws a stand-in for the scope's picture where the game would show it, and gives how much of the
     /// lens that is, of 1, and how many pixels the lens has.
     pub fn show_lens(&mut self) -> Option<(f32, usize)> {
@@ -156,6 +169,7 @@ impl Canvas {
     }
     fn face(&mut self, corners: [[f32; 3]; 4], uv: [[f32; 2]; 4], sprite: &str, tint: u32) {
         let p = corners.map(|c| at(&self.m, c));
+        self.faces.push((sprite.to_owned(), p));
         let (a, b): ([f32; 3], [f32; 3]) =
             (std::array::from_fn(|i| p[1][i] - p[0][i]), std::array::from_fn(|i| p[2][i] - p[0][i]));
         let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -280,6 +294,7 @@ impl super::ClientRenderState {
     ) -> Canvas {
         let mut canvas = Canvas::new([320, 200], crate::HORIZON_HAND_FOV_DEG);
         canvas.textures = skins.clone();
+        canvas.look_from_aside();
         let display = self.assets.resolve_gun_display(store, &item.gun_id).cloned();
         let style = self.assets.ads_style(display.as_deref());
         let baked = self.get_or_bake_gun_model(store, &item.gun_id).cloned().expect("a model");

@@ -1018,7 +1018,7 @@ impl TaczMod {
         // The picture is wanted from the hip too; only aiming keeps the view around it as wide as it is.
         let mut asked = false;
         if let Some(scope_m) = pip_scope
-            && (ads > 0.02 || config::SCOPE_HIP.get() && host.camera_type().is_first_person())
+            && (ads > 0.02 && scope_m.lens_zoom.is_none() || config::SCOPE_HIP.get() && host.camera_type().is_first_person())
             && crate::client_render::pip_scope::is_pip_enabled()
             && let Some(player) = host.local_player()
             && let (Some(pos), Some(rot)) =
@@ -1027,7 +1027,7 @@ impl TaczMod {
             let eye = player.entity().eye_height(host).unwrap_or(1.62);
             let pip_fov = crate::client_render::pip_scope::compute_pip_fov_deg(
                 event.degrees,
-                zoom,
+                scope_m.lens_zoom.unwrap_or(zoom),
                 crate::client_render::pip_scope::last_lens_radius_ratio(),
             );
             crate::client_render::pip_scope::set_camera_request(
@@ -1038,13 +1038,13 @@ impl TaczMod {
                     pitch: rot[1],
                     roll: 0.0,
                     fov_deg: pip_fov,
-                    size: crate::client_render::pip_scope::picture_size(ads),
+                    size: crate::client_render::pip_scope::picture_size(if scope_m.lens_zoom.is_some() { 0.0 } else { ads }),
                     thermal_mode: scope_m.lens_params.vision_mode,
                 },
             );
             asked = true;
         }
-        if asked && ads > 0.02 {
+        if asked && ads > 0.02 && pip_scope.is_some_and(|m| m.lens_zoom.is_none()) {
             // True Picture-in-Picture: keep outer world FOV unzoomed while the lens magnifies.
             cr.last_world_fov_deg = event.degrees;
         } else {

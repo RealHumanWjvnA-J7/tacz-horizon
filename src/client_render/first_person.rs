@@ -255,6 +255,13 @@ fn bind(draw: &mut TrackedDraw<'_>, [x, y, z]: [f32; 3], pivot: [f32; 3]) {
     }
 }
 
+/// The double barrels' left hand, which their animations hold in the air beside the thin fore-end: how far it
+/// goes to be as close to that as on the other shotguns, in blocks. The pack itself stays as it is.
+fn nearer(model: &BakedGeoModel, bone: &str) -> Option<[f32; 3]> {
+    // No other model spells its hand so and has a bone of that name for the rest of the gun.
+    (bone == "leftHand" && model.bones.iter().any(|b| b.name == "Db")).then_some([1.4 / 16.0, 0.9 / 16.0, 0.0])
+}
+
 /// `BedrockPart.render` and `FunctionalBedrockPart.render`.
 fn draw_bone(draw: &mut TrackedDraw<'_>, marks: &mut FpMarks, look: &Look<'_>, bone_idx: usize) {
     let bone = &look.model.bones[bone_idx];
@@ -271,6 +278,9 @@ fn draw_bone(draw: &mut TrackedDraw<'_>, marks: &mut FpMarks, look: &Look<'_>, b
     draw.push();
     if tf.position != [0.0; 3] {
         draw.translate(to_horizon_pos(tf.position));
+    }
+    if let Some(by) = nearer(look.model, &bone.name) {
+        draw.translate(by);
     }
     bind(draw, bone.bind_rotation, pivot);
     bind(draw, tf.rotation, pivot);
@@ -433,7 +443,7 @@ fn draw_mounted(
         draw.push();
         draw.translate(*at);
         for &root in &model.root_bones {
-            draw_attachment_recursive(draw, model, root, sprite, look.tint, false, false, None, false);
+            draw_attachment_recursive(draw, model, root, sprite, look.tint, &Glass::default(), None, false);
         }
         draw.pop();
     }
@@ -449,12 +459,15 @@ fn draw_mounted(
     // Single synchronized threshold (matches TaCZ `ads > 0.88`) so opaque `ocular` glass
     // and the PiP lens swap cleanly on the same frame with zero ghosting over the rifle.
     let aiming = look.ads >= 0.88;
+    // The small sight on a scope is the one looked through: the scope's own lens is as from the hip.
+    let beside = on.lens_zoom.is_some();
+    let aimed = aiming && !beside;
     // The lens shows its picture from the hip too, as the glass it is: turned with the gun.
-    let mut open = aiming;
+    let mut open = aimed;
     // Capture the active magnifying scope's lens circle straight from `draw.m` (O(1),
     // zero extra bone walk) so `hand_drawn` can composite the GPU PiP target + reticle.
     if pip_active
-        && (aiming || crate::config::SCOPE_HIP.get())
+        && (aimed || crate::config::SCOPE_HIP.get())
         && let Some(m) = mount_entry
         && let Some((mid, half)) = m.lens_shade
     {
@@ -466,12 +479,12 @@ fn draw_mounted(
             let mut radius_ratio = (e[0] - c[0]).hypot(e[1] - c[1]) * 1.00;
             let corner = |x: f32, y: f32| draw.m.point([mid[0] + x * half, mid[1] + y * half, mid[2]]);
             let corners = [corner(-1.0, 1.0), corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0)];
-            if !aiming {
+            if !aimed {
                 // Seen at a slant it is narrower one way.
                 let up = draw.m.point([mid[0], mid[1] + half, mid[2]]);
                 radius_ratio = radius_ratio.max((up[0] / -up[2] - c[0]).hypot(up[1] / -up[2] - c[1]));
             }
-            if radius_ratio > 1e-4 && (aiming || super::pip_scope::faces_the_eye(&corners)) {
+            if radius_ratio > 1e-4 && (aimed || super::pip_scope::faces_the_eye(&corners)) {
                 open = true;
                 marks.pip_lens = Some(super::pip_scope::PipLensCapture {
                     center_ratio: c,
@@ -480,12 +493,21 @@ fn draw_mounted(
                     lens_edge_view: p_edge,
                     scope_mat: draw.m.0,
                     corners,
-                    aimed: aiming,
+                    aimed,
                 });
             }
         }
     }
-    let skip_pip_reticle = pip_active && aiming;
+    let glass = Glass {
+        aiming,
+        lens: on.lens_shade,
+        open,
+        marked: aimed && !pip_active,
+        clear: on.clear,
+        // With the scope's picture on it all opaque faces stay, so that metal never becomes see-through as
+        // the gun is raised or at the bezel's corners.
+        through: aiming && !(pip_active && aimed),
+    };
     for &root in &attachment.root_bones {
         draw_attachment_recursive(
             draw,
@@ -493,13 +515,12 @@ fn draw_mounted(
             root,
             sprite,
             look.tint,
-            aiming,
-            open,
+            &glass,
             beam,
-            skip_pip_reticle,
+            false,
         );
     }
-    if aiming && !pip_active {
+    if aiming && !pip_active && !beside {
         for face in attachment.bones.iter().flat_map(|b| &b.faces) {
             if face.dir == super::reticle::LENS_SHADE {
                 let thermal = on.thermal;
@@ -511,6 +532,36 @@ fn draw_mounted(
     draw.pop();
 }
 
+/// What an optic's glasses show.
+#[derive(Default)]
+struct Glass {
+    aiming: bool,
+    /// The magnifying lens, and whether something shows in it.
+    lens: Option<([f32; 3], f32)>,
+    open: bool,
+    /// Whether its reticle is drawn here, and not with its picture (`hand_drawn`).
+    marked: bool,
+    clear: bool,
+    /// Whether what stands behind a glass is left out.
+    through: bool,
+}
+impl Glass {
+    /// Whether a bone's faces are at the lens with the picture.
+    fn at_lens(&self, bone: &BakedBone) -> bool {
+        let Some((mid, half)) = self.lens else { return false };
+        let n = (bone.faces.len() * 4).max(1) as f32;
+        let at: [f32; 3] = std::array::from_fn(|i| bone.faces.iter().flat_map(|f| f.corners).map(|c| c[i]).sum::<f32>() / n);
+        (at[0] - mid[0]).hypot(at[1] - mid[1]) < half * 0.9 && (at[2] - mid[2]).abs() < half * 1.5 + 0.05
+    }
+    /// Whether a glass itself is seen.
+    fn seen(&self, bone: &BakedBone) -> bool {
+        match self.lens {
+            Some(_) if self.at_lens(bone) => !self.open,
+            _ => !self.aiming && !self.clear && !bone.name.to_ascii_lowercase().contains("sight"),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_attachment_recursive(
     draw: &mut TrackedDraw<'_>,
@@ -518,17 +569,14 @@ fn draw_attachment_recursive(
     bone_idx: usize,
     sprite: &str,
     tint: u32,
-    aiming: bool,
-    open: bool,
+    glass: &Glass,
     beam: Option<(u32, f32)>,
-    skip_pip_reticle: bool,
+    in_reticle: bool,
 ) {
     let bone = &model.bones[bone_idx];
+    let in_reticle = in_reticle || super::reticle::is_division(&bone.name);
     // Locators are never drawn, and a reticle only shows to an eye behind the sight.
-    // When GPU PiP is active, the magnifying lens reticle is drawn on top in `hand_drawn`.
-    if ends_with_ignore_case(&bone.name, "_view")
-        || (super::reticle::is_division(&bone.name) && (!aiming || skip_pip_reticle))
-    {
+    if ends_with_ignore_case(&bone.name, "_view") || in_reticle && !glass.aiming {
         return;
     }
     let pivot = to_horizon_pos(bone.pivot);
@@ -548,19 +596,22 @@ fn draw_attachment_recursive(
     {
         draw_laser(draw, pivot, color, length);
     }
-    // The glass is its dark self until something is shown in it.
-    if !open || !super::reticle::is_lens(&bone.name) {
+    let shown = if in_reticle {
+        glass.marked || !glass.at_lens(bone)
+    } else {
+        // The glass is its dark self until something is shown in it.
+        !super::reticle::is_lens(&bone.name) || glass.seen(bone)
+    };
+    if shown {
         let saved = ends_with_ignore_case(&bone.name, "_illuminated").then(|| draw.draw.light());
         if let Some(light) = saved {
             draw.draw.set_light(fullbright_like(light));
         }
-        // With GPU PiP active, keep all opaque scope/receiver faces (`skip_behind_lens = false`)
-        // so metal parts never become see-through during ADS entry or at the bezel corners.
         let _ = draw.bone_faces(
             bone,
             sprite,
             if saved.is_some() { 0xFFFFFF } else { tint },
-            aiming && !skip_pip_reticle,
+            glass.through,
         );
         if let Some(light) = saved {
             draw.draw.set_light(light);
@@ -573,10 +624,9 @@ fn draw_attachment_recursive(
             child,
             sprite,
             tint,
-            aiming,
-            open,
+            glass,
             beam,
-            skip_pip_reticle,
+            in_reticle,
         );
     }
     draw.pop();
