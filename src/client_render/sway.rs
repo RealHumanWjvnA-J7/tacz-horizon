@@ -9,10 +9,8 @@ const JUMPING_DYNAMICS_FREQ_RT: f32 = 0.28 * TACZ_SPRING_RATE_SCALE;
 /// Per-frame procedural offset and rotation applied to the first-person ViewModel.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WeaponSwayOutput {
-    /// Model-space translation in blocks (`+x` right, `+y` up), before the view-model depth scale.
-    pub translation: [f32; 3],
-    /// Euler rotation in degrees (`[pitch_x, yaw_y]`).
-    pub rotation_deg: [f32; 2],
+    /// What the gun's root gets of it.
+    pub root: super::anim_fsm::Nudge,
     /// The hand rotation the game has already applied (`[x, y]` degrees), to be turned back.
     pub game_lag_deg: [f32; 2],
 }
@@ -105,7 +103,7 @@ impl WeaponSwayController {
     }
 
     /// The offsets for a frame `partial` of the way through the tick.
-    pub fn frame(&self, partial: f32, ads_progress: f32) -> WeaponSwayOutput {
+    pub fn frame(&self, partial: f32) -> WeaponSwayOutput {
         let bob = self.bob.unwrap_or(self.rot);
         let lerp = |i: usize| {
             self.bob_o[i] + wrap_angle_delta_deg(bob[i] - self.bob_o[i]) * partial
@@ -118,15 +116,15 @@ impl WeaponSwayController {
         // TaCZ: `tanh(lag / 25) * 25`, then 0.05 degrees and 0.1 / 3 texels per degree.
         let soft = |v: f32| (v / 25.0).tanh() * 25.0;
         let (x, y) = (soft(lag_x), soft(lag_y));
-        let texel = 0.1 / 16.0 / 3.0;
-        let hip = 1.0 - ads_progress.clamp(0.0, 1.0) * 0.96;
-        // TaCZ `FirstPersonRenderGunEvent.java:329-333`: `JUMPING_DYNAMICS.update(-2.0 * p)`,
-        // applied as `-f1 / 16.0` on `root.offsetY` with no ADS attenuation or `[-1, 1]` clamp.
-        let jump = self.jump_dip.value() * 0.125;
+        let texel = 0.1 / 3.0;
+        // `JUMPING_Y_SWAY` is 2 texels down.
+        let jump = self.jump_dip.value() * 2.0;
 
         WeaponSwayOutput {
-            translation: [-y * texel * hip, x * texel * hip - jump, 0.0],
-            rotation_deg: [-x * 0.05 * hip, -y * 0.05 * hip],
+            root: super::anim_fsm::Nudge {
+                by: [y * texel, x * texel - jump, 0.0],
+                turn: [x * 0.05, y * 0.05],
+            },
             game_lag_deg: [lag_x * 0.1, lag_y * 0.1],
         }
     }
@@ -141,14 +139,15 @@ mod tests {
         let mut sw = WeaponSwayController::default();
         sw.tick(0.0, 0.0);
         sw.tick(40.0, 0.0);
-        let out = sw.frame(1.0, 0.0);
+        let out = sw.frame(1.0);
         assert!((out.game_lag_deg[1] - 2.0).abs() < 1e-3, "{out:?}");
-        assert!(out.translation[0] < 0.0, "turning right should lag gun left: {out:?}");
-        assert!(out.rotation_deg[1].abs() <= 1.25, "{out:?}");
+        // To the model's +x, which is the left.
+        assert!(out.root.by[0] > 0.0, "turning right should lag gun left: {out:?}");
+        assert!(out.root.turn[1].abs() <= 1.25, "{out:?}");
         for _ in 0..20 {
             sw.tick(40.0, 0.0);
         }
-        assert!(sw.frame(1.0, 0.0).translation[0].abs() < 1e-4);
+        assert!(sw.frame(1.0).root.by[0].abs() < 1e-3);
     }
 
     #[test]
@@ -156,8 +155,8 @@ mod tests {
         let mut sw = WeaponSwayController::default();
         sw.tick(0.0, 0.0);
         sw.tick(179.0, 0.0);
-        let out = sw.frame(0.0, 0.0);
-        assert!(out.translation[0].abs() < 0.06 && out.rotation_deg[1].abs() <= 1.25, "{out:?}");
+        let out = sw.frame(0.0);
+        assert!(out.root.by[0].abs() < 1.0 && out.root.turn[1].abs() <= 1.25, "{out:?}");
     }
 
     #[test]
@@ -167,12 +166,11 @@ mod tests {
     }
 
     #[test]
-    fn jump_dip_is_not_attenuated_in_ads_and_has_no_negative_floor() {
-        let mut sw = WeaponSwayController::default();
-        sw.update(0.05, Some(0.0), Some(0.0), -0.84, false);
-        assert!(sw.jump_progress < -1.0, "expected unclamped negative jump_progress, got {}", sw.jump_progress);
-        let hip = sw.frame(1.0, 0.0).translation[1];
-        let ads = sw.frame(1.0, 1.0).translation[1];
-        assert!((hip - ads).abs() < 1e-6, "jump dip must match in hip and ADS: hip={hip}, ads={ads}");
+    fn a_jump_presses_the_gun_down_and_a_fall_lifts_it() {
+        for speed in [0.42, -0.84] {
+            let mut sw = WeaponSwayController::default();
+            (0..4).for_each(|_| sw.update(0.01, Some(0.0), Some(0.0), speed, false));
+            assert!(sw.frame(1.0).root.by[1] * speed < 0.0, "{speed}: {:?}", sw.frame(1.0));
+        }
     }
 }

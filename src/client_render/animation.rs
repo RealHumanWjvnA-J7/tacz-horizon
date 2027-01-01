@@ -1,8 +1,7 @@
-//! Bedrock `.animation.json` parser and `ObjectAnimationRunner` with
-//! `linear`, `catmullrom`, and `step` interpolation, `easeOutCubic` pose-snapshot
-//! cross-fade blending, and sound keyframes.
+//! Bedrock `.animation.json` files: their clips, keyframes and the ways between two of them
+//! (`Animations`, `ObjectAnimationChannel`, `CustomInterpolator`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde_json::Value;
 
@@ -151,10 +150,8 @@ pub fn parse_bedrock_animations(json_text: &str) -> Result<BedrockAnimationFile,
             Some(Value::String(s)) if s == "hold_on_last_frame" => AnimLoopMode::HoldOnLastFrame,
             _ => AnimLoopMode::Once,
         };
-        let mut max_time = anim_val
-            .get("animation_length")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0) as f32;
+        // A clip ends with its last keyframe or sound. TaCZ doesn't look at `animation_length`.
+        let mut max_time = 0.0_f32;
 
         let mut bones = HashMap::new();
         if let Some(bones_obj) = anim_val.get("bones").and_then(|v| v.as_object()) {
@@ -206,11 +203,6 @@ pub fn parse_bedrock_animations(json_text: &str) -> Result<BedrockAnimationFile,
     }
 
     Ok(BedrockAnimationFile { animations })
-}
-
-pub fn ease_out_cubic(t: f32) -> f32 {
-    let u = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - u * u * u
 }
 
 /// Quartic ease-out (`1 - (1 - t)^4`), matching TaCZ `ObjectAnimationRunner.easeOutCubic` bytecode.
@@ -407,7 +399,7 @@ fn catmull_rom3(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], t: f32) 
     out
 }
 
-fn sample_channel(ch: &AnimChannel, time_s: f32) -> [f32; 3] {
+pub(crate) fn sample_channel(ch: &AnimChannel, time_s: f32) -> [f32; 3] {
     match ch {
         AnimChannel::Static(v) => *v,
         AnimChannel::Keyframes(kfs) => {
@@ -495,154 +487,10 @@ pub(crate) fn sample_anim_bone(anim: &BedrockAnimation, bone_name: &str, time_s:
     }
 }
 
-/// Plays a [`BedrockAnimation`] with `easeOutCubic` pose-snapshot cross-fade blending and sound keyframes.
-#[derive(Clone, Debug, Default)]
-pub struct ObjectAnimationRunner {
-    pub current_name: String,
-    pub current: Option<BedrockAnimation>,
-    pub elapsed_s: f32,
-    pub finished: bool,
-    prev_pose: HashMap<String, BoneTransform>,
-    /// True when the interrupted clip had `AnimLoopMode::Once` (`PLAY_ONCE_STOP`):
-    /// matches `ObjectAnimationRunner.java:359` by skipping recovery on absent channels.
-    prev_skip_recover: bool,
-    pub transition_elapsed_s: f32,
-    pub transition_duration_s: f32,
-    last_sound_check_s: f32,
-    /// Idle layer under the playing clip: bones the clip does not animate fall back to it.
-    pub base: Option<Box<ObjectAnimationRunner>>,
-}
-
-impl ObjectAnimationRunner {
-    /// Starts playing `anim` with an `easeOutCubic` cross-fade from the current blended pose.
-    pub fn play(&mut self, name: impl Into<String>, anim: BedrockAnimation, transition_s: f32) {
-        let dur = transition_s.max(0.0);
-        if self.current.is_some() && dur > 0.0 {
-            self.prev_skip_recover = self
-                .current
-                .as_ref()
-                .is_some_and(|c| c.loop_mode == AnimLoopMode::Once);
-            let mut bone_names: HashSet<String> = self.prev_pose.keys().cloned().collect();
-            if let Some(cur) = &self.current {
-                bone_names.extend(cur.bones.keys().cloned());
-            }
-            bone_names.extend(anim.bones.keys().cloned());
-
-            let mut snapshot = HashMap::with_capacity(bone_names.len());
-            for bone_name in bone_names {
-                snapshot.insert(bone_name.clone(), self.sample_bone(&bone_name));
-            }
-            self.prev_pose = snapshot;
-        } else {
-            self.prev_pose.clear();
-            self.prev_skip_recover = false;
-        }
-
-        self.current_name = name.into();
-        self.current = Some(anim);
-        self.elapsed_s = 0.0;
-        self.finished = false;
-        self.transition_elapsed_s = 0.0;
-        self.transition_duration_s = dur;
-        self.last_sound_check_s = -1e-4;
-    }
-
-    /// Advances playback by `dt_s` and returns any sound effect keys crossed during this step.
-    pub fn advance(&mut self, dt_s: f32) -> Vec<String> {
-        let mut sounds = Vec::new();
-        let Some(anim) = &self.current else {
-            return sounds;
-        };
-        let mut in_transition = false;
-        if self.transition_duration_s > 0.0 {
-            self.transition_elapsed_s =
-                (self.transition_elapsed_s + dt_s.max(0.0)).min(self.transition_duration_s);
-            if self.transition_elapsed_s >= self.transition_duration_s {
-                self.prev_pose.clear();
-                self.prev_skip_recover = false;
-            } else {
-                in_transition = true;
-            }
-        }
-        let prev_t = self.last_sound_check_s;
-        self.elapsed_s += dt_s.max(0.0);
-
-        // Match `ObjectAnimationRunner.java:254-267`: sound effects pause during transitions.
-        if !in_transition {
-            for (t, effect) in &anim.sound_effects {
-                if *t > prev_t && *t <= self.elapsed_s {
-                    sounds.push(effect.clone());
-                }
-            }
-        }
-        self.last_sound_check_s = self.elapsed_s;
-
-        if self.elapsed_s >= anim.animation_length {
-            match anim.loop_mode {
-                AnimLoopMode::Loop => {
-                    if anim.animation_length > 0.0 {
-                        self.elapsed_s %= anim.animation_length;
-                    } else {
-                        self.elapsed_s = 0.0;
-                    }
-                    self.last_sound_check_s = -1e-4;
-                }
-                AnimLoopMode::HoldOnLastFrame | AnimLoopMode::Once => {
-                    self.elapsed_s = anim.animation_length;
-                    self.finished = true;
-                }
-            }
-        }
-        sounds
-    }
-
-    /// Samples the blended transform for `bone_name`.
-    pub fn sample_bone(&self, bone_name: &str) -> BoneTransform {
-        let Some(cur) = &self.current else {
-            return BoneTransform::default();
-        };
-        let cur_tf = match &self.base {
-            Some(base) => {
-                let ch = sample_anim_bone_channels(cur, bone_name, self.elapsed_s);
-                let base_tf = base.sample_bone(bone_name);
-                BoneTransform {
-                    position: ch.position.unwrap_or(base_tf.position),
-                    rotation: ch.rotation.unwrap_or(base_tf.rotation),
-                    scale: ch.scale.unwrap_or(base_tf.scale),
-                }
-            }
-            None => sample_anim_bone(cur, bone_name, self.elapsed_s),
-        };
-        if !self.prev_pose.is_empty()
-            && self.transition_duration_s > 0.0
-            && self.transition_elapsed_s < self.transition_duration_s
-        {
-            let alpha = ease_out_quartic(self.transition_elapsed_s / self.transition_duration_s);
-            let prev_tf = self.prev_pose.get(bone_name).copied().unwrap_or_default();
-            let cur_tl = cur.bones.get(bone_name);
-            let has_pos = cur_tl.is_some_and(|t| t.position.is_some());
-            let has_rot = cur_tl.is_some_and(|t| t.rotation.is_some());
-            let has_scale = cur_tl.is_some_and(|t| t.scale.is_some());
-            return BoneTransform {
-                position: if self.prev_skip_recover && !has_pos {
-                    cur_tf.position
-                } else {
-                    lerp3(prev_tf.position, cur_tf.position, alpha)
-                },
-                rotation: if self.prev_skip_recover && !has_rot {
-                    cur_tf.rotation
-                } else {
-                    slerp_euler_zyx_deg(prev_tf.rotation, cur_tf.rotation, alpha)
-                },
-                scale: if self.prev_skip_recover && !has_scale {
-                    cur_tf.scale
-                } else {
-                    lerp3(prev_tf.scale, cur_tf.scale, alpha)
-                },
-            };
-        }
-        cur_tf
-    }
+/// A rotation turned by degrees about its own x, then y.
+pub(crate) fn turned(rotation: [f32; 3], [x, y]: [f32; 2]) -> [f32; 3] {
+    let by = quat_mul(euler_zyx_deg_to_quat([x, 0.0, 0.0]), euler_zyx_deg_to_quat([0.0, y, 0.0]));
+    quat_to_euler_zyx_deg(quat_mul(euler_zyx_deg_to_quat(rotation), by))
 }
 
 #[cfg(test)]
@@ -650,7 +498,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn interpolates_keyframes_and_triggers_sound_effects() {
+    fn keyframes_and_sounds_are_read() {
         let src = r#"{
             "format_version": "1.8.0",
             "animations": {
@@ -672,22 +520,14 @@ mod tests {
             }
         }"#;
         let file = parse_bedrock_animations(src).expect("parse anims");
-        let anim = file.animations.get("reload_empty").unwrap().clone();
-        let mut runner = ObjectAnimationRunner::default();
-        runner.play("reload_empty", anim, 0.0);
-
-        let s1 = runner.advance(0.25);
-        assert_eq!(s1, vec!["tacz:ak47/ak47_reload_empty_magout"]);
-        let tf = runner.sample_bone("magazine");
-        assert!((tf.position[1] - (-5.0)).abs() < 1e-4);
-
-        let s2 = runner.advance(0.8);
-        assert!(s2.is_empty());
-        assert!(runner.finished);
+        let anim = &file.animations["reload_empty"];
+        assert_eq!(anim.sound_effects, [(0.25, "tacz:ak47/ak47_reload_empty_magout".to_owned())]);
+        assert!((sample_anim_bone(anim, "magazine", 0.25).position[1] + 5.0).abs() < 1e-4);
+        assert_eq!(sample_anim_bone(anim, "magazine", 1.3).position[1], 0.0);
     }
 
     #[test]
-    fn supports_step_catmullrom_scalar_scale_and_smooth_crossfade() {
+    fn steps_curves_and_single_numbers() {
         let src = r#"{
             "format_version": "1.8.0",
             "animations": {
@@ -718,31 +558,11 @@ mod tests {
             }
         }"#;
         let file = parse_bedrock_animations(src).unwrap();
-        let clip_a = file.animations.get("clip_a").unwrap().clone();
-        let clip_b = file.animations.get("clip_b").unwrap().clone();
-
-        let mut runner = ObjectAnimationRunner::default();
-        runner.play("clip_a", clip_a, 0.0);
-        runner.advance(0.25);
-        let tf_step = runner.sample_bone("bolt");
-        // Step keeps 10.0 until 0.5
-        assert!((tf_step.position[2] - 10.0).abs() < 1e-4);
-        // Scalar scale shorthand -> [0.5, 0.5, 0.5]
-        assert!((tf_step.scale[0] - 0.5).abs() < 1e-4);
-
-        // Cross-fade over 0.1s into clip_b: at t=0.0, pose should not teleport to 0.0
-        runner.play("clip_b", clip_b.clone(), 0.1);
-        let tf_start = runner.sample_bone("bolt");
-        assert!((tf_start.position[2] - 10.0).abs() < 1e-4);
-
-        runner.advance(0.05);
-        let tf_mid = runner.sample_bone("bolt");
-        assert!(tf_mid.position[2] > 0.4 && tf_mid.position[2] < 10.0);
-
-        // Interrupting mid-blend preserves the current blended pose without snapping
-        runner.play("clip_b", clip_b, 0.1);
-        let tf_reblend = runner.sample_bone("bolt");
-        assert!((tf_reblend.position[2] - tf_mid.position[2]).abs() < 1e-4);
+        let bolt = sample_anim_bone(&file.animations["clip_a"], "bolt", 0.25);
+        // A step keeps its value until the next keyframe, and one number is a scale of all three.
+        assert_eq!((bolt.position[2], bolt.scale), (10.0, [0.5; 3]));
+        let curve = sample_anim_bone(&file.animations["clip_b"], "bolt", 0.25).position[2];
+        assert!((curve - 1.75).abs() < 0.3, "{curve}");
     }
 
     #[test]
@@ -807,39 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn play_once_stop_skips_recover_on_absent_channels_matching_java() {
-        let src = r#"{
-            "format_version": "1.8.0",
-            "animations": {
-                "once_clip": {
-                    "animation_length": 1.0,
-                    "bones": {
-                        "bolt": { "position": [0, 0, 10] }
-                    }
-                },
-                "loop_clip": {
-                    "loop": true,
-                    "animation_length": 1.0,
-                    "bones": {
-                        "magazine": { "position": [0, -2, 0] }
-                    }
-                }
-            }
-        }"#;
-        let file = parse_bedrock_animations(src).unwrap();
-        let mut runner = ObjectAnimationRunner::default();
-        runner.play("once_clip", file.animations["once_clip"].clone(), 0.0);
-        runner.play("loop_clip", file.animations["loop_clip"].clone(), 0.2);
-        runner.advance(0.05);
-        // `bolt` is absent from `loop_clip` and previous clip was PLAY_ONCE_STOP -> no recover blend.
-        assert_eq!(runner.sample_bone("bolt").position, [0.0, 0.0, 0.0]);
-        // `magazine` IS in `loop_clip` -> still cross-fades cleanly.
-        let mag_y = runner.sample_bone("magazine").position[1];
-        assert!(mag_y < 0.0 && mag_y > -2.0, "expected cross-fade, got {mag_y}");
-    }
-
-    #[test]
-    fn batch_c_interpolation_length_sound_pause_and_squad() {
+    fn lengths_edges_and_turns_on_a_sphere() {
         let src = r#"{
             "format_version": "1.8.0",
             "animations": {
@@ -892,10 +680,5 @@ mod tests {
         assert!((sample_anim_bone(r, "a", 0.5).rotation[1] - 45.0).abs() < 1e-3);
         let sq = sample_anim_bone(r, "b", 0.25).rotation[1];
         assert!(sq > 10.0 && sq < 35.0, "expected smooth squad midpoint, got {sq}");
-        // Fallback runner pauses sound_effects while transitioning.
-        let mut runner = ObjectAnimationRunner::default();
-        runner.play("rot_slerp_squad", r.clone(), 0.0);
-        runner.play("pre_post_test", a1.clone(), 1.0);
-        assert!(runner.advance(0.9).is_empty(), "sound must stay paused during blend");
     }
 }

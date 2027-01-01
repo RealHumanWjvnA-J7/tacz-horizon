@@ -61,12 +61,14 @@ use crate::runtime::TaczRuntime;
 /// world FOV setting, so the view model is scaled only by the gun's own `model_fov`.
 pub const HORIZON_HAND_FOV_DEG: f32 = 70.0;
 
-/// Scale that makes a gun authored for `model_fov` (`zoom_model_fov` while aiming) fill the
-/// fixed hand FOV the way TaCZ's per-gun item FOV does.
-pub fn hand_fov_scale(fovs: Option<(f32, f32)>, ads: f32) -> f32 {
+/// The FOV a gun is made for: `model_fov`, and `zoom_model_fov` while aiming.
+pub fn model_fov(fovs: Option<(f32, f32)>, ads: f32) -> f32 {
     let (hip, zoom) = fovs.unwrap_or((60.0, 60.0));
-    let ads = ads.clamp(0.0, 1.0);
-    let model_fov = (hip + (zoom - hip) * ads).clamp(5.0, 110.0);
+    hip + (zoom - hip) * ads.clamp(0.0, 1.0)
+}
+/// Scale that makes a gun for that FOV fill the fixed hand FOV the way TaCZ's per-gun item FOV does.
+pub fn hand_fov_scale(model_fov: f32) -> f32 {
+    let model_fov = model_fov.clamp(5.0, 110.0);
     ((HORIZON_HAND_FOV_DEG * 0.5).to_radians().tan() / (model_fov * 0.5).to_radians().tan())
         .clamp(0.75, 8.0)
 }

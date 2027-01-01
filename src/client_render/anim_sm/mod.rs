@@ -1,17 +1,18 @@
 //! Host for TaCZ's Lua animation state machines (`assets/<ns>/scripts/*_state_machine.lua`).
 //!
 //! The gunpack scripts run unchanged on `piccolo`: `prelude.rs` provides the
-//! `context` object (`AnimationStateContext`), track lines (`AnimationController`) and the state
-//! driver (`LuaAnimationStateMachine`). Rust feeds per-frame inputs, advances the machine and reads
-//! back which clip each track is playing, at which time and how it is blended.
+//! `context` object (`AnimationStateContext`) and the state driver (`LuaAnimationStateMachine`), and
+//! Rust the tracks (`anim_run`) and the per-frame inputs.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use piccolo::registry::StashedString;
 use piccolo::{Callback, CallbackReturn, Closure, Executor, Table, Value};
 
+use super::anim_run::{Clips, Controller, Play};
 use crate::gunpack::lua_sandbox::{LuaSandbox, run_checked};
 use crate::gunpack::{GunPackError, ResourceId, TACZ_NAMESPACE};
 
@@ -19,30 +20,9 @@ mod prelude;
 use prelude::PRELUDE;
 const FUEL: i32 = 400_000;
 
-/// One playing track as reported by the Lua machine after an update.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct TrackOut {
-    pub line: i64,
-    pub idx: i64,
-    /// Increments every time a new clip starts on the track.
-    pub serial: i64,
-    pub name: String,
-    pub time: f32,
-    pub length: f32,
-    pub blending: bool,
-    pub looping: bool,
-    pub trans_t: f32,
-    pub trans_dur: f32,
-    pub prev_name: String,
-    pub prev_time: f32,
-    /// `true` when the outgoing clip had `PLAY_ONCE_STOP` (`ObjectAnimationRunner.java:359`).
-    pub prev_skip_recover: bool,
-}
-
 #[derive(Default)]
 struct Shared {
-    lengths: HashMap<String, f32>,
-    tracks: Vec<TrackOut>,
+    run: Controller,
     shells: Vec<i64>,
     hide_crosshair: bool,
     shoot_interval_adjust_ms: f64,
@@ -88,7 +68,8 @@ pub struct SmEnv {
 /// Result of one [`AnimSm::update`].
 #[derive(Clone, Debug, Default)]
 pub struct SmOutput {
-    pub tracks: Vec<TrackOut>,
+    /// Sounds the clips came to.
+    pub sounds: Vec<String>,
     /// Indices passed to `context:popShellFrom`.
     pub shells: Vec<i64>,
     pub hide_crosshair: bool,
@@ -256,32 +237,93 @@ fn exec_chunk(sandbox: &mut LuaSandbox, name: &str, code: &str) -> Result<(), St
     run_checked(lua, &exec, FUEL).map_err(|e| format!("{name}: {e}"))
 }
 
+enum Answer {
+    Number(i64),
+    Truth(bool),
+    Nothing,
+}
+/// What `AnimationStateContext` does with the tracks: the prelude hands each call on by its name.
+fn track_call(run: &mut Controller, args: &piccolo::Stack<'_, '_>) -> Answer {
+    let text = |i: usize| match args.get(i) {
+        Value::String(s) => s.to_str().unwrap_or("").to_owned(),
+        _ => String::new(),
+    };
+    let int = |i: usize| args.get(i).to_integer().unwrap_or(-1);
+    let count = |i: usize| usize::try_from(int(i)).unwrap_or(0);
+    let num = |i: usize| args.get(i).to_number().unwrap_or(0.0);
+    let truth = |i: usize| !matches!(args.get(i), Value::Nil | Value::Boolean(false));
+    match text(0).as_str() {
+        "has" => Answer::Truth(run.has(&text(1))),
+        "lines" => Answer::Number(run.lines() as i64),
+        "ensure_lines" => {
+            run.ensure_lines(count(1));
+            Answer::Nothing
+        }
+        "ensure_tracks" => {
+            run.ensure_tracks(count(1), count(2));
+            Answer::Nothing
+        }
+        "new" => Answer::Number(run.new_track(count(1))),
+        "track" if int(1) >= 0 && int(2) >= 0 => Answer::Number(run.track(count(1), count(2))),
+        "track" => Answer::Number(-1),
+        "idle" => Answer::Number(run.idle_track(count(1), truth(2))),
+        "run" => {
+            let play = Play::of(args.get(4).to_integer().unwrap_or(2));
+            run.run(&text(1), int(2), truth(3), play, num(5));
+            Answer::Nothing
+        }
+        "stop" => {
+            run.stop(int(1));
+            Answer::Nothing
+        }
+        "hold" => {
+            run.hold(int(1));
+            Answer::Nothing
+        }
+        "pause" => {
+            run.pause(int(1));
+            Answer::Nothing
+        }
+        "resume" => {
+            run.resume(int(1));
+            Answer::Nothing
+        }
+        "progress" => {
+            run.progress(int(1), num(2), truth(3), truth(4));
+            Answer::Nothing
+        }
+        "is_held" => Answer::Truth(run.is_held(int(1))),
+        "is_stopped" => Answer::Truth(run.is_stopped(int(1))),
+        "is_pause" => Answer::Truth(run.is_pause(int(1))),
+        _ => Answer::Nothing,
+    }
+}
+
 impl AnimSm {
     /// Loads the entry script (`state_machine`, e.g. `tacz:default_state_machine_v2`) and starts it.
     ///
-    /// `scripts` are the raw `assets/*/scripts/*.lua` sources, `clip_lengths` maps every clip name the
-    /// gun can play (own animation file plus the default fallback) to its length in seconds.
+    /// `scripts` are the raw `assets/*/scripts/*.lua` sources, `clips` all that the gun can play.
     pub fn new(
         scripts: &BTreeMap<ResourceId, String>,
         entry: &ResourceId,
-        clip_lengths: HashMap<String, f32>,
+        clips: Arc<Clips>,
         params: &serde_json::Value,
         env: &SmEnv,
     ) -> Result<Self, GunPackError> {
-        Self::new_shared(std::sync::Arc::new(script_map(scripts)), entry, clip_lengths, params, env)
+        Self::new_shared(Arc::new(script_map(scripts)), entry, clips, params, env)
     }
 
     /// Loads the entry script sharing a prebuilt `script_map` (`Arc`), avoiding cloning scripts on switch.
     pub fn new_shared(
-        scripts: std::sync::Arc<BTreeMap<ResourceId, String>>,
+        scripts: Arc<BTreeMap<ResourceId, String>>,
         entry: &ResourceId,
-        clip_lengths: HashMap<String, f32>,
+        clips: Arc<Clips>,
         params: &serde_json::Value,
         env: &SmEnv,
     ) -> Result<Self, GunPackError> {
         let mut sandbox = LuaSandbox::new_shared(scripts)?;
         let shared = Rc::new(RefCell::new(Shared {
-            lengths: clip_lengths,
+            run: Controller::new(clips),
             ..Default::default()
         }));
         let to_err = |e: String| GunPackError::LuaError(e);
@@ -291,50 +333,17 @@ impl AnimSm {
         sandbox
             .lua_mut()
             .try_enter(|ctx| {
-                let sh_len = Rc::clone(&sh);
-                ctx.set_global(
-                    "__anim_length",
-                    Callback::from_fn(&ctx, move |ctx, _e, mut stack| {
-                        let name = match stack.get(0) {
-                            Value::String(s) => s.to_str().unwrap_or("").to_owned(),
-                            _ => String::new(),
-                        };
-                        stack.clear();
-                        if let Some(l) = sh_len.borrow().lengths.get(&name) {
-                            stack.push_back(Value::Number(*l as f64));
-                        }
-                        let _ = ctx;
-                        Ok(CallbackReturn::Return)
-                    }),
-                )?;
                 let sh_track = Rc::clone(&sh);
                 ctx.set_global(
-                    "__emit_track",
+                    "__track",
                     Callback::from_fn(&ctx, move |_ctx, _e, mut stack| {
-                        let num = |i: usize| stack.get(i).to_number().unwrap_or(0.0);
-                        let int = |i: usize| stack.get(i).to_integer().unwrap_or(0);
-                        let boolean = |i: usize| !matches!(stack.get(i), Value::Nil | Value::Boolean(false));
-                        let text = |i: usize| match stack.get(i) {
-                            Value::String(s) => s.to_str().unwrap_or("").to_owned(),
-                            _ => String::new(),
-                        };
-                        let t = TrackOut {
-                            line: int(0),
-                            idx: int(1),
-                            serial: int(2),
-                            name: text(3),
-                            time: num(4) as f32,
-                            length: num(5) as f32,
-                            blending: boolean(6),
-                            looping: boolean(7),
-                            trans_t: num(8) as f32,
-                            trans_dur: num(9) as f32,
-                            prev_name: text(10),
-                            prev_time: num(11) as f32,
-                            prev_skip_recover: boolean(12),
-                        };
-                        sh_track.borrow_mut().tracks.push(t);
+                        let answer = track_call(&mut sh_track.borrow_mut().run, &stack);
                         stack.clear();
+                        stack.push_back(match answer {
+                            Answer::Number(n) => Value::Integer(n),
+                            Answer::Truth(b) => Value::Boolean(b),
+                            Answer::Nothing => Value::Nil,
+                        });
                         Ok(CallbackReturn::Return)
                     }),
                 )?;
@@ -384,19 +393,6 @@ impl AnimSm {
         sm.set_env(env);
         exec_chunk(&mut sm.sandbox, "@anim_sm_boot", &boot).map_err(to_err)?;
         Ok(sm)
-    }
-
-    fn call_global_f64(&mut self, name: &'static str, arg: f64) -> Result<(), String> {
-        let lua = self.sandbox.lua_mut();
-        let exec = lua
-            .try_enter(|ctx| {
-                let Value::Function(f) = ctx.get_global(name) else {
-                    return Err(err(ctx, "missing function"));
-                };
-                Ok(ctx.stash(Executor::start(ctx, f, (arg,))))
-            })
-            .map_err(|e| format!("{name}: {e}"))?;
-        run_checked(lua, &exec, FUEL).map_err(|e| format!("{name}: {e}"))
     }
 
     fn call_global_str(&mut self, name: &'static str, arg: &str) -> Result<(), String> {
@@ -489,18 +485,22 @@ impl AnimSm {
         });
     }
 
-    /// Advances the machine by `dt` seconds and returns the playing tracks.
+    /// Runs the states, then plays all tracks `dt` seconds on.
     pub fn update(&mut self, dt: f32) -> Result<SmOutput, String> {
-        self.call_global_f64("__sm_update", dt as f64)?;
-        self.shared.borrow_mut().tracks.clear();
-        self.call_global_0("__sm_snapshot")?;
+        let ran = self.call_global_0("__sm_update");
         let mut g = self.shared.borrow_mut();
+        let sounds = g.run.update(f64::from(dt));
+        ran?;
         Ok(SmOutput {
-            tracks: std::mem::take(&mut g.tracks),
+            sounds,
             shells: std::mem::take(&mut g.shells),
             hide_crosshair: g.hide_crosshair,
             shoot_interval_adjust_ms: std::mem::take(&mut g.shoot_interval_adjust_ms),
         })
+    }
+    /// The tracks and the pose they give.
+    pub fn run(&self) -> std::cell::Ref<'_, Controller> {
+        std::cell::Ref::map(self.shared.borrow(), |s| &s.run)
     }
 }
 

@@ -3,6 +3,7 @@
 
 pub mod ads;
 pub mod anim_fsm;
+pub mod anim_run;
 pub mod anim_sm;
 pub mod animation;
 pub mod bedrock_geo;

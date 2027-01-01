@@ -236,7 +236,7 @@ impl super::ClientRenderState {
         let baked = self.get_or_bake_gun_model(store, &item.gun_id).cloned().expect("a model");
         self.anim_fsm.bind_model(&baked);
         let mounted = super::mounted::mounted_on(self, store, item);
-        let fov = crate::hand_fov_scale(display.as_ref().map(|d| (d.model_fov, d.zoom_model_fov)), ads);
+        let fov = crate::hand_fov_scale(crate::model_fov(display.as_ref().map(|d| (d.model_fov, d.zoom_model_fov)), ads));
         super::first_person::render_first_person_gun(
             &mut canvas,
             &baked,
@@ -244,9 +244,7 @@ impl super::ClientRenderState {
             Some("gun"),
             ads,
             1.2,
-            0.0,
-            0.0,
-            Default::default(),
+            [0.0; 2],
             false,
             0.0,
             (item.ammo_count, item.has_bullet_in_barrel),

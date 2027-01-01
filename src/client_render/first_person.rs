@@ -5,9 +5,9 @@ use mod_api::BlockEntityDrawContext;
 use super::anim_fsm::GunAnimationStateContext;
 use super::animation::slerp_euler_zyx_deg;
 use super::bedrock_geo::{BakedBone, BakedGeoModel, player_arm, to_horizon_pos};
+use super::dynamics::{SecondOrderDynamics, TACZ_SPRING_RATE_SCALE};
 use super::mounted::{Mounted, scope_view};
 use super::parts::{Part, Seen};
-use super::sway::WeaponSwayOutput;
 use crate::gunpack::ResourceId;
 use crate::gunpack::item_data::AttachmentType;
 
@@ -84,6 +84,7 @@ impl Mat {
 /// Reusable per-frame scratch buffers for first-person weapon rendering.
 #[derive(Default)]
 pub struct FpScratch {
+    pub views: Views,
     stack: Vec<Mat>,
     /// Unused placeholder retained for API compatibility (`pip_hand_drawn` uses `HandDrawn::view_proj`).
     pub view_bob: Option<(f32, f32)>,
@@ -141,6 +142,56 @@ impl TrackedDraw<'_> {
     }
     fn quad(&mut self, sprite: &str, corners: [[f32; 3]; 4], uv: [f32; 4], tint: u32) -> bool {
         self.draw.quad(sprite, corners, uv, tint)
+    }
+}
+
+/// The camera's place on a gun, turned round: where the gun goes for it. `turn` is the camera's own,
+/// in a bone's degrees.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Seat {
+    at: [f32; 3],
+    turn: [f32; 3],
+}
+impl Seat {
+    fn of(camera: [f32; 3], turn: [f32; 3]) -> Self {
+        let [x, y, z] = turn;
+        let back = Mat::rotation([1.0, 0.0, 0.0], x)
+            .mul(Mat::rotation([0.0, 1.0, 0.0], y))
+            .mul(Mat::rotation([0.0, 0.0, 1.0], -z));
+        Self { at: back.point(camera.map(|v| -v)), turn }
+    }
+    /// `MathUtil.applyMatrixLerp`.
+    fn towards(self, to: &Self, t: f32) -> Self {
+        Self { at: lerp3(self.at, to.at, t), turn: slerp_euler_zyx_deg(self.turn, to.turn, t) }
+    }
+}
+/// The way from one of a scope's views to another when its zoom is switched.
+#[derive(Clone, Debug, Default)]
+pub struct Views {
+    now: Option<(u8, SecondOrderDynamics)>,
+    from: (f32, Seat),
+    last: Seat,
+    /// Seconds since the last frame.
+    pub dt: f32,
+}
+impl Views {
+    fn at(&mut self, view: u8, seat: Seat) -> Seat {
+        let to = f32::from(view);
+        let (old, spring) = self.now.get_or_insert_with(|| {
+            (view, SecondOrderDynamics::new(0.35 * TACZ_SPRING_RATE_SCALE, 1.2, 0.3, to))
+        });
+        if *old != view {
+            self.from = (spring.value(), self.last);
+            *old = view;
+        }
+        let at = spring.update(self.dt.clamp(0.001, 0.05), to);
+        let span = to - self.from.0;
+        let t = if span.abs() < 0.05 { 1.0 } else { (at - self.from.0) / span };
+        self.last = self.from.1.towards(&seat, t);
+        if (at - to).abs() < 0.001 {
+            self.from = (to, seat);
+        }
+        self.last
     }
 }
 
@@ -212,7 +263,7 @@ fn draw_bone(draw: &mut TrackedDraw<'_>, marks: &mut FpMarks, look: &Look<'_>, b
     if part == Part::Hidden {
         return;
     }
-    let tf = look.anim.sample_bone_idx_with_ads_constraint(bone_idx, &bone.name, look.ads);
+    let tf = look.anim.sample_bone_idx(bone_idx, &bone.name);
     if tf.scale.iter().any(|s| s.abs() < 1e-4) {
         return;
     }
@@ -585,9 +636,7 @@ pub fn render_first_person_gun(
     gun_sprite: Option<&str>,
     ads_progress: f32,
     ads_zoom: f32,
-    recoil_kick: f32,
-    recoil_pitch: f32,
-    sway: WeaponSwayOutput,
+    game_lag_deg: [f32; 2],
     muzzle_flash_active: bool,
     muzzle_light_intensity: f32,
     (ammo, chambered): (u32, bool),
@@ -622,39 +671,37 @@ pub fn render_first_person_gun(
     };
 
     let hip_drop: f32 = mounted.iter().map(|m| m.hip_drop).sum();
-    // Quaternion SLERP for view rotations (`MathUtil.applyMatrixLerp` in `FirstPersonRenderGunEvent.java:204,218-219`).
-    // Each axis goes its own way there, by the gun's `ads_path`.
+    // `applyFirstPersonPositioningTransform`: the camera's place, turned round into the model's.
     let (way, turn) = style.way(ads);
-    let view_pos: [f32; 3] =
-        std::array::from_fn(|i| idle_pos[i] + (iron_pos[i] - idle_pos[i]) * way[i]);
-    let view_rot = slerp_euler_zyx_deg(idle_rot, iron_rot, turn);
-    // The refit screen looks at the gun from the model's own cameras.
     let refit_w = refit.as_ref().map_or(0.0, |c| c.weight.clamp(0.0, 1.0));
-    let (view_pos, view_rot) = match refit {
-        Some(cam) => {
-            let of = |slot: Option<crate::gunpack::item_data::AttachmentType>| {
-                let name = slot.and_then(|s| serde_json::to_value(s).ok()?.as_str().map(|n| format!("refit_{n}_view")));
-                let find = |n: &str| model.refit_views.iter().find(|v| v.0 == n).map(|v| v.1);
-                name.and_then(|n| find(&n)).or_else(|| find("refit_view")).unwrap_or((view_pos, view_rot))
-            };
-            let ((a_pos, a_rot), (b_pos, b_rot)) = (of(cam.from), of(cam.to));
-            let (pos, rot) = (lerp3(a_pos, b_pos, cam.progress), slerp_euler_zyx_deg(a_rot, b_rot, cam.progress));
-            (lerp3(view_pos, pos, cam.weight), slerp_euler_zyx_deg(view_rot, rot, cam.weight))
-        }
-        None => (view_pos, view_rot),
-    };
-    // Match `FirstPersonRenderGunEvent.java:220-221`: apply `hip_drop * (1 - ads)` AFTER refit lerp.
-    let view_pos = [view_pos[0], view_pos[1] + hip_drop * (1.0 - way[1]), view_pos[2]];
+    let idle = Seat::of(idle_pos, idle_rot);
+    let view = mounted.iter().find(|m| m.kind == AttachmentType::Scope).map_or(1, |m| m.scope_view_index);
+    let aim = scratch.views.at(view, Seat::of(iron_pos, iron_rot));
+    let mut seat = Seat::default().towards(&idle, 1.0 - refit_w);
+    let shown = 1.0 - refit_w;
+    seat.turn = slerp_euler_zyx_deg(seat.turn, aim.turn, shown * turn);
+    for (i, way) in way.iter().enumerate() {
+        seat.at[i] += (aim.at[i] - idle.at[i]) * shown * way;
+    }
+    if let Some(cam) = &refit {
+        // The refit screen looks at the gun from the model's own cameras.
+        let of = |slot: Option<AttachmentType>| {
+            let name = slot.and_then(|s| {
+                serde_json::to_value(s).ok()?.as_str().map(|n| format!("refit_{n}_view"))
+            });
+            let find = |n: &str| model.refit_views.iter().find(|v| v.0 == n).map(|v| v.1);
+            let found = name.and_then(|n| find(&n)).or_else(|| find("refit_view"));
+            found.map_or(idle, |(at, turn)| Seat::of(at, turn))
+        };
+        seat = seat.towards(&of(cam.from), refit_w).towards(&of(cam.to), refit_w * cam.progress);
+    }
+    seat.at[1] -= hip_drop * (1.0 - way[1]);
 
     let live_motion = 1.0 - refit_w;
-    // Match `AnimateGeoItemRenderer.java:131-165`: `camera` bone only binds rotation (never position).
+    // The `camera` bone turns the view, and the gun with it, about the eye.
     let cam_tf = anim.sample_bone("camera");
     let cam_rot_scale = ((1.0 - ads) + ads / ads_zoom.max(1.0).sqrt()) * live_motion;
-    let total_rot = [
-        view_rot[0] + cam_tf.rotation[0] * cam_rot_scale,
-        view_rot[1] + cam_tf.rotation[1] * cam_rot_scale,
-        view_rot[2] + cam_tf.rotation[2] * cam_rot_scale,
-    ];
+    let camera = cam_tf.rotation.map(|v| v * cam_rot_scale);
 
     // Brief warm muzzle-flash illumination on the weapon model (55 ms window, 1:1 with TaCZ).
     let flash_k = muzzle_light_intensity.clamp(0.0, 1.0);
@@ -680,29 +727,20 @@ pub fn render_first_person_gun(
     let _ = scratch.view_bob;
     raw_draw.push();
 
-    // The game has already turned the hands by its own lag (`Rx(x) * Ry(y)` in Horizon's
-    // `first_person::Sway::to_world`). Always cancel 100% of it during live gameplay (not just at
-    // hipfire): otherwise while aiming (`ads -> 1`), the 3D scope housing kept 92% of the game's
-    // lag while `root_m` (used to project the GPU PiP lens & reticle) started from IDENTITY, causing
-    // the circular lens + reticle to visibly separate from the black 3D scope tube on all scopes.
-    let lag_scale = live_motion;
-    raw_draw.rotate_about([0.0, 1.0, 0.0], -sway.game_lag_deg[1] * lag_scale, [0.0, 0.0, 0.0]);
-    raw_draw.rotate_about([1.0, 0.0, 0.0], -sway.game_lag_deg[0] * lag_scale, [0.0, 0.0, 0.0]);
-
-    // Weapon inertia and recoil kick in view space.
-    let recoil_ads_scale = (1.0 - ads * 0.45) * live_motion;
-    let sway_t = [
-        sway.translation[0] * depth_scale * live_motion,
-        sway.translation[1] * depth_scale * live_motion,
-        sway.translation[2] * depth_scale * live_motion + recoil_kick * 0.045 * recoil_ads_scale,
-    ];
-    root_m = root_m.mul(Mat::translation(sway_t));
-    raw_draw.translate(sway_t);
-    root_m = root_m.mul(Mat::rotation([0.0, 1.0, 0.0], sway.rotation_deg[1] * live_motion));
-    raw_draw.rotate_about([0.0, 1.0, 0.0], sway.rotation_deg[1] * live_motion, [0.0, 0.0, 0.0]);
-    let total_pitch = sway.rotation_deg[0] * live_motion + recoil_pitch * 1.6 * recoil_ads_scale;
-    root_m = root_m.mul(Mat::rotation([1.0, 0.0, 0.0], total_pitch));
-    raw_draw.rotate_about([1.0, 0.0, 0.0], total_pitch, [0.0, 0.0, 0.0]);
+    let turn_by = |draw: &mut dyn BlockEntityDrawContext, m: &mut Mat, [x, y, z]: [f32; 3]| {
+        // The inverse of `Rz(z) * Ry(-y) * Rx(-x)`, which is how a bone is turned here.
+        for (axis, deg) in [([1.0, 0.0, 0.0], x), ([0.0, 1.0, 0.0], y), ([0.0, 0.0, 1.0], -z)] {
+            if deg.abs() > 1e-4 {
+                *m = m.mul(Mat::rotation(axis, deg));
+                draw.rotate_about(axis, deg, [0.0; 3]);
+            }
+        }
+    };
+    turn_by(raw_draw, &mut root_m, camera);
+    // The game has turned the hands by its own lag behind the view, which is undone: the gun has a
+    // smaller one of its own on its root.
+    raw_draw.rotate_about([0.0, 1.0, 0.0], -game_lag_deg[1] * live_motion, [0.0, 0.0, 0.0]);
+    raw_draw.rotate_about([1.0, 0.0, 0.0], -game_lag_deg[0] * live_motion, [0.0, 0.0, 0.0]);
 
     root_m = root_m.mul(Mat::scaling([depth_scale, depth_scale, depth_scale]));
     raw_draw.scale([depth_scale, depth_scale, depth_scale]);
@@ -711,28 +749,14 @@ pub fn render_first_person_gun(
         raw_draw.scale([fov_scale, fov_scale, 1.0]);
     }
 
-    // Inverse of (view_rot + camera_anim_rot): inverse of Rz(+rz)*Ry(-ry)*Rx(-rx) is Rx(+rx)*Ry(+ry)*Rz(-rz)
-    if total_rot[0].abs() > 1e-4 {
-        root_m = root_m.mul(Mat::rotation([1.0, 0.0, 0.0], total_rot[0]));
-        raw_draw.rotate_about([1.0, 0.0, 0.0], total_rot[0], [0.0, 0.0, 0.0]);
-    }
-    if total_rot[1].abs() > 1e-4 {
-        root_m = root_m.mul(Mat::rotation([0.0, 1.0, 0.0], total_rot[1]));
-        raw_draw.rotate_about([0.0, 1.0, 0.0], total_rot[1], [0.0, 0.0, 0.0]);
-    }
-    if total_rot[2].abs() > 1e-4 {
-        root_m = root_m.mul(Mat::rotation([0.0, 0.0, 1.0], -total_rot[2]));
-        raw_draw.rotate_about([0.0, 0.0, 1.0], -total_rot[2], [0.0, 0.0, 0.0]);
-    }
-
-    // Move model so `view_pos` sits at camera origin (0, 0, 0) (`camera` bone is rotation-only).
-    let origin_t = [-view_pos[0], -view_pos[1], -view_pos[2]];
-    root_m = root_m.mul(Mat::translation(origin_t));
-    raw_draw.translate(origin_t);
+    root_m = root_m.mul(Mat::translation(seat.at));
+    raw_draw.translate(seat.at);
+    turn_by(raw_draw, &mut root_m, seat.turn);
 
     // Apply `constraint` bone transform correction (`FirstPersonRenderGunEvent.java:343-418`, `P2-C3`).
-    if ads > 0.001
-        && let Some(c_corr) = evaluate_constraint_transform(model, anim, ads)
+    let held = ads * (1.0 - refit_w);
+    if held > 0.001
+        && let Some(c_corr) = evaluate_constraint_transform(model, anim, held)
     {
         if c_corr.pivot_rot_deg[0].abs() > 1e-4
             || c_corr.pivot_rot_deg[1].abs() > 1e-4
@@ -896,7 +920,7 @@ pub fn evaluate_constraint_transform(
     }
     path.reverse();
 
-    let c_tf = anim.sample_bone_idx_with_ads_constraint(c_idx, "constraint", 0.0);
+    let c_tf = anim.sample_bone_idx(c_idx, "constraint");
     // `ConstraintTranslateListener.java:15-28` & `ConstraintRotateListener.java:20-34`.
     let t_const = [
         c_tf.position[0].abs(),
@@ -919,7 +943,7 @@ pub fn evaluate_constraint_transform(
         let is_leaf = pos_in_path + 1 == path.len();
         let pivot_blk = to_horizon_pos(bone.pivot);
         if !is_leaf {
-            let tf = anim.sample_bone_idx_with_ads_constraint(idx, &bone.name, 0.0);
+            let tf = anim.sample_bone_idx(idx, &bone.name);
             let t_blk = to_horizon_pos(tf.position);
             m_anim = m_anim.mul(Mat::translation(t_blk));
             for k in 0..3 {
@@ -929,7 +953,7 @@ pub fn evaluate_constraint_transform(
         m_anim = m_anim.mul(Mat::translation(pivot_blk));
         m_orig = m_orig.mul(Mat::translation(pivot_blk));
         if !is_leaf {
-            let tf = anim.sample_bone_idx_with_ads_constraint(idx, &bone.name, 0.0);
+            let tf = anim.sample_bone_idx(idx, &bone.name);
             m_anim = m_anim
                 .mul(Mat::rotation([0.0, 0.0, 1.0], tf.rotation[2]))
                 .mul(Mat::rotation([0.0, 1.0, 0.0], -tf.rotation[1]))
@@ -975,7 +999,6 @@ mod tests {
 
     #[test]
     fn constraint_transform_cancels_root_motion_when_unconstrained_is_zero() {
-        use crate::client_render::animation::parse_bedrock_animations;
         use crate::client_render::bedrock_geo::BakedBone;
         let model = BakedGeoModel {
             bones: vec![
@@ -1005,23 +1028,8 @@ mod tests {
             root_bones: vec![0],
             ..BakedGeoModel::default()
         };
-        let anims = parse_bedrock_animations(
-            r#"{
-                "format_version": "1.8.0",
-                "animations": {
-                    "static_idle": {
-                        "loop": true,
-                        "bones": {
-                            "root": { "position": [1.6, 0.0, 0.0] },
-                            "constraint": { "position": [0.0, 0.0, 0.0] }
-                        }
-                    }
-                }
-            }"#,
-        )
-        .unwrap();
         let mut fsm = GunAnimationStateContext::default();
-        fsm.set_clips(anims, None);
+        fsm.nudge(crate::client_render::anim_fsm::Nudge { by: [1.6, 0.0, 0.0], turn: [0.0; 2] });
         let c = evaluate_constraint_transform(&model, &fsm, 1.0).unwrap();
         // `to_horizon_pos([1.6, 0, 0]) = [-0.1, 0, 0]`, so correction is `+0.1` to cancel it out.
         assert!((c.translation_corr[0] - 0.1).abs() < 1e-4, "corr={:?}", c.translation_corr);
@@ -1051,11 +1059,11 @@ mod tests {
     fn hand_fov_scale_ignores_world_fov_and_follows_model_fov() {
         use crate::hand_fov_scale;
         // A gun authored for 60 degrees at the hand FOV (70) is scaled by tan(35)/tan(30).
-        let s = hand_fov_scale(Some((60.0, 45.0)), 0.0);
+        let s = hand_fov_scale(crate::model_fov(Some((60.0, 45.0)), 0.0));
         assert!((s - (35f32.to_radians().tan() / 30f32.to_radians().tan())).abs() < 1e-5);
         // Aiming lerps toward `zoom_model_fov`.
-        assert!(hand_fov_scale(Some((60.0, 45.0)), 1.0) > s);
+        assert!(hand_fov_scale(crate::model_fov(Some((60.0, 45.0)), 1.0)) > s);
         // No display data -> default 60.
-        assert!((hand_fov_scale(None, 0.0) - s).abs() < 1e-5);
+        assert!((hand_fov_scale(crate::model_fov(None, 0.0)) - s).abs() < 1e-5);
     }
 }

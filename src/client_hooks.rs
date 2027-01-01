@@ -19,7 +19,6 @@ use crate::client_render::hud::{
     GUN_HUD_LAYER_ID, GunHudDrawInput, HEAT_BAR_SPRITE_ID, HEAT_BASE_SPRITE_ID, HUD_ICON_ASSETS,
     draw_gun_hud, draw_kill_amount, fire_mode_sprite_id,
 };
-use crate::client_render::sway::WeaponSwayOutput;
 use crate::client_render::player_anim::{Seen, Stance};
 use crate::client_render::third_person::{compute_third_person_arm_angles, render_third_person_gun};
 use crate::client_render::{gui, now_millis, storage_screen};
@@ -516,16 +515,12 @@ impl TaczMod {
             }
             let still_putting_away = now_millis() < cr.put_away_until_ms
                 && cr.anim_fsm.state == crate::client_render::anim_fsm::GunAnimState::PutAway
-                && !cr.anim_fsm.runner.finished;
+                && !cr.anim_fsm.put_away_done;
             if still_putting_away
                 && let Some(baked) = cr.get_or_bake_gun_model(&store, &put_gun_id).cloned()
             {
-                let fov_s = hand_fov_scale(
-                    cr.assets
-                        .resolve_gun_display(&store, &put_gun_id)
-                        .map(|d| (d.model_fov, d.zoom_model_fov)),
-                    0.0,
-                );
+                let gun = cr.assets.resolve_gun_display(&store, &put_gun_id);
+                let fov_s = hand_fov_scale(crate::model_fov(gun.map(|d| (d.model_fov, d.zoom_model_fov)), 0.0));
                 cr.anim_fsm.bind_model(&baked);
                 let cr_ref = &mut *cr;
                 render_first_person_gun(
@@ -535,9 +530,7 @@ impl TaczMod {
                     put_sprite.as_deref(),
                     0.0,
                     1.2,
-                    0.0,
-                    0.0,
-                    WeaponSwayOutput::default(),
+                    [0.0; 2],
                     false,
                     0.0,
                     (put_ammo, put_ammo > 0),
@@ -647,15 +640,14 @@ impl TaczMod {
         // `f1` (`cr.aim_progress`, linear) drives FOV, mouse sensitivity, recoil, and Lua.
         let ads = cr.ads_dynamics.value();
         let ads_linear = cr.aim_progress;
-        // Match `FirstPersonRenderGunEvent.java:279-288`: 300 ms `easeOutCubic` Perlin shoot sway
-        // & Y-rotation noise replace synthetic exponential kick/pitch decay.
-        let ([shoot_sx, shoot_sy], shoot_ry_deg) = cr.recoil.shoot_sway_offset(ads);
-        let kick = 0.0;
-        let pitch = 0.0;
-        let mut sway = cr.sway.frame(event.render.partial, ads);
-        sway.translation[0] += shoot_sx;
-        sway.translation[1] += shoot_sy;
-        sway.rotation_deg[1] += shoot_ry_deg;
+        // Shots, jumps and turns of the head push the gun's root.
+        let ([x, y], turn) = cr.recoil.shoot_sway_offset(ads);
+        let sway = cr.sway.frame(event.render.partial);
+        let mut push = sway.root;
+        push.by[0] += x * 16.0;
+        push.by[1] += y * 16.0;
+        push.turn[1] += turn;
+        cr.anim_fsm.nudge(push);
         let gun_disp = cr.assets.resolve_gun_display(&store, &item.gun_id).cloned();
         let ads_zoom = item
             .seen_scope(store.get_gun_data(&item.gun_id))
@@ -718,15 +710,17 @@ impl TaczMod {
         let aim_fov = cr.cached_mounted.iter().find_map(|m| m.aim_fov);
         let fov_ads = if refit.is_some() { 0.0 } else { ads_linear };
         let style = cr.assets.ads_style(gun_disp.as_deref());
-        let fov_scale = hand_fov_scale(
-            gun_disp.as_ref().map(|d| (d.model_fov, aim_fov.unwrap_or(d.zoom_model_fov))),
-            style.model_fov(fov_ads),
-        );
+        let fovs = gun_disp.as_ref().map(|d| (d.model_fov, aim_fov.unwrap_or(d.zoom_model_fov)));
+        let fov = crate::model_fov(fovs, style.model_fov(fov_ads));
+        let dt = cr.last_dt.clamp(0.001, 0.05);
+        let eased = cr.item_model_fov_dynamics.update(dt, fov);
+        let fov_scale = hand_fov_scale(if style.model_smooth() && eased.is_finite() { eased } else { fov });
         if let Some(baked) = cr.get_or_bake_gun_model(&store, &item.gun_id).cloned() {
             cr.anim_fsm.bind_model(&baked);
             let cr_ref = &mut *cr;
             // PiP lens/reticle projection reads Horizon's exact `HandDrawn::view_proj` directly.
             cr_ref.fp_scratch.view_bob = None;
+            cr_ref.fp_scratch.views.dt = cr_ref.last_dt;
             let arm_skin = if hide_arms {
                 None
             } else {
@@ -743,9 +737,7 @@ impl TaczMod {
                 cr_ref.active_gun_uv_sprite.as_deref(),
                 ads,
                 ads_zoom,
-                kick,
-                pitch,
-                sway,
+                sway.game_lag_deg,
                 flash,
                 muzzle_light_intensity,
                 (ammo, item.has_bullet_in_barrel),
@@ -806,10 +798,7 @@ impl TaczMod {
 
             // Drain Lua `context:popShellFrom(idx)` events and spawn 3D casings in hand space
             // (1:1 with TaCZ `ShellRender` — respects bolt/pump timing and `gun_disp.shell == None`).
-            let mut shell_events = std::mem::take(&mut cr.anim_fsm.shell_events);
-            if shell_events.is_empty() && cr.fx_pending_shot && cr.anim_fsm.sm.0.is_none() {
-                shell_events.push(0);
-            }
+            let shell_events = std::mem::take(&mut cr.anim_fsm.shell_events);
             if !shell_events.is_empty()
                 && let Some(shell_cfg) = gun_disp.as_ref().and_then(|d| d.shell.clone())
             {

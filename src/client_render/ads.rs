@@ -221,6 +221,9 @@ impl Style {
     pub fn world_fov(&self, progress: f32) -> f32 {
         Self::channel(self.ads_fov.and_then(|f| f.world), progress)
     }
+    pub fn model_smooth(&self) -> bool {
+        self.ads_fov.and_then(|f| f.model).is_none_or(|c| c.smooth)
+    }
     pub fn world_smooth(&self) -> bool {
         self.ads_fov.and_then(|f| f.world).is_none_or(|c| c.smooth)
     }

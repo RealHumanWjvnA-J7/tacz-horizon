@@ -29,25 +29,12 @@ fn load_scripts(dir: &Path) -> BTreeMap<ResourceId, String> {
     out
 }
 
-fn clip_lengths(assets: &mut ClientAssetStore, anim: Option<&ResourceId>, kind: Option<&str>) -> HashMap<String, f32> {
-    let mut out = HashMap::new();
-    let mut add = |id: ResourceId| {
-        if let Some(txt) = assets.read_animation_json(&id)
-            && let Ok(file) = parse_bedrock_animations(&txt)
-        {
-            for (k, v) in file.animations {
-                out.entry(k).or_insert(v.animation_length);
-            }
-        }
-    };
-    if let Some(a) = anim {
-        add(a.clone());
-    }
-    let def = if kind == Some("pistol") { "tacz:pistol_default" } else { "tacz:rifle_default" };
-    if kind.is_some() {
-        add(ResourceId::parse(def).unwrap());
-    }
-    out
+fn clips_of(assets: &mut ClientAssetStore, anim: Option<&ResourceId>, kind: Option<&str>) -> Arc<Clips> {
+    let def = kind.map(|k| ResourceId::parse(&format!("tacz:{k}_default")).unwrap());
+    let files: Vec<_> = (anim.cloned().into_iter().chain(def))
+        .filter_map(|id| parse_bedrock_animations(&assets.read_animation_json(&id)?).ok())
+        .collect();
+    Arc::new(Clips::new(files.iter().map(|f| &f.animations)))
 }
 
 /// Every reference gun's own state machine script must load and run on the Lua host.
@@ -72,7 +59,7 @@ fn every_reference_gun_state_machine_runs() {
             .state_machine
             .clone()
             .unwrap_or_else(|| ResourceId::parse("tacz:default_state_machine").unwrap());
-        let lengths = clip_lengths(&mut assets, disp.animation.as_ref(), disp.use_default_animation.as_deref());
+        let lengths = clips_of(&mut assets, disp.animation.as_ref(), disp.use_default_animation.as_deref());
         let params = store
             .get_gun_data(gun_id)
             
@@ -136,7 +123,7 @@ fn every_reference_gun_survives_every_action() {
             .clone()
             .unwrap_or_else(|| ResourceId::parse("tacz:default_state_machine").unwrap());
         let lengths =
-            clip_lengths(&mut assets, disp.animation.as_ref(), disp.use_default_animation.as_deref());
+            clips_of(&mut assets, disp.animation.as_ref(), disp.use_default_animation.as_deref());
         let params = disp.state_machine_param.clone().unwrap_or_default();
         for (ammo, barrel, mode, scope) in
             [(0, false, 1, false), (3, true, 0, true), (30, true, 2, false), (1, false, 1, true)]
@@ -214,34 +201,6 @@ fn every_reference_gun_survives_every_action() {
 }
 
 #[test]
-fn debug_one_gun() {
-    let Some(dir) = crate::gunpack::installer::ref_tacz_dir() else {
-        return;
-    };
-    let dir = dir.as_path();
-    let Ok(which) = std::env::var("SM_GUN") else { return };
-    let store = GunPackStore::load_from_dir(dir, &Version::parse("1.21.1").unwrap()).unwrap();
-    let mut assets = ClientAssetStore::default();
-    assets.load_from_dir(dir);
-    let scripts = load_scripts(dir);
-    let gun_id = ResourceId::parse(&which).unwrap();
-    let disp = assets.resolve_gun_display(&store, &gun_id).cloned().unwrap();
-    let entry = disp.state_machine.clone().unwrap();
-    let lengths = clip_lengths(&mut assets, disp.animation.as_ref(), disp.use_default_animation.as_deref());
-    println!("entry {entry} clips {}", lengths.len());
-    let params = serde_json::to_value(&store.get_gun_data(&gun_id).unwrap().script_param).unwrap();
-    let mut sm = AnimSm::new(&scripts, &entry, lengths, &params, &SmEnv::default()).unwrap();
-    sm.set_env(&SmEnv { fire_mode: 2, ammo: 10, max_ammo: 30, bullet_in_barrel: true, has_ammo_to_consume: true, put_away_time: 0.5, on_ground: true, ..Default::default() });
-    println!("trigger draw: {:?}", sm.trigger("draw"));
-    for i in 0..60 {
-        let o = sm.update(1.0 / 30.0).unwrap();
-        if i % 15 == 0 {
-            println!("t={} tracks={:?}", i, o.tracks.iter().map(|t| (t.line, t.idx, t.name.clone(), t.time)).collect::<Vec<_>>());
-        }
-    }
-}
-
-#[test]
 fn inspect_interruptions_and_edge_cases() {
     use crate::client_render::anim_fsm::{GunAnimState, GunAnimationStateContext};
     let Some(dir) = crate::gunpack::installer::ref_tacz_dir() else {
@@ -305,14 +264,13 @@ fn inspect_interruptions_and_edge_cases() {
         ctx.tick(0.01);
         assert_eq!(ctx.state, GunAnimState::PutAway, "{gun} must be PutAway");
         assert!(
-            ctx.tracks.iter().any(|t| t.name.starts_with("put_away")),
-            "{gun} put_away track was wiped by inspect.exit(): {:?}",
-            ctx.tracks
+            ctx.plays("put_away"),
+            "{gun} put_away track was wiped by inspect.exit()"
         );
         for _ in 0..25 {
             ctx.tick(1.0 / 30.0);
         }
-        assert!(ctx.runner.finished, "{gun} put_away did not finish");
+        assert!(ctx.put_away_done, "{gun} put_away did not finish");
         assert!(!ctx.hide_crosshair, "{gun} crosshair still hidden after put_away");
 
         // 2. draw -> inspect -> reload: reload track must survive inspect.exit().
@@ -322,9 +280,8 @@ fn inspect_interruptions_and_edge_cases() {
         ctx.trigger_reload(false);
         ctx.tick(0.02);
         assert!(
-            ctx.tracks.iter().any(|t| t.name.starts_with("reload")),
-            "{gun} reload track was wiped: {:?}",
-            ctx.tracks
+            ctx.plays("reload"),
+            "{gun} reload track was wiped"
         );
         assert!(!ctx.hide_crosshair, "{gun} crosshair hidden during reload");
 
@@ -407,7 +364,7 @@ fn ammo_particle_trail_parses_from_json() {
 }
 
 #[test]
-fn prelude_supports_negative_progress_frozen_prev_time_get_track_nil_and_new_ctx_methods() {
+fn scripts_get_numbers_for_tracks_and_every_input() {
     let mut scripts = BTreeMap::new();
     let script_id = ResourceId::parse("tacz:test_sm").unwrap();
     scripts.insert(
@@ -416,14 +373,15 @@ fn prelude_supports_negative_progress_frozen_prev_time_get_track_nil_and_new_ctx
         local M = {}
         local t0
         function M:initialize(ctx)
-            assert(ctx:getTrack(9, 9) == nil, "getTrack must not auto-allocate")
+            assert(ctx:getTrack(9, 9) == -1, "a track that isn't there")
             local line = ctx:addTrackLine()
             assert(line == 0)
             ctx:ensureTracksAmount(line, 1)
             t0 = ctx:getTrack(line, 0)
             ctx:runAnimation("clip_a", t0, false, LOOP, 0)
             ctx:setAnimationProgress(t0, -0.25, false)
-            assert(t0.time == -0.25, "negative progress must not be clamped")
+            assert(t0 == 0 and ctx:getAsSingletonTrack(line) == 0)
+            assert(ctx:hasAnimationPrototype("clip_a") and not ctx:hasAnimationPrototype("clip_c"))
             ctx:runAnimation("clip_b", t0, false, PLAY_ONCE_STOP, 0.5)
             ctx:adjustClientShootInterval(15)
             assert(ctx:getRealSystemTimestamp() == 1234)
@@ -442,9 +400,13 @@ fn prelude_supports_negative_progress_frozen_prev_time_get_track_nil_and_new_ctx
         "#
         .to_owned(),
     );
-    let mut lengths = HashMap::new();
-    lengths.insert("clip_a".to_owned(), 1.0);
-    lengths.insert("clip_b".to_owned(), 0.2);
+    let file = parse_bedrock_animations(
+        r#"{"animations": {
+            "clip_a": {"bones": {"a": {"position": {"0.0": [0, 0, 0], "1.0": [0, 8, 0]}}}},
+            "clip_b": {"bones": {"a": {"position": {"0.0": [0, 0, 0], "0.2": [0, 4, 0]}}}}}}"#,
+    )
+    .unwrap();
+    let clips = Arc::new(Clips::new([&file.animations]));
     let env = SmEnv {
         real_now_ms: 1234.0,
         input_jumping: true,
@@ -455,17 +417,16 @@ fn prelude_supports_negative_progress_frozen_prev_time_get_track_nil_and_new_ctx
         charge_threshold: 0.6,
         ..Default::default()
     };
-    let mut sm = AnimSm::new(&scripts, &script_id, lengths, &serde_json::json!({}), &env).unwrap();
+    let mut sm = AnimSm::new(&scripts, &script_id, clips, &serde_json::json!({}), &env).unwrap();
     let out = sm.update(0.1).unwrap();
     assert!((out.shoot_interval_adjust_ms - 15.0).abs() < 1e-6);
-    assert_eq!(out.tracks.len(), 1);
-    let tr = &out.tracks[0];
-    // Outgoing clip `prev_time` stays frozen at -0.25 (`ObjectAnimationRunner.running = false`).
-    assert!((tr.prev_time - (-0.25)).abs() < 1e-5, "prev_time drifted to {}", tr.prev_time);
-    // Target clip finishing at t=0.25 inside a 0.5s crossfade keeps the transition alive.
-    let out2 = sm.update(0.2).unwrap();
-    assert_eq!(out2.tracks.len(), 1, "in-flight transition must survive target clip end");
-    assert!(out2.tracks[0].trans_dur > 0.0);
+    // The clip that ends within the blend stays on its last frame until the blend is over.
+    sm.update(0.3).unwrap();
+    sm.update(0.05).unwrap();
+    let at = |sm: &AnimSm| sm.run().pose(0).position[1];
+    assert!(at(&sm) > 3.9, "{}", at(&sm));
+    assert!(sm.run().is_stopped(0));
+    sm.update(0.1).unwrap();
+    sm.update(0.1).unwrap();
+    assert_eq!(at(&sm), 0.0);
 }
-
-
