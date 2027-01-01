@@ -880,6 +880,29 @@ impl Hooks for TaczMod {
         Flow::Continue
     }
 
+    /// What guns, ammunition and attachments look like in frames and hands.
+    fn register_special_model_renderer(
+        &self,
+        _: &RegistrationContext,
+        event: &mut mod_api::RegisterSpecialModelRendererEvent<'_>,
+    ) {
+        let shown = client_render::shown_item::ShownItem { runtime: self.runtime.clone() };
+        event.renderers.register(client_render::shown_item::KIND.into(), Arc::new(shown));
+    }
+    /// The item definitions that ask for that, over the ones that came with the port.
+    fn add_pack_finders(&self, _: HostSide<'_>, event: &mut mod_api::AddPackFindersEvent<'_>) {
+        if event.packs.pack_type() != mod_api::PackType::ClientResources {
+            return;
+        }
+        let Ok(at) = mod_api::Identifier::parse(client_render::shown_item::PACK) else { return };
+        let title = mod_api::Text::literal("TaCZ items");
+        let mut pack = mod_api::PackRegistration::new(at, mod_api::PackType::ClientResources, title);
+        (pack.always_active, pack.hidden) = (true, true);
+        if let Err(e) = event.packs.add_pack_finders(pack) {
+            log::warn!("[tacz] items in hands and frames stay unseen: {e}");
+        }
+    }
+
     /// Guns, ammunition and attachments on the floor: the game has only an empty picture for them.
     fn render_non_living_pre(
         &self,

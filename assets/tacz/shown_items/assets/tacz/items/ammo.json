@@ -1,0 +1,54 @@
+{
+  "model": {
+    "type": "minecraft:select",
+    "property": "minecraft:display_context",
+    "cases": [
+      {
+        "when": [
+          "fixed",
+          "on_shelf"
+        ],
+        "model": {
+          "type": "minecraft:special",
+          "base": "tacz:item/ammo",
+          "model": {
+            "type": "tacz:shown",
+            "place": "fixed"
+          }
+        }
+      },
+      {
+        "when": [
+          "thirdperson_lefthand",
+          "thirdperson_righthand"
+        ],
+        "model": {
+          "type": "minecraft:special",
+          "base": "tacz:item/ammo",
+          "model": {
+            "type": "tacz:shown",
+            "place": "hand"
+          }
+        }
+      },
+      {
+        "when": [
+          "firstperson_lefthand",
+          "firstperson_righthand"
+        ],
+        "model": {
+          "type": "minecraft:special",
+          "base": "tacz:item/ammo",
+          "model": {
+            "type": "tacz:shown",
+            "place": "first"
+          }
+        }
+      }
+    ],
+    "fallback": {
+      "type": "minecraft:model",
+      "model": "tacz:item/ammo"
+    }
+  }
+}

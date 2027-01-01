@@ -1,0 +1,26 @@
+{
+  "model": {
+    "type": "minecraft:select",
+    "property": "minecraft:display_context",
+    "cases": [
+      {
+        "when": [
+          "fixed",
+          "on_shelf"
+        ],
+        "model": {
+          "type": "minecraft:special",
+          "base": "tacz:item/modern_kinetic_gun",
+          "model": {
+            "type": "tacz:shown",
+            "place": "fixed"
+          }
+        }
+      }
+    ],
+    "fallback": {
+      "type": "minecraft:model",
+      "model": "tacz:item/modern_kinetic_gun"
+    }
+  }
+}

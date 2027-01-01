@@ -41,6 +41,7 @@ pub const LASER_SOLID_SPRITE: &str = "tacz:gui/atlases/world/tacz/fx/laser_solid
 pub const LENS_SPRITE: &str = "tacz:gui/atlases/world/tacz/fx/scope_glass";
 pub const THERMAL_SPRITE: &str = "tacz:gui/atlases/world/tacz/fx/thermal_glass";
 pub mod shells_decals;
+pub mod shown_item;
 pub mod slot_icon;
 pub mod sound;
 pub mod stats;

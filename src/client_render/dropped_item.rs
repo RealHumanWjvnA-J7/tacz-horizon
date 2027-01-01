@@ -1,4 +1,4 @@
-//! Guns, ammunition and attachments on the floor. Their items have empty pictures, as TaCZ draws them
+//! Guns, ammunition and attachments on the floor, and what `shown_item` shows of them elsewhere. Their items have empty pictures, as TaCZ draws them
 //! itself (`GunItemRendererWrapper`, `AmmoItemRenderer`, `AttachmentItemRenderer`, all for `GROUND`);
 //! every other item stays the game's own to draw.
 
@@ -73,49 +73,91 @@ pub fn draw(
     draw.translate([0.0, (age / 10.0 + phase).sin() * 0.1 + 0.1 + 0.25, 0.0]);
     draw.rotate_about([0.0, 1.0, 0.0], ((age / 20.0 + phase) % TAU).to_degrees(), [0.0; 3]);
     let did = match what {
-        Lying::Gun(gun) => lying_gun(draw, host, cr, store, gun, id, far),
-        Lying::Ammo(ammo) => {
-            let index = store.ammo_index.get(ammo);
-            let display = index.and_then(|i| cr.assets.ammo_displays.get(&i.display)).cloned();
-            display.is_some_and(|d| {
-                let model = d.model.as_ref().and_then(|m| cr.get_or_bake_attachment(m, 1, false)).zip(d.texture.as_ref());
-                HEAP[..shown_of(count)].iter().all(|at| {
-                    draw.push();
-                    draw.translate(*at);
-                    let did = match &model {
-                        Some((model, texture)) => {
-                            let sprite = super::world_atlas::ammo_skin(texture);
-                            let seen = Seen::outside(0, false, &[]);
-                            hang_by(draw, model, "ground", &sprite, d.transform.scale.ground, &seen);
-                            true
-                        }
-                        None => picture(draw, cr, d.slot.as_ref()),
-                    };
-                    draw.pop();
-                    did
-                })
-            })
-        }
-        Lying::Attachment(on) => {
-            let index = store.attachments_index.get(&on.attachment_id);
-            let display = index.and_then(|i| cr.assets.attachment_displays.get(&i.display)).cloned();
-            display.is_some_and(|d| {
-                let model = d.model.as_ref().and_then(|m| cr.get_or_bake_attachment(m, 1, false));
-                let Some((model, texture)) = model.zip(d.texture.as_ref()) else {
-                    return picture(draw, cr, d.slot.as_ref());
-                };
-                let sprite = super::world_atlas::attachment_skin(texture);
-                // Models are made around where they are mounted, some of them far from it.
-                draw.translate(middle(&model).map(|v| -v));
-                for &root in &model.root_bones {
-                    draw_tp_attachment(draw, &model, root, &sprite);
-                }
-                true
-            })
-        }
+        Lying::Ammo(_) => HEAP[..shown_of(count)].iter().all(|at| {
+            draw.push();
+            draw.translate(*at);
+            let did = body(draw, host, cr, store, what, Place::Ground, (id, far));
+            draw.pop();
+            did
+        }),
+        _ => body(draw, host, cr, store, what, Place::Ground, (id, far)),
     };
     draw.pop();
     did
+}
+
+/// Where an item is shown (`ItemDisplayContext`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Ground,
+    /// In a frame.
+    Fixed,
+    /// In somebody's hand.
+    Hand,
+    /// In one's own.
+    First,
+}
+impl Place {
+    /// The locator a model is held by there, and how big it is.
+    fn of(self, scale: &super::display_data::TransformScaleData) -> (&'static str, [f32; 3]) {
+        match self {
+            Self::Ground => ("ground", scale.ground),
+            Self::Fixed => ("fixed", scale.fixed),
+            Self::Hand => ("thirdperson_hand", scale.thirdperson),
+            Self::First => ("", [1.0; 3]),
+        }
+    }
+}
+
+/// Draws one of it about the point it is held by. `id` is whose its attachments are kept for, `far` how far
+/// off it is. False when its pack isn't here.
+pub fn body(
+    draw: &mut dyn BlockEntityDrawContext,
+    host: Option<&dyn ClientHost>,
+    cr: &mut ClientRenderState,
+    store: &GunPackStore,
+    what: &Lying,
+    place: Place,
+    (id, far): (u32, f64),
+) -> bool {
+    match what {
+        Lying::Gun(gun) => whole_gun(draw, host, cr, store, gun, place, (id, far)),
+        Lying::Ammo(ammo) => {
+            let index = store.ammo_index.get(ammo);
+            let Some(d) = index.and_then(|i| cr.assets.ammo_displays.get(&i.display)).cloned() else { return false };
+            let model = d.model.as_ref().and_then(|m| cr.get_or_bake_attachment(m, 1, false));
+            let Some((model, texture)) = model.zip(d.texture.as_ref()) else {
+                return picture(draw, cr, d.slot.as_ref());
+            };
+            let (locator, scale) = place.of(&d.transform.scale);
+            let sprite = super::world_atlas::ammo_skin(texture);
+            hang_by(draw, &model, locator, &sprite, scale, &Seen::outside(0, false, &[]));
+            true
+        }
+        Lying::Attachment(on) => {
+            let index = store.attachments_index.get(&on.attachment_id);
+            let Some(d) = index.and_then(|i| cr.assets.attachment_displays.get(&i.display)).cloned() else { return false };
+            let model = d.model.as_ref().and_then(|m| cr.get_or_bake_attachment(m, 1, false));
+            let Some((model, texture)) = model.zip(d.texture.as_ref()) else {
+                return picture(draw, cr, d.slot.as_ref());
+            };
+            let sprite = super::world_atlas::attachment_skin(texture);
+            draw.push();
+            if place == Place::Fixed {
+                draw.rotate_about([0.0, 1.0, 0.0], 90.0, [0.0; 3]);
+            }
+            // Models are made around where they are mounted, some of them far from it.
+            let mid = middle(&model);
+            if place != Place::Fixed || mid.iter().any(|v| v.abs() > 0.5) {
+                draw.translate(mid.map(|v| -v));
+            }
+            for &root in &model.root_bones {
+                draw_tp_attachment(draw, &model, root, &sprite);
+            }
+            draw.pop();
+            true
+        }
+    }
 }
 
 /// The middle of what is seen of an attachment.
@@ -130,14 +172,14 @@ fn middle(model: &BakedGeoModel) -> [f32; 3] {
     if lo[0] > hi[0] { [0.0; 3] } else { std::array::from_fn(|i| (lo[i] + hi[i]) * 0.5) }
 }
 
-fn lying_gun(
+fn whole_gun(
     draw: &mut dyn BlockEntityDrawContext,
     host: Option<&dyn ClientHost>,
     cr: &mut ClientRenderState,
     store: &GunPackStore,
     gun: &GunItemState,
-    id: u32,
-    far: f64,
+    place: Place,
+    (id, far): (u32, f64),
 ) -> bool {
     let found = match host {
         Some(host) => cr.gun_from_outside(host, store, &gun.gun_id, far),
@@ -146,7 +188,8 @@ fn lying_gun(
             .and_then(|skin| Some((cr.get_or_bake_gun_model(store, &gun.gun_id)?.clone(), skin))),
     };
     let Some((model, sprite)) = found else { return false };
-    let scale = cr.assets.resolve_gun_display(store, &gun.gun_id).map_or([0.5; 3], |d| d.transform.scale.ground);
+    let sizes = cr.assets.resolve_gun_display(store, &gun.gun_id).map(|d| d.transform.scale.clone());
+    let (locator, scale) = place.of(&sizes.unwrap_or_default());
     if let Some(host) = host {
         super::mounted::upload(host, cr, store, gun);
     }
@@ -161,7 +204,7 @@ fn lying_gun(
         cr.remote_mounted_cache.insert(id, (super::make_mounted_key(gun, made), mounted));
     }
     let seen = Seen::outside(gun.ammo_count, gun.has_bullet_in_barrel, &cr.remote_mounted_cache[&id].1);
-    hang_by(draw, &model, "ground", &sprite, scale, &seen);
+    hang_by(draw, &model, locator, &sprite, scale, &seen);
     true
 }
 

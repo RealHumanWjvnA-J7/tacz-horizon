@@ -167,6 +167,16 @@ impl Canvas {
         }
         Some((seen as f32 / all.max(1) as f32, all))
     }
+    /// A face seen from one side only, as an item's are.
+    pub fn textured(&mut self, corners: [[f32; 3]; 4], uv: [[f32; 2]; 4], sprite: &str) {
+        let p = corners.map(|c| at(&self.m, c));
+        let (a, b): ([f32; 3], [f32; 3]) =
+            (std::array::from_fn(|i| p[2][i] - p[0][i]), std::array::from_fn(|i| p[3][i] - p[1][i]));
+        let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        if n.iter().zip(p[0]).map(|(n, v)| n * v).sum::<f32>() < 0.0 {
+            self.face(corners, uv, sprite, 0xFF_FFFF);
+        }
+    }
     fn face(&mut self, corners: [[f32; 3]; 4], uv: [[f32; 2]; 4], sprite: &str, tint: u32) {
         let p = corners.map(|c| at(&self.m, c));
         self.faces.push((sprite.to_owned(), p));

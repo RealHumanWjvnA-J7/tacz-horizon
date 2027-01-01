@@ -151,3 +151,6 @@ barrels' left hand is drawn a texel nearer to the fore-end than the pack's anima
 0.10.3: guns, ammunition and attachments lying on the floor are drawn again (`src/client_render/dropped_item.rs`): TaCZ gives
 their items empty pictures and draws them itself, which this port left out. An attachment lies about its own middle. The
 assets are unchanged.
+0.10.4: guns in item frames, and ammunition and attachments in item frames and in hands, are seen
+(`src/client_render/shown_item.rs`). The item definitions in `assets/tacz/shown_items` are this port's own, under its code's
+license (GPL-3.0-only), and lie over the ones that came with it; TaCZ's assets are unchanged.
