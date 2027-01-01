@@ -971,7 +971,7 @@ impl TaczMod {
         let pip_scope = if cr.cached_mounted_key.as_ref().is_some_and(|(gid, atts, ..)| {
             gid == &item.gun_id
                 && atts.len() == item.attachments.len()
-                && atts.iter().all(|(k, id, z, _)| {
+                && atts.iter().all(|(k, id, z, ..)| {
                     item.attachments
                         .get(k)
                         .is_some_and(|s| &s.attachment_id == id && s.zoom_number == *z)

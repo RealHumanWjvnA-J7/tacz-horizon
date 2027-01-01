@@ -426,18 +426,23 @@ fn draw_mounted(
     on: &Mounted,
     pivot_blk: [f32; 3],
 ) {
-    let Some((attachment, sprite)) = &on.model else {
-        return;
-    };
     // Attachment models are authored around their mount point.
     draw.push();
     draw.translate(pivot_blk);
-    let mount_entry = Some(on);
-    if let Some(m) = mount_entry
-        && m.adapter_y_offset.abs() > 1e-5
-    {
-        draw.translate([0.0, m.adapter_y_offset, 0.0]);
+    for (model, sprite, at) in &on.extras {
+        draw.push();
+        draw.translate(*at);
+        for &root in &model.root_bones {
+            draw_attachment_recursive(draw, model, root, sprite, look.tint, false, None, false);
+        }
+        draw.pop();
     }
+    let Some((attachment, sprite)) = &on.model else {
+        draw.pop();
+        return;
+    };
+    let mount_entry = Some(on);
+    draw.translate(on.offset);
     let beam = mount_entry.and_then(|m| m.beam);
     let pip_active = super::pip_scope::is_pip_enabled()
         && mount_entry.is_some_and(|m| m.lens_shade.is_some());

@@ -81,7 +81,7 @@ pub fn now_millis() -> i64 {
 /// Cache key for resolved [`mounted::Mounted`] attachment lists (local or remote player).
 pub type MountedCacheKey = (
     ResourceId,
-    Vec<(crate::gunpack::item_data::AttachmentType, ResourceId, u8, Option<u32>)>,
+    Vec<(crate::gunpack::item_data::AttachmentType, ResourceId, u8, Option<u32>, Option<ResourceId>)>,
     u64,
     std::collections::BTreeMap<crate::gunpack::item_data::AttachmentType, ResourceId>,
 );
@@ -98,10 +98,10 @@ pub fn mounted_key_matches(
         && *ugen == uploaded_gen
         && *adapters == item.slot_adapters
         && atts.len() == item.attachments.len()
-        && atts.iter().all(|(k, id, z, lc)| {
+        && atts.iter().all(|(k, id, z, lc, look)| {
             item.attachments
                 .get(k)
-                .is_some_and(|s| &s.attachment_id == id && s.zoom_number == *z && s.laser_color == *lc)
+                .is_some_and(|s| &s.attachment_id == id && s.zoom_number == *z && s.laser_color == *lc && s.display_id == *look)
         })
 }
 
@@ -113,7 +113,7 @@ pub fn make_mounted_key(
     let atts = item
         .attachments
         .iter()
-        .map(|(&k, s)| (k, s.attachment_id.clone(), s.zoom_number, s.laser_color))
+        .map(|(&k, s)| (k, s.attachment_id.clone(), s.zoom_number, s.laser_color, s.display_id.clone()))
         .collect();
     (item.gun_id.clone(), atts, uploaded_gen, item.slot_adapters.clone())
 }

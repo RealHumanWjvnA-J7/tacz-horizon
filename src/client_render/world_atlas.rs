@@ -149,6 +149,8 @@ fn gather(assets: &mut ClientAssetStore, store: &GunPackStore) -> Sprites {
     let attachments: Vec<ResourceId> = assets
         .attachment_displays
         .values()
+        .chain(assets.slot_adapter_displays.values())
+        .chain(assets.variant_displays.values())
         .filter_map(|d| d.texture.clone())
         .collect();
     for id in attachments {

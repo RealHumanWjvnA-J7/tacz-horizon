@@ -6,27 +6,37 @@ use mod_api::ClientHost;
 
 use super::ClientRenderState;
 use super::bedrock_geo::{BakedGeoModel, to_horizon_pos};
-use crate::gun_fsm::item_state::GunItemState;
+use super::display_data::AttachmentDisplay;
+use crate::gun_fsm::item_state::{AttachmentStack, GunItemState};
+use crate::gunpack::ResourceId;
 use crate::gunpack::item_data::AttachmentType;
 use crate::gunpack::store::GunPackStore;
 
-/// How much higher a riser puts the sight on it, in blocks (`mount_offset` of its display).
-fn riser_height(
-    cr: &ClientRenderState,
+/// What an attachment stands on in its slot (`AttachmentRender.getSlotAdapter`).
+fn riser<'a>(
+    cr: &'a ClientRenderState,
     store: &GunPackStore,
     item: &GunItemState,
-    sight: &crate::gunpack::ResourceId,
-) -> f32 {
-    crate::gunpack::adapters::chosen_adapter(
-        store,
-        &item.gun_id,
-        &item.slot_adapters,
-        AttachmentType::Scope,
-    )
-    .filter(|(_, a)| a.allows(store, sight))
-    .and_then(|(_, a)| cr.assets.slot_adapter_displays.get(&a.display))
-    .map_or(0.0, |d| d.mount_offset[1] / 16.0)
+    kind: AttachmentType,
+    attachment: &ResourceId,
+) -> Option<&'a AttachmentDisplay> {
+    let (gun, chosen) = (&item.gun_id, &item.slot_adapters);
+    let (_, index) = crate::gunpack::adapters::chosen_adapter(store, gun, chosen, kind)?;
+    index.allows(store, attachment).then(|| cr.assets.slot_adapter_displays.get(&index.display))?
 }
+/// The look that was chosen for an attachment.
+fn variant<'a>(cr: &'a ClientRenderState, store: &GunPackStore, stack: &AttachmentStack) -> Option<&'a AttachmentDisplay> {
+    let index = store.attachment_variants_index.get(stack.display_id.as_ref()?)?;
+    let fits = index.applies_to(store, &stack.attachment_id);
+    fits.then(|| cr.assets.variant_displays.get(&index.display))?
+}
+impl AttachmentDisplay {
+    fn overlays(&self) -> bool {
+        self.mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("overlay"))
+    }
+}
+/// A model under an attachment or over it, and where it is from the slot.
+pub type Extra = (Arc<BakedGeoModel>, String, [f32; 3]);
 
 impl Mounted {
     /// One that is nothing but there.
@@ -47,7 +57,8 @@ impl Mounted {
             model: None,
             scope_view_index: 1,
             adapter: None,
-            adapter_y_offset: 0.0,
+            offset: [0.0; 3],
+            extras: Vec::new(),
         }
     }
 }
@@ -84,8 +95,10 @@ pub struct Mounted {
     pub scope_view_index: u8,
     /// Optional gun adapter bone name required by this attachment (TaCZ `adapterToRender`).
     pub adapter: Option<String>,
-    /// Vertical mount offset in blocks from an equipped slot riser/adapter (`ClientMessageSetSlotAdapter`).
-    pub adapter_y_offset: f32,
+    /// How far from the slot what stands in it puts it, in blocks.
+    pub offset: [f32; 3],
+    /// That riser, and what a variant adds.
+    pub extras: Vec<Extra>,
 }
 
 /// Aim position and rotation through a mounted scope: its active `scope_view[_N]` seen from the gun's `scope_pos`.
@@ -111,7 +124,7 @@ pub fn scope_view(gun: &BakedGeoModel, mounted: &[Mounted]) -> Option<([f32; 3],
         .map(|(_, v)| *v)?;
     // Apply `scope_pos` bind rotation (intrinsic Z->Y->X matching BedrockPart) to the scope's
     // local `scope_view` offset & rotation (`FirstPersonRenderGunEvent.getPositioningNodeInverse`).
-    let mut local = [view_pos[0], view_pos[1] + scope_m.adapter_y_offset, view_pos[2]];
+    let mut local: [f32; 3] = std::array::from_fn(|i| view_pos[i] + scope_m.offset[i]);
     let [bx, by, bz] = scope_bone.bind_rotation;
     let rot_z = |v: [f32; 3], deg: f32| {
         let (s, c) = deg.to_radians().sin_cos();
@@ -158,12 +171,17 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
     let mut out = Vec::new();
     let gun = store.get_gun_data(&item.gun_id);
     for (kind, stack) in item.seen_attachments(gun) {
+        let stack = &stack;
         let level = if kind == AttachmentType::ExtendedMag {
             gun.map_or(0, |g| crate::gun_fsm::reload_bolt::mag_extend_level(g, item, Some(store)) as u8)
         } else {
             0
         };
+        let look = variant(cr, store, stack).cloned();
+        // A variant that takes the attachment's place has its views too.
+        let instead = look.as_ref().filter(|v| !v.overlays() && v.model.is_some() && v.texture.is_some());
         let parts = display_of(cr, store, &stack.attachment_id)
+            .map(|d| instead.unwrap_or(d))
             .and_then(|d| {
                 let model = d.model.clone()?;
                 // Use the display's `scope` flag directly (no filename heuristic); reflex sights
@@ -175,6 +193,7 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
         let aim_fov = display_of(cr, store, &stack.attachment_id)
             .filter(|_| kind == AttachmentType::Scope)
             .map(|d| {
+                let d = instead.unwrap_or(d);
                 let at = stack.zoom_number as usize % d.views_fov.len().max(1);
                 d.views_fov.get(at).copied().or(d.fov).unwrap_or(70.0)
             });
@@ -252,11 +271,20 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
             .map_or((0.0, false), |d| (d.muzzle_flash_offset / 16.0, d.show_muzzle));
         let thermal = lens_params.is_thermal();
         let adapter = display_of(cr, store, &stack.attachment_id).and_then(|d| d.adapter.clone());
-        let adapter_y_offset = if kind == AttachmentType::Scope {
-            riser_height(cr, store, item, &stack.attachment_id)
-        } else {
-            0.0
-        };
+        let mut offset = [0.0; 3];
+        let mut extras = Vec::new();
+        let under = riser(cr, store, item, kind, &stack.attachment_id).cloned();
+        for more in under.iter().chain(look.as_ref().filter(|v| v.overlays())) {
+            let sprite = more.texture.as_ref().map(sprite_id);
+            if let (Some(model), Some(sprite)) = (&more.model, sprite)
+                && cr.uploaded_hud_textures.contains(&sprite)
+                && let Some(model) = cr.get_or_bake_attachment(model, 1, false)
+            {
+                extras.push((model, sprite, offset));
+            }
+            let by = to_horizon_pos(more.mount_offset);
+            offset = std::array::from_fn(|i| offset[i] + by[i]);
+        }
         out.push(Mounted {
             kind,
             level,
@@ -273,7 +301,8 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
             model,
             scope_view_index,
             adapter,
-            adapter_y_offset,
+            offset,
+            extras,
         });
     }
     out
@@ -281,14 +310,19 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
 
 /// Notes which of the held gun's attachment skins the atlas holds (client tick).
 pub fn upload(host: &mut dyn ClientHost, cr: &mut ClientRenderState, store: &GunPackStore, item: &GunItemState) {
-    for stack in item.seen_attachments(store.get_gun_data(&item.gun_id)).values() {
-        let Some(display) = display_of(cr, store, &stack.attachment_id) else { continue };
-        let Some(texture) = display.texture.as_ref() else { continue };
-        let sprite = sprite_id(texture);
-        if !cr.uploaded_hud_textures.contains(&sprite) && super::world_atlas::stitched(host, &sprite) {
-            cr.uploaded_hud_textures.insert(sprite);
-            cr.uploaded_textures_gen = cr.uploaded_textures_gen.wrapping_add(1);
-            cr.cached_mounted_key = None;
+    for (kind, stack) in &item.seen_attachments(store.get_gun_data(&item.gun_id)) {
+        let all = [
+            display_of(cr, store, &stack.attachment_id),
+            variant(cr, store, stack),
+            riser(cr, store, item, *kind, &stack.attachment_id),
+        ];
+        let sprites: Vec<_> = all.iter().flatten().filter_map(|d| d.texture.as_ref().map(sprite_id)).collect();
+        for sprite in sprites {
+            if !cr.uploaded_hud_textures.contains(&sprite) && super::world_atlas::stitched(host, &sprite) {
+                cr.uploaded_hud_textures.insert(sprite);
+                cr.uploaded_textures_gen = cr.uploaded_textures_gen.wrapping_add(1);
+                cr.cached_mounted_key = None;
+            }
         }
     }
 }
@@ -297,6 +331,40 @@ pub fn upload(host: &mut dyn ClientHost, cr: &mut ClientRenderState, store: &Gun
 mod tests {
     use super::*;
 
+    /// A sight on a riser: the riser is drawn in the slot, and the sight as far above as it says.
+    #[test]
+    fn a_riser_is_drawn_and_lifts_its_sight() {
+        let (Some(store), Some(dir)) =
+            (crate::gunpack::store::real_packs(), std::env::var_os("TACZ_PACK_DIR"))
+        else {
+            return;
+        };
+        let mut cr = ClientRenderState::default();
+        cr.assets.load_from_dir(std::path::Path::new(&dir));
+        for d in cr.assets.attachment_displays.values().chain(cr.assets.slot_adapter_displays.values()) {
+            cr.uploaded_hud_textures.extend(d.texture.as_ref().map(sprite_id));
+        }
+        let mut seen = 0;
+        for gun in store.guns_index.keys() {
+            let risers = crate::gunpack::adapters::adapters_for(store, gun, AttachmentType::Scope);
+            for (riser, index) in risers {
+                let Some(sight) = store.attachments_index.keys().find(|a| {
+                    store.attachments_index[*a].attachment_type == AttachmentType::Scope && index.allows(store, a)
+                }) else {
+                    continue;
+                };
+                let mut item = GunItemState::new_for_gun(gun.clone(), store.get_gun_data(gun).unwrap());
+                item.slot_adapters.insert(AttachmentType::Scope, riser.clone());
+                item.attachments.insert(AttachmentType::Scope, AttachmentStack::new(sight.clone()));
+                let mounted = mounted_on(&mut cr, store, &item);
+                let scope = mounted.iter().find(|m| m.kind == AttachmentType::Scope).unwrap();
+                assert_eq!(scope.extras.len(), 1, "{gun} {riser}");
+                assert!(scope.model.is_some() && scope.offset[1] > 0.0, "{gun} {riser}");
+                seen += 1;
+            }
+        }
+        assert!(seen > 10, "{seen}");
+    }
     #[test]
     fn scope_view_applies_scope_pos_bind_rotation() {
         let gun = BakedGeoModel {

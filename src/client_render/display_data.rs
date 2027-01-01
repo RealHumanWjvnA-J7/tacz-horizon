@@ -593,6 +593,9 @@ pub struct AttachmentDisplay {
     pub scope_lens: Option<ScopeLensConfig>,
     #[serde(default)]
     pub adapter: Option<String>,
+    /// A variant that is drawn with the attachment (`overlay`) and not in its place.
+    #[serde(default)]
+    pub mode: Option<String>,
     /// Where a riser puts the sight on it, in texels.
     #[serde(default)]
     pub mount_offset: [f32; 3],
@@ -702,6 +705,8 @@ pub struct ClientAssetStore {
     pub ammo_displays: HashMap<ResourceId, AmmoDisplay>,
     pub attachment_displays: HashMap<ResourceId, AttachmentDisplay>,
     pub slot_adapter_displays: HashMap<ResourceId, AttachmentDisplay>,
+    /// Other looks for attachments.
+    pub variant_displays: HashMap<ResourceId, AttachmentDisplay>,
     /// Raw `assets/<ns>/scripts/*.lua` animation state machine sources.
     pub scripts: std::collections::BTreeMap<ResourceId, String>,
     /// Raw `assets/<ns>/particle_definitions/*.particle.json` texts by file stem.
@@ -751,6 +756,7 @@ impl ClientAssetStore {
         self.ammo_displays.clear();
         self.attachment_displays.clear();
         self.slot_adapter_displays.clear();
+        self.variant_displays.clear();
         self.scripts.clear();
         self.particle_defs.clear();
         self.geo_sources.clear();
@@ -1048,6 +1054,19 @@ impl ClientAssetStore {
                 && let Ok(id) = ResourceId::new(ns, sub)
             {
                 self.slot_adapter_displays.insert(id, display);
+            }
+            return;
+        }
+        if let Some(sub) = rel_slash
+            .strip_prefix("display/attachment_variants/")
+            .and_then(|s| s.strip_suffix(".json"))
+        {
+            if let Some(bytes) = eager_bytes
+                && let Ok(text) = std::str::from_utf8(bytes)
+                && let Ok(display) = from_jsonc_str::<AttachmentDisplay>(text)
+                && let Ok(id) = ResourceId::new(ns, sub)
+            {
+                self.variant_displays.insert(id, display);
             }
             return;
         }

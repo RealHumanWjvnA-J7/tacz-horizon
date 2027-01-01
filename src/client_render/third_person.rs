@@ -46,7 +46,8 @@ pub(super) fn draw_tp_bone_recursive(
         Part::Place(kind) => (false, Some(kind)),
         _ => return,
     };
-    let attached = seen.mounted.iter().find(|m| Some(m.kind) == kind).and_then(|m| m.model.as_ref());
+    let on = seen.mounted.iter().find(|m| Some(m.kind) == kind);
+    let attached = on.and_then(|m| m.model.as_ref());
     if !shown && attached.is_none() {
         return;
     }
@@ -81,6 +82,15 @@ pub(super) fn draw_tp_bone_recursive(
         // Attachment models are authored around their mount point.
         draw.push();
         draw.translate(pivot_blk);
+        for (model, sprite, at) in on.iter().flat_map(|m| &m.extras) {
+            draw.push();
+            draw.translate(*at);
+            for &root in &model.root_bones {
+                draw_tp_attachment(draw, model, root, sprite);
+            }
+            draw.pop();
+        }
+        draw.translate(on.map_or([0.0; 3], |m| m.offset));
         for &root in &attachment.root_bones {
             draw_tp_attachment(draw, attachment, root, sprite);
         }
@@ -110,12 +120,21 @@ fn draw_tp_attachment(draw: &mut dyn BlockEntityDrawContext, model: &BakedGeoMod
     if bone.name.ends_with("_view") || super::reticle::is_division(&bone.name) {
         return;
     }
+    let pivot = to_horizon_pos(bone.pivot);
+    let [x, y, z] = bone.bind_rotation;
+    draw.push();
+    for (axis, deg) in [([0.0, 0.0, 1.0], z), ([0.0, 1.0, 0.0], -y), ([1.0, 0.0, 0.0], -x)] {
+        if deg.abs() > 1e-4 {
+            draw.rotate_about(axis, deg, pivot);
+        }
+    }
     if let Some(part) = &bone.part {
         let _ = draw.model_part(part, sprite, 0xFFFFFF);
     }
     for &child in &bone.children {
         draw_tp_attachment(draw, model, child, sprite);
     }
+    draw.pop();
 }
 
 /// Renders the baked 3D firearm attached to the player's posed main arm inside
