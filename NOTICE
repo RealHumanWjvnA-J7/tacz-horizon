@@ -143,3 +143,5 @@ A scope's lens shows its picture from the hip too, turned with the gun and hidde
 that off. What other mods add to the picture, such as Voxel Gore's blood, shows in it. Fixed: head boxes of
 creatures other than the player were not shown (`src/client_render/props.rs`), and a lens could keep an old
 picture when its size changed. The assets are unchanged.
+0.10.1: the guns in the hotbar are shown on the player's body, and the gun in hand knows when its player is
+in the air (`src/client_hooks.rs`, `src/local_player/hooks.rs`): both asked what only a server can answer.

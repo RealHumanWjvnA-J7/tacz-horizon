@@ -454,7 +454,7 @@ impl TaczMod {
                     let is_crouching = crouch_key
                         || player.entity().is_crouching(host).unwrap_or(false);
                     let flying = player.abilities(host).is_some_and(|a| a.flying);
-                    let on_ground = !flying && player.entity().on_ground(host).unwrap_or(true);
+                    let on_ground = !flying && host.local_is_on_ground();
                     cr.anim_fsm.env.crawl = is_crawling_client;
                     cr.set_movement_env(
                         [pos[0], pos[1], pos[2]],
@@ -1182,13 +1182,14 @@ impl TaczMod {
             && let Some(player) = host.local_player()
         {
             let held = player.selected_slot(host);
-            let slots = player.inventory_slots(host).unwrap_or_default();
+            let slots = host.local_inventory().unwrap_or_default();
             guns.extend(
                 slots
                     .into_iter()
-                    .map(|(slot, s)| (slot as usize, s))
-                    .filter(|(slot, _)| *slot < 9 && Some(*slot) != held)
-                    .map(|(slot, s)| (Some(slot), s)),
+                    .enumerate()
+                    .take(9)
+                    .filter(|(slot, _)| Some(*slot) != held)
+                    .filter_map(|(slot, s)| Some((Some(slot), s?))),
             );
         }
         guns.retain(|(_, s)| s.item() == gun_key);

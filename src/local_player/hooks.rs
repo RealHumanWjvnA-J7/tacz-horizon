@@ -55,7 +55,7 @@ impl TaczMod {
         let dry = e.is_in_water(host) != Some(true) && e.is_passenger(host) != Some(true);
         Body {
             playing: host.playing() && alive,
-            on_ground: !flies && e.on_ground(host).unwrap_or(true),
+            on_ground: !flies && host.local_is_on_ground(),
             sprinting: e.is_sprinting(host) == Some(true),
             can_crawl: alive
                 && dry
