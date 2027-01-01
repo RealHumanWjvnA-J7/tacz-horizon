@@ -880,6 +880,20 @@ impl Hooks for TaczMod {
         Flow::Continue
     }
 
+    /// Guns, ammunition and attachments on the floor: the game has only an empty picture for them.
+    fn render_non_living_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut mod_api::RenderNonLivingPreEvent<'_>,
+    ) -> Flow {
+        let Some(item) = &event.entity.item else { return Flow::Continue };
+        let what = (event.entity.id, event.entity.age);
+        match client_render::dropped_item::before(&self.runtime, host, what, item, event.draw) {
+            true => Flow::Cancel,
+            false => Flow::Continue,
+        }
+    }
+
     fn register_entity_renderers(
         &self,
         _: &RegistrationContext,

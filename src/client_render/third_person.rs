@@ -253,9 +253,20 @@ pub fn hang(
     fixed_scale: [f32; 3],
     seen: &Seen<'_>,
 ) {
+    hang_by(draw, model, "fixed", sprite, fixed_scale, seen);
+}
+/// The same about another of its locators.
+pub fn hang_by(
+    draw: &mut dyn BlockEntityDrawContext,
+    model: &BakedGeoModel,
+    locator: &str,
+    sprite: &str,
+    scale: [f32; 3],
+    seen: &Seen<'_>,
+) {
     draw.push();
-    draw.scale(fixed_scale);
-    if let Some(at) = model.bones.iter().find(|b| b.name.eq_ignore_ascii_case("fixed")) {
+    draw.scale(scale);
+    if let Some(at) = model.bones.iter().find(|b| b.name.eq_ignore_ascii_case(locator)) {
         // Back from where the locator stands and how it is turned.
         let [bx, by, bz] = at.bind_rotation;
         draw.rotate_about([1.0, 0.0, 0.0], bx, [0.0; 3]);

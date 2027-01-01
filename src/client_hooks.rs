@@ -30,7 +30,7 @@ use crate::{
 };
 
 /// How far an entity is from the player's eyes, in blocks.
-fn seen_from(host: &dyn ClientHost, id: u32) -> f64 {
+pub(crate) fn seen_from(host: &dyn ClientHost, id: u32) -> f64 {
     let of = |e: mod_api::EntityRef| e.position(host);
     let (me, it) = (host.local_player().and_then(|p| of(p.entity())), host.entity(id).and_then(of));
     me.zip(it).map_or(0.0, |(a, b)| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt())

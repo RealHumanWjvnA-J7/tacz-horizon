@@ -148,3 +148,6 @@ in the air (`src/client_hooks.rs`, `src/local_player/hooks.rs`): both asked what
 0.10.2: an optic with a second sight on it keeps the picture in its scope whichever of the two is used, and the
 small sight's window is clear glass (`src/client_render/mounted.rs`, `src/client_render/first_person.rs`); the double
 barrels' left hand is drawn a texel nearer to the fore-end than the pack's animation has it. The assets are unchanged.
+0.10.3: guns, ammunition and attachments lying on the floor are drawn again (`src/client_render/dropped_item.rs`): TaCZ gives
+their items empty pictures and draws them itself, which this port left out. An attachment lies about its own middle. The
+assets are unchanged.
